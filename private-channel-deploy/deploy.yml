@@ -687,7 +687,7 @@
 
     # no_log hides the whole result, so show the check's FATAL lines, which name vars only.
     - name: Refuse the render when the secrets check failed
-      when: _env_check.rc != 0
+      when: _env_check is not skipped and _env_check.rc != 0
       ansible.builtin.fail:
         msg: >-
           {{ _env_check.stderr_lines | default([]) | select('match', '^FATAL: ') | join(' ')
