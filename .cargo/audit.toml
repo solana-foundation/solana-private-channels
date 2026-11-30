@@ -20,4 +20,9 @@ ignore = [
     "RUSTSEC-2026-0391",
     "RUSTSEC-2026-0398",
     "RUSTSEC-2026-0403",
+    # url 1.7.2: jsonrpc client under solana-test-validator, tests only; no 1.x fix released
+    "RUSTSEC-2026-0592",
+    # curve25519-dalek 3.2 / 4.1: Agave pins both. The flawed AVX-512 backend needs nightly (4.x)
+    # or simd_backend (3.x); every build is stable and 3.x uses u64_backend. Fixed only in 5.1
+    "RUSTSEC-2026-0620",
 ]
