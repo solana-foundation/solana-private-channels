@@ -54,6 +54,7 @@
 - An escrow indexer checkpoint that stays behind the custody slot for more than six reconciliation ticks now counts as a missing input, so a stall or backfill of nine ticks (about 45 minutes at the default 5 minute interval) halts both operators instead of only alerting; a confidential dust-deposit flood that long halts them too
 - The escrow operator closes its solvency fence on the third dark reconciliation tick, before the outage halt write, so a failing write cannot leave it minting; the next clean tick reopens it
 - A confidential mint held as `stale_aes`, `pending_too_large` or `poisoned` is a dark reconciliation tick, so three in a row halt as an outage. The escrow indexer refuses to boot on a `poisoned` mint. The withdraw sender's background apply and AES repair keep running under an outage halt; rebalances do not
+- The indexer logs its RPC URL as scheme, host and port only, and RPC transport errors (indexer, both operators) and webhook delivery errors (node) no longer include the URL, so a provider API key or webhook token never reaches a log
 
 ### Deploy, compose and scripts
 - New env vars: `PRIVATE_CHANNEL_PERMANENT_DELEGATE` (node, required), `PRIVATE_CHANNEL_COMPLIANCE_OWNER` (node, optional, must differ from the delegate) and `OPERATOR_PERMANENT_DELEGATE` (operators, required). Flags `--permanent-delegate` and `--compliance-owner`. Ansible vars `permanent_delegate` and `compliance_owner`

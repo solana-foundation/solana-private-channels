@@ -6391,6 +6391,7 @@ dependencies = [
  "solana-compute-budget-interface",
  "solana-keychain",
  "solana-rpc",
+ "solana-rpc-client",
  "solana-rpc-client-api",
  "solana-sdk",
  "solana-sdk-ids 3.1.0",

@@ -109,6 +109,7 @@ solana-program-runtime = { version = "4.2", features = ["agave-unstable-api"] }
 solana-pubkey = "4"
 solana-reward-info = { version = "6.2", features = ["serde"] }
 solana-rpc = "4.2"
+solana-rpc-client = "4.2"
 solana-rpc-client-api = "4.2"
 solana-rpc-client-types = "4.2"
 solana-runtime-transaction = { version = "4.2", features = ["agave-unstable-api"] }
