@@ -303,6 +303,11 @@ async fn unsupported_withdrawal_mint_is_parked_without_stopping_the_operator(
         .await?
         .expect("row must still exist");
     assert_eq!(row.status, "manual_review");
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("unsupported_mint"),
+        "parked on the allowlist gate"
+    );
 
     operator_handle.shutdown().await;
     Ok(())
@@ -539,6 +544,14 @@ async fn withdrawal_blocked_mint_is_parked() -> Result<(), Box<dyn std::error::E
     wait_for_status(&env.pool, &signature, "manual_review", 60)
         .await
         .expect("a withdrawal-blocked mint must park the row");
+    let row = db::get_transaction(&env.pool, &signature)
+        .await?
+        .expect("row must still exist");
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("withdrawals_blocked"),
+        "parked on the withdrawal gate"
+    );
 
     assert_eq!(
         get_token_balance(&env.client, &env.recipient, &env.mint).await?,

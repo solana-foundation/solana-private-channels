@@ -427,6 +427,11 @@ async fn test_withdrawal_routed_to_manual_review_when_pausable_mint_is_paused(
         row.status, "manual_review",
         "paused mint should route the withdrawal to manual_review",
     );
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("mint_paused"),
+        "parked on the pause pre-flight"
+    );
 
     let recipient_balance =
         get_token_2022_balance(&client, &recipient.pubkey(), &mint_pubkey).await?;

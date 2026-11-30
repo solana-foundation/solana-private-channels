@@ -940,6 +940,12 @@ while the burn is missing: paying it would pay twice.
    indexer DB to a target at least 60 seconds before the channel's, which drops this row.
    If no restore explains it, [escalate](_escalation.md) (Tier 2).
 
+A burn the channel cannot answer for yet (its node is behind the burn's `slot`, or a read
+fails) parks nothing: the row goes back to `pending` with the wait backoff, logs
+`not checked on the channel yet`, and counts on
+`private_channel_operator_burn_check_waits_total{mint}`. The `burn-check-waiting` alert
+fires past 10 such waits for a mint in 30 minutes; check the channel read node.
+
 ## Post-incident artifacts (required)
 
 Capture in the incident record:

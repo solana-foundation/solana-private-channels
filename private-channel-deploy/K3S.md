@@ -64,7 +64,7 @@ k3s-only defaults live in [`vars/k3s.yml`](./vars/k3s.yml). Override any key in 
 | `k3s_stop_after` | `""` | `database` ends the run after the database phase (migration, PITR). |
 | `k3s_helm_timeout` | `15m` | helm `--timeout`. |
 | `k3s_public_iface` | `""` | Interface the firewall rule guards; empty picks the default route's. |
-| `k3s_ledger_instances` | `2` | Ledger primary plus replica. |
+| `k3s_ledger_instances` | `2` | Ledger primary plus replica. Above 2, `postgres-replica` spreads reads over several standbys that can lag each other: the withdraw operator can then park a good withdrawal as `burn_not_on_channel` (re-arm per Path L), and a reconciliation tick can count a fully backed withdrawal as a shortfall. Keep 2 unless that is acceptable. |
 | `k3s_ledger_storage`, `k3s_indexer_storage` | `20Gi` | Database volume sizes. |
 | `k3s_sync_replication` | `true` | Synchronous ledger replica. |
 | `k3s_prometheus_retention` | `15d` | Prometheus retention. |

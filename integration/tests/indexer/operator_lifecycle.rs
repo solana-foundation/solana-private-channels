@@ -1133,6 +1133,14 @@ async fn test_failed_withdrawal_alerts_and_preflight_mint_defers_to_recovery(
         *WAIT_TIMEOUT_SECS,
     )
     .await?;
+    let row = db::get_transaction(&pool, &withdrawal_sig)
+        .await?
+        .expect("withdrawal row must still exist");
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("unsupported_mint"),
+        "parked on the allowlist gate"
+    );
 
     alert_mock.assert();
 

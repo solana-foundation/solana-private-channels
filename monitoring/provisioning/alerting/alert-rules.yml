@@ -1569,6 +1569,40 @@ groups:
                     params: [900]
               refId: C
 
+      - uid: burn-check-waiting
+        title: "Withdrawals keep waiting for the channel to confirm their burn"
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "Withdraw operator {{ $labels.job }}: withdrawals of mint {{ $labels.mint }} were sent back to Pending {{ $values.A }} times in 30 minutes because the channel could not confirm their burn (log `not checked on the channel yet`). Public and confidential withdrawals both count. These waits never park, so check the channel read node. Runbook: docs/runbooks/withdrawal_manual_review.md, section Path L."
+        labels:
+          severity: warning
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: sum by (job, mint) (increase(private_channel_operator_burn_check_waits_total[30m]))
+              instant: true
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [10]
+              refId: C
+
       - uid: bitmap-generation-near-full-with-parks
         title: "Bitmap generation nearly used while withdrawals are parked"
         condition: C

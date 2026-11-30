@@ -1537,8 +1537,11 @@ async fn check_burn_on_channel(
     };
     let label = metrics::BAIL_REASON_BURN_NOT_ON_CHANNEL;
     // An expired release journal must not block the wait, or recovery would park the row
-    // under the requeue cap instead.
+    // under the requeue cap instead. Counted, since a waiting row shows on no other alert.
     let wait = |why: String| async move {
+        metrics::OPERATOR_BURN_CHECK_WAITS
+            .with_label_values(&[transaction.mint.as_str()])
+            .inc();
         BailReason {
             label,
             message: format!("burn {burn} not checked on the channel yet: {why}"),
@@ -3167,6 +3170,13 @@ mod tests {
             "not left for recovery"
         );
         assert!(row.not_before.is_some_and(|at| at > Utc::now()));
+        assert_eq!(
+            metrics::OPERATOR_BURN_CHECK_WAITS
+                .with_label_values(&[&mint.to_string()])
+                .get(),
+            1.0,
+            "the wait is counted, so a stuck burn check can alert"
+        );
     }
 
     /// Hook presence comes from the reviewed profile, never from a value this

@@ -315,6 +315,13 @@ counter_vec!(
     &["mint"]
 );
 
+counter_vec!(
+    OPERATOR_BURN_CHECK_WAITS,
+    "private_channel_operator_burn_check_waits_total",
+    "Withdrawals, public or confidential, sent back to Pending because the channel could not confirm their burn yet",
+    &["mint"]
+);
+
 // A park holds its nonce, and an unreleased nonce holds rotation for the instance.
 gauge_vec!(
     OPERATOR_CONFIDENTIAL_OLDEST_PARK_SECONDS,
@@ -733,6 +740,7 @@ pub fn init() {
         OPERATOR_CONFIDENTIAL_AES_REPAIR_DEFERRED,
         OPERATOR_CONFIDENTIAL_PENDING_UNVERIFIED,
         OPERATOR_CONFIDENTIAL_WAITS,
+        OPERATOR_BURN_CHECK_WAITS,
         OPERATOR_CONFIDENTIAL_OLDEST_PARK_SECONDS,
         OPERATOR_BITMAP_GENERATION_USED_RATIO,
         CONFIDENTIAL_MINT_POISONED,
