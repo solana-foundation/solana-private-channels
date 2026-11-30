@@ -146,6 +146,7 @@ test_preflight_cases() {
   expect_services localnet_validator_reset_drops_preserved_instance no "${common[@]}" -e reset_state=false
   # reset_state wipes the validator volume whatever validator_reset says, but only on a run
   # that includes its phase (check mode skips the wipe's shell tasks).
+  # shellcheck disable=SC2054 # comma-separated tag list for --tags
   local wipe=(--tags config_asserts,reset_state --check)
   expect_services localnet_state_reset_drops_preserved_instance no "${common[@]}" -e validator_reset=false "${wipe[@]}"
   expect_services localnet_partial_run_keeps_instance yes "${common[@]}" -e validator_reset=false
@@ -218,6 +219,7 @@ test_ghcr_scope() {
   local base=(-e env=dev -e "admin_keypair_path=$TMP/admin.json" -e "host_data_dir=$TMP/ghcr-host"
     -e permanent_delegate=De1egate11111111111111111111111111111111111
     -e image_registry=ghcr.io/owner -e "ghcr_token=$token" --tags remote_checks)
+  # shellcheck disable=SC2034 # hdr is declared but unused
   local name status hdr
   ghcr_case() {
     name="$1"
@@ -255,8 +257,11 @@ test_ghcr_scope() {
 
 # Signer backends: every var a backend needs is required and named when missing;
 # mainnet refuses keys held in memory; admin and operator differ off localnet.
+# shellcheck disable=SC2034 # read via ${!vars}
 SIGNER_VARS_vault="vault_addr vault_token vault_key_name pubkey"
+# shellcheck disable=SC2034 # read via ${!vars}
 SIGNER_VARS_turnkey="turnkey_api_public_key turnkey_api_private_key turnkey_organization_id turnkey_private_key_id pubkey"
+# shellcheck disable=SC2034 # read via ${!vars}
 SIGNER_VARS_privy="privy_app_id privy_app_secret privy_wallet_id pubkey"
 ADMIN_PUB=AdminRemote1111111111111111111111111111111
 OPERATOR_PUB=OperRemote11111111111111111111111111111111
@@ -285,7 +290,7 @@ signer_setup() {
   SIG_BASE=(-e env=dev -e "admin_keypair_path=$TMP/admin.json" -e "operator_keypair_path=$TMP/operator.json"
     -e "host_data_dir=$TMP/sig-host" -e permanent_delegate=De1egate11111111111111111111111111111111111)
   SIG_DEVNET=("${SIG_BASE[@]}" -e network=devnet -e fallback_rpc_url=https://fallback.invalid
-    -e escrow_instance_id=$INSTANCE)
+    -e "escrow_instance_id=$INSTANCE")
 }
 
 test_signers() {
@@ -454,7 +459,7 @@ test_render_signers() {
   fi
   signer_setup
   local su="$REPO/indexer/src/operator/utils/signer_util.rs" backend role want got
-  local fake=(-e pc_admin_pubkey=$ADMIN_PUB -e pc_operator_pubkey=$OPERATOR_PUB)
+  local fake=(-e "pc_admin_pubkey=$ADMIN_PUB" -e "pc_operator_pubkey=$OPERATOR_PUB")
   for backend in memory vault turnkey privy; do
     for role in admin operator; do
       if [[ $backend == memory ]]; then
@@ -548,7 +553,7 @@ test_secrets_render() {
   sentinel_secrets "$D/secrets.yml"
   local args=(-e env=dev -e "admin_keypair_path=$TMP/admin.json" -e "operator_keypair_path=$TMP/operator.json"
     -e "host_data_dir=$host" -e permanent_delegate=De1egate11111111111111111111111111111111111
-    -e network=devnet -e escrow_instance_id=$INSTANCE -e yellowstone_endpoint=https://ys.invalid -e "repo_root=$REPO")
+    -e network=devnet -e "escrow_instance_id=$INSTANCE" -e yellowstone_endpoint=https://ys.invalid -e "repo_root=$REPO")
 
   if ! playbook "$TMP/sec1.log" "$D/deploy.yml" --tags render,secrets_render -vvv --diff "${args[@]}"; then
     fail "secrets render failed"
@@ -559,6 +564,7 @@ test_secrets_render() {
   assert_no_sentinel "secrets render -vvv --diff output" "$TMP/sec1.log" "$TMP/ansible.log"
   assert_no_sentinel "rendered .env and override" "$host/config/.env" "$host/config/compose.override.yml"
 
+  # shellcheck disable=SC2034 # sv is used as a function below
   local sv
   sv() { grep -E "^$1:" "$D/secrets.yml" | sed -E "s/^$1: '?([^']*)'?$/\1/"; }
   [[ "$(asroot cat "$host/secrets/postgres-primary/POSTGRES_PASSWORD")" == "$(sv postgres_password)" ]] || fail "postgres-primary POSTGRES_PASSWORD value"

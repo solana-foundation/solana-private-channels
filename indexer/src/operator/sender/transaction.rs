@@ -835,6 +835,7 @@ pub(super) fn handle_confirmation_result<'a>(
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::NonceOutsideCurrentGeneration),
                 slot,
+                ..
             }) => {
                 metrics::OPERATOR_TRANSACTION_ERRORS
                     .with_label_values(&[pt, "nonce_outside_generation"])
@@ -1011,14 +1012,19 @@ pub(super) fn handle_confirmation_result<'a>(
             }
             Ok(ConfirmationResult::Failed {
                 error: program_error,
+                cause,
                 ..
             }) => {
                 metrics::OPERATOR_TRANSACTION_ERRORS
                     .with_label_values(&[pt, "program_error"])
                     .inc();
-                error!("Other program error: {:?}", program_error);
-                handle_permanent_failure(state, ctx, storage_tx, &format!("{:?}", program_error))
-                    .await;
+                // No escrow code: report the runtime error, e.g. a Token-2022 code on a mint.
+                let reason = match (&program_error, cause) {
+                    (None, Some(cause)) => cause,
+                    _ => format!("{:?}", program_error),
+                };
+                error!("Other program error: {}", reason);
+                handle_permanent_failure(state, ctx, storage_tx, &reason).await;
             }
             Err(e) => {
                 metrics::OPERATOR_TRANSACTION_ERRORS
@@ -2319,6 +2325,7 @@ pub(super) async fn route_poll_results(
                     extra_result.unwrap_or(Ok(ConfirmationResult::Failed {
                         error: None,
                         slot: status.slot,
+                        cause: Some(format!("{err:?}")),
                     }))
                 } else {
                     Ok(ConfirmationResult::Confirmed)
@@ -4872,6 +4879,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::NonceOutsideCurrentGeneration),
                 slot: 1,
+                cause: None,
             }),
             Signature::new_unique(),
             None,
@@ -4907,6 +4915,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: None,
                 slot: 1,
+                cause: None,
             }),
             Signature::new_unique(),
             None,
@@ -4921,6 +4930,44 @@ mod tests {
         let update = rx.recv().await.unwrap();
         assert_eq!(update.transaction_id, 11);
         assert_eq!(update.status, TransactionStatus::Failed);
+    }
+
+    /// A failure no escrow code names (a Token-2022 code on a mint) records the runtime error.
+    #[tokio::test]
+    async fn confirmation_result_other_program_error_records_cause() {
+        let mut state = make_sender_state();
+        let (tx, mut rx) = mpsc::channel(10);
+        let ctx = TransactionContext {
+            kind: TransactionKind::Mint,
+            transaction_id: Some(12),
+            withdrawal_nonce: None,
+            trace_id: None,
+            deposit_claim_lease: None,
+        };
+
+        handle_confirmation_result(
+            &mut state,
+            Ok(ConfirmationResult::Failed {
+                error: None,
+                slot: 1,
+                cause: Some("InstructionError(4, Custom(17))".to_string()),
+            }),
+            Signature::new_unique(),
+            None,
+            &ctx,
+            dummy_instruction(),
+            RetryPolicy::None,
+            &ExtraErrorCheckPolicy::None,
+            &tx,
+        )
+        .await;
+
+        let update = rx.recv().await.unwrap();
+        assert_eq!(update.status, TransactionStatus::Failed);
+        assert_eq!(
+            update.error_message.as_deref(),
+            Some("InstructionError(4, Custom(17))")
+        );
     }
 
     /// A rotation rejected with UnexpectedGeneration means one already landed.
@@ -4945,6 +4992,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::UnexpectedGeneration),
                 slot: 1,
+                cause: None,
             }),
             Signature::new_unique(),
             None,
@@ -5653,6 +5701,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::NonceAlreadyUsed),
                 slot: 1,
+                cause: None,
             }),
             Signature::new_unique(),
             None,
@@ -5784,6 +5833,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::NonceAlreadyUsed),
                 slot: 1,
+                cause: None,
             }),
             Signature::new_unique(),
             None,
@@ -5829,6 +5879,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::NonceAlreadyUsed),
                 slot: 1,
+                cause: None,
             }),
             Signature::new_unique(),
             None,
@@ -5921,6 +5972,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::NonceOutsideCurrentGeneration),
                 slot: 1,
+                cause: None,
             }),
             Signature::new_unique(),
             None,
@@ -6017,6 +6069,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::NonceOutsideCurrentGeneration),
                 slot: 1,
+                cause: None,
             }),
             rejected,
             None,
@@ -6424,6 +6477,7 @@ mod tests {
             Ok(ConfirmationResult::Failed {
                 error: Some(PrivateChannelEscrowProgramError::NonceOutsideCurrentGeneration),
                 slot: refused_at,
+                cause: None,
             }),
             refused,
             None,

@@ -111,6 +111,13 @@ if [ "$need_docker_install" = true ]; then
 
   sudo usermod -aG docker "$USER" || true
   log "If 'docker' commands fail with 'permission denied', log out and back in (or run 'newgrp docker')."
+
+  # An older daemon that apt could not restart keeps serving the old version.
+  docker_v="$(sudo docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
+  if [ -n "$docker_v" ] && ! ver_ge "$docker_v" "$DOCKER_MIN"; then
+    log "ERROR: the running docker daemon is still $docker_v (< $DOCKER_MIN). Run 'sudo systemctl restart docker' and re-run this script."
+    exit 1
+  fi
 fi
 
 # 4) k3s control-node tools (--k3s)  ---------------------------------------------

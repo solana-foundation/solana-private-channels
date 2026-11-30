@@ -68,6 +68,9 @@
 - Every deploy re-applies the Postgres superuser and replicator passwords and rewrites the replica's `primary_conninfo`, so rotating them no longer breaks the replica or backups. Failing role statements no longer echo a password into the Postgres log
 - New scripts: `scripts/rotate-secret.sh` (file or Doppler, generated or `--value-stdin`, JWT stage and `--finish`), `scripts/doppler-import.sh`, and in `scripts/devnet` the `remove_operator` and `rotate_channel_admin` commands. Runbooks [docs/runbooks/secret_rotation.md](docs/runbooks/secret_rotation.md) and [docs/runbooks/key_rotation.md](docs/runbooks/key_rotation.md)
 - `private-channel-deploy/inventory.example.ini`, `vars/devnet.example.yml`, `vars/mainnet.example.yml`, `examples/doppler/secrets.template.json` and a "Choose your setup" matrix in its README
+- Ansible deploys render `PRIVATE_CHANNEL_METRICS=true`, so the node scrape targets and the float-funded creation alerts work; the read node now honours `PRIVATE_CHANNEL_METRICS` like the write node
+- `k3s-connect.yml` and `down-k3s.yml` refuse a `k3s_token_duration` above `k3s_token_duration_max_hours`, as `k3s.yml` already did
+- `install-prereqs.sh` fails when the running Docker daemon is older than the minimum (26)
 
 ### Docs and CI
 - ctutils bumped past RUSTSEC-2026-0385; it ships in core, indexer and auth (#406)

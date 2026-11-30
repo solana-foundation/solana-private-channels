@@ -64,7 +64,9 @@ Once per instance:
 
 Once per mint:
 
-1. `block_mint` the mint's deposits, so no deposit lands while the switch flips.
+1. `allow_mint` the mint if it is not allowed yet (`configure_confidential` and `block_mint`
+   refuse a mint with no AllowedMint account), then `block_mint` its deposits, so no deposit
+   lands while the switch flips.
 2. `configure_confidential <rpc> <escrow-admin> <instance> <mint> <verified copy>`.
    It refuses a mint whose escrow account is already configured under another key.
 3. Confirm `indexer-solana` logged at INFO the line `configure_confidential` printed:

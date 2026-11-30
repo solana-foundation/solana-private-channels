@@ -24,6 +24,7 @@ for name in $names; do
     *[!A-Z0-9_]* | [0-9]*) continue ;;
   esac
   eval "path=\${$name}"
+  # shellcheck disable=SC2154 # path is assigned by the eval above
   case "$path" in
     *..*) continue ;;
     "$SECRETS_ROOT"*) ;;

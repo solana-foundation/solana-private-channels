@@ -41,6 +41,8 @@ render_with() {
 }
 
 snapshot() {
+  # Only the read needs root; the snapshot file stays user-owned on purpose.
+  # shellcheck disable=SC2024
   sudo sh -c "cd '$E2E_HOST_DATA_DIR' && find secrets -type f ! -name .salt | sort | while read -r f; do printf '%s=' \"\$f\"; cat \"\$f\"; echo; done" >"$E2E_WORK/$1.tree"
   cp "$E2E_HOST_DATA_DIR/config/.env" "$E2E_WORK/$1.env"
   cp "$E2E_HOST_DATA_DIR/config/compose.override.yml" "$E2E_WORK/$1.override"

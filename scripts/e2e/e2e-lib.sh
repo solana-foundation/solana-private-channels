@@ -157,6 +157,8 @@ tx_signers() {
     | python3 -c 'import json, sys; t = json.load(sys.stdin)["result"]["transaction"]["message"]; print(" ".join(t["accountKeys"][:t["header"]["numRequiredSignatures"]]))'
 }
 
+# Endpoints shared with the scripts that source this file.
+# shellcheck disable=SC2034
 GW=http://127.0.0.1:8899 WRITE=http://127.0.0.1:8900 READ=http://127.0.0.1:8901 AUTH=http://127.0.0.1:8903
 FEE=1000 MINW=1000
 

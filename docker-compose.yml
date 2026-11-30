@@ -232,6 +232,8 @@ services:
       - PRIVATE_CHANNEL_LOG_LEVEL=info
       - PRIVATE_CHANNEL_JSON_LOGS=false
       - PRIVATE_CHANNEL_MODE=read
+      - PRIVATE_CHANNEL_METRICS=${PRIVATE_CHANNEL_METRICS:-false}
+      - PRIVATE_CHANNEL_METRICS_PORT=${PRIVATE_CHANNEL_METRICS_PORT:-9090}
       # simulateTransaction is served here, so it applies the same admin and seize rules.
       - PRIVATE_CHANNEL_ADMIN_KEYS=${PRIVATE_CHANNEL_ADMIN_KEYS}
       - PRIVATE_CHANNEL_PERMANENT_DELEGATE
@@ -764,6 +766,10 @@ services:
       - postgres-primary-wal-archive:/wal_archive
       - ./scripts/pg-backup.sh:/usr/local/bin/pg-backup.sh:ro
     command: ["/usr/local/bin/pg-backup.sh"]
+    # The image declares a VOLUME here that the sidecar never uses; tmpfs stops a new
+    # anonymous volume being left behind on every container recreate.
+    tmpfs:
+      - /var/lib/postgresql/data
     networks:
       - private-channel-network
 
@@ -788,6 +794,10 @@ services:
       - postgres-indexer-wal-archive:/wal_archive
       - ./scripts/pg-backup.sh:/usr/local/bin/pg-backup.sh:ro
     command: ["/usr/local/bin/pg-backup.sh"]
+    # The image declares a VOLUME here that the sidecar never uses; tmpfs stops a new
+    # anonymous volume being left behind on every container recreate.
+    tmpfs:
+      - /var/lib/postgresql/data
     networks:
       - private-channel-network
 

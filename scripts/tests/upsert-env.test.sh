@@ -141,7 +141,16 @@ test_relative_path() {
   done
 }
 
-all_tests=(test_create test_append test_replace test_refuses_symlink
+# A file that ends without a newline (bench-tps/.env.sample) must not glue the new key onto its last line.
+test_append_no_final_newline() {
+  local d
+  d="$(new_case nonl)"
+  seed "$d/.env" 'A=1'
+  upsert "$d/.env" K v
+  assert_content "$d/.env" $'A=1\nK=v\n'
+}
+
+all_tests=(test_create test_append test_append_no_final_newline test_replace test_refuses_symlink
   test_refuses_dangling_symlink test_refuses_directory test_refuses_foreign_owner
   test_unwritable_dir_fails_closed test_failed_write_leaves_no_temp test_creates_private_parent_dirs
   test_relative_path)

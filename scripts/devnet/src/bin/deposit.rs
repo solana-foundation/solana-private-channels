@@ -94,10 +94,17 @@ fn main() -> Result<()> {
     println!("User ATA: {}", user_ata);
     println!("Instance ATA: {}", instance_ata);
 
-    // Check user's token balance
+    // The program refuses a missing user ATA with a bare InvalidInstructionData, and
+    // this client reads at finalized, so an ATA created seconds ago is not seen yet.
     match client.get_token_account_balance(&user_ata) {
         Ok(balance) => println!("User token balance: {}", balance.ui_amount_string),
-        Err(_) => println!("Warning: User token account not found or empty"),
+        Err(e) => {
+            return Err(format!(
+                "User token account {} not found at finalized commitment ({}); create and fund it, or wait for it to finalize, then retry",
+                user_ata, e
+            )
+            .into())
+        }
     }
 
     let instruction = Deposit {

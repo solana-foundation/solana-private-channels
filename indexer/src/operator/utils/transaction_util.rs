@@ -37,6 +37,8 @@ pub enum ConfirmationResult {
     Failed {
         error: Option<PrivateChannelEscrowProgramError>,
         slot: u64,
+        /// The runtime error as recorded, so a failure no escrow code names still says why.
+        cause: Option<String>,
     },
     /// Mint account not initialized (triggers initialization)
     MintNotInitialized,
@@ -267,7 +269,11 @@ pub async fn classify_failure(
     kind: TransactionKind,
     slot: u64,
 ) -> ConfirmationResult {
-    let failed = |error| ConfirmationResult::Failed { error, slot };
+    let failed = |error| ConfirmationResult::Failed {
+        error,
+        slot,
+        cause: Some(format!("{err:?}")),
+    };
     let solana_sdk::transaction::TransactionError::InstructionError(
         _,
         InstructionError::Custom(code),
@@ -1068,6 +1074,7 @@ mod tests {
                 Ok(ConfirmationResult::Failed {
                     error: Some(PrivateChannelEscrowProgramError::NonceOutsideCurrentGeneration),
                     slot: 4_242,
+                    ..
                 })
             ),
             "{result:?}"

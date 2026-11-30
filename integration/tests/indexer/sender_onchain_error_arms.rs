@@ -98,6 +98,7 @@ async fn nonce_outside_generation_without_nonce_routes_to_fatal_arm() {
     let result = Ok(ConfirmationResult::Failed {
         error: Some(PrivateChannelEscrowProgramError::NonceOutsideCurrentGeneration),
         slot: 1,
+        cause: None,
     });
     let update = drive_and_recv(result, RetryPolicy::Idempotent, 401).await;
     assert_eq!(update.transaction_id, 401);
@@ -122,6 +123,7 @@ async fn unmapped_program_error_routes_to_generic_failed_arm() {
     let result = Ok(ConfirmationResult::Failed {
         error: Some(PrivateChannelEscrowProgramError::InvalidMint),
         slot: 1,
+        cause: None,
     });
     let update = drive_and_recv(result, RetryPolicy::Idempotent, 402).await;
     assert_eq!(update.status, TransactionStatus::Failed);
