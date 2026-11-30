@@ -229,18 +229,20 @@ held and nothing is minted for its undecrypted deposits.
      credited by an earlier release refuses with `ConsumedMintMismatch` (the rebuilt row
      has amount 0, the channel mint has the credited amount) until that row is handled
      by hand. [Escalate](_escalation.md) (Tier 1) and stop here.
-2. Load the right key (`ESCROW_CONFIDENTIAL_KEYS`, the instance key), restart the
-   services.
-3. Stop every indexer and operator on the database (`indexer-solana`,
+2. Stop every indexer and operator on the database (`indexer-solana`,
    `indexer-private-channel`, `operator-solana` and `operator-private-channel`): each
    holds the live-state lock shared, and recover takes it exclusively and refuses during
-   a resync. Then run `indexer confidential-recover --mint <mint>`. It first checks
+   a resync. Do not restart them yet: the escrow indexer refuses to boot while the mint
+   is poisoned.
+3. Load the right key (`ESCROW_CONFIDENTIAL_KEYS`, the instance key) and run
+   `indexer confidential-recover --mint <mint>` with it. It first checks
    the mint's escrow account is configured under the loaded key and refuses
    otherwise; then it re-decrypts every flagged row from its raw bytes in one
    database transaction and clears the flags; it exits non-zero if any row still
    does not decrypt. Rerunning is safe.
-4. Start the indexers and operators again. The recovered deposits are minted on the
-   channel, the gauge drops to 0 and reconciliation counts the mint again.
+4. Start the indexers and operators again with the right key loaded. The recovered
+   deposits are minted on the channel, the gauge drops to 0 and reconciliation counts
+   the mint again. Clear the outage halt flag if the poisoned mint raised one.
 5. Re-arm the parked withdrawals.
 
 **Resync.** An escrow resync decrypts with the instance key only, so it requires

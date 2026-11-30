@@ -4821,11 +4821,17 @@ mod tests {
     #[tokio::test]
     async fn a_non_public_hold_is_a_dark_tick() {
         use crate::operator::confidential_custody::tests::{healthy, stale_aes_unreadable_gap};
+        use crate::operator::escrow_sweep::tests::confidential_balances;
         use crate::storage::common::models::{DbTransactionBuilder, TransactionType};
         let keys = private_channel_confidential::test_support::keys();
-        for label in ["stale_aes", "poisoned"] {
+        // With no streak the fence could open on a complete tick, so only that arm proves it shut.
+        let cases = ["stale_aes", "pending_too_large", "poisoned"]
+            .into_iter()
+            .flat_map(|label| [(label, 0), (label, 1)]);
+        for (label, streak) in cases {
             let balances = match label {
                 "stale_aes" => stale_aes_unreadable_gap(&keys),
+                "pending_too_large" => confidential_balances(&keys, &[(1 << 57, 0)], 0, 0, (0, 0)),
                 _ => healthy(&keys),
             };
             // Supply far above custody: if the mint were compared it would breach.
@@ -4842,9 +4848,10 @@ mod tests {
                 );
             }
             let mut counters = BreachCounters {
-                supply: HashMap::from([(mint, 1)]),
+                supply: HashMap::from([(mint, streak)]),
                 ..Default::default()
             };
+            counters.supply.retain(|_, n| *n > 0);
             let (mut halted, mut input_dark) = (false, 0);
             for tick in 1..=INPUT_DARK_HALT_TICKS {
                 let _ = run_tick_full(
@@ -4875,8 +4882,8 @@ mod tests {
             assert!(reason.contains(&mint.to_string()), "{label}: {reason}");
             assert!(reason.contains(label), "{label}: {reason}");
             assert_eq!(
-                counters.supply.get(&mint).copied(),
-                Some(1),
+                counters.supply.get(&mint).copied().unwrap_or(0),
+                streak,
                 "{label}: streak carried over"
             );
             assert_eq!(counters.held_since[&mint].0, label);

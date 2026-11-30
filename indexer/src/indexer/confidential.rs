@@ -225,11 +225,16 @@ pub async fn check_keys_at_boot(
         .await?
         .into_iter()
         .map(|(mint, _)| mint);
-    // A recorded foreign configure may be a mint with no other row yet; the chain still judges it.
-    let recorded = storage.get_confidential_foreign_mints().await?;
+    // A recorded foreign configure may be a mint with no other row yet. It stays foreign unless
+    // the chain shows our key, so a lagging node that misses the configure cannot clear it.
+    let recorded: BTreeSet<String> = storage
+        .get_confidential_foreign_mints()
+        .await?
+        .into_iter()
+        .collect();
     for mint in listed
         .chain(storage.get_unlisted_mints().await?)
-        .chain(recorded)
+        .chain(recorded.iter().cloned())
     {
         if let Ok(mint) = Pubkey::from_str(&mint) {
             if !mints.contains(&mint) {
@@ -247,7 +252,8 @@ pub async fn check_keys_at_boot(
         .map(|(mint, key)| (mint.to_string(), key))
         .collect();
     if configured.is_empty() {
-        return Ok(BTreeSet::new());
+        recorded.iter().for_each(|mint| report_poisoned(mint));
+        return Ok(recorded);
     }
     let Some(keys) = keys else {
         return Err(IndexerError::ConfidentialKeys {
@@ -272,6 +278,15 @@ pub async fn check_keys_at_boot(
         error!(%mint, "escrow account configured with another key; the mint is poisoned");
         report_poisoned(mint);
         foreign.insert(mint.clone());
+    }
+    for mint in &recorded {
+        let confirmed_ours = configured
+            .iter()
+            .any(|(m, pubkey)| m == mint && *pubkey == ours);
+        if !confirmed_ours && foreign.insert(mint.clone()) {
+            warn!(%mint, "recorded foreign configure not confirmed on chain; keeping the mint parked");
+            report_poisoned(mint);
+        }
     }
     Ok(foreign)
 }
@@ -769,26 +784,42 @@ mod tests {
     }
 
     /// A recorded foreign configure is checked even when the mint has no other row, which is the
-    /// restart case before any deposit or status change for it. The chain still decides.
+    /// restart case before any deposit or status change for it. Only a read showing our key
+    /// clears it; a node that has not seen the configure yet leaves it parked.
     #[tokio::test]
-    async fn boot_check_flags_a_recorded_foreign_mint_the_database_does_not_list() {
-        let (foreign, ours) = ([33u8; 32], [34u8; 32]);
-        let foreign_mint = Pubkey::new_from_array(foreign).to_string();
+    async fn boot_check_keeps_a_recorded_foreign_mint_until_the_chain_shows_our_key() {
+        let (foreign, ours, lagging) = ([33u8; 32], [34u8; 32], [35u8; 32]);
+        let name = |bytes| Pubkey::new_from_array(bytes).to_string();
         let (storage, mock) = storage_with(vec![]);
         with_token_2022_mints(&mock, &[MINT]);
         mock.confidential_foreign_mints.lock().unwrap().extend([
-            foreign_mint.clone(),
-            Pubkey::new_from_array(ours).to_string(),
+            name(foreign),
+            name(ours),
+            name(lagging),
         ]);
         let source = accounts(&[
             (MINT, cts::keys().pubkey()),
             (foreign, cts::other_keys().pubkey()),
             (ours, cts::keys().pubkey()),
         ]);
-        let foreign = check_keys_at_boot(&storage, Some(&cts::keys()), None, &source, &instance())
+        let parked = check_keys_at_boot(&storage, Some(&cts::keys()), None, &source, &instance())
             .await
             .unwrap();
-        assert_eq!(foreign, BTreeSet::from([foreign_mint]));
+        assert_eq!(parked, BTreeSet::from([name(foreign), name(lagging)]));
+        // A node that shows no configured account at all keeps every recorded mint.
+        let parked = check_keys_at_boot(
+            &storage,
+            Some(&cts::keys()),
+            None,
+            &accounts(&[]),
+            &instance(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            parked,
+            BTreeSet::from([name(foreign), name(ours), name(lagging)])
+        );
     }
 
     #[tokio::test]
