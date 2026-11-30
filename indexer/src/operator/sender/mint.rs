@@ -897,6 +897,11 @@ impl ConsumedClaims {
         }
     }
 
+    /// The channel these claims read. The release path also checks burns against it.
+    pub(crate) fn channel_rpc(&self) -> &RpcClientWithRetry {
+        &self.rpc
+    }
+
     async fn ensure_index_ready(&self) -> Result<(), String> {
         self.index_ready
             .get_or_try_init(|| ensure_address_index(&self.rpc))

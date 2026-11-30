@@ -177,7 +177,7 @@ gauge_vec!(
 gauge_vec!(
     OPERATOR_PUBLIC_WITHDRAWALS_WAITING,
     "private_channel_operator_public_withdrawals_waiting",
-    "Public withdrawals on a configured mint waiting in Pending for their custody to be provable",
+    "Public withdrawals waiting in Pending, for their custody to be provable (configured mints) or for the channel to confirm their burn",
     &["program_type"]
 );
 
@@ -230,8 +230,10 @@ pub const BAIL_REASON_DESTINATION_REFUSES_CREDITS: &str = "destination_refuses_c
 /// Deposit-side: no `mints` row, so the fee and minimum the channel's withdraw
 /// config needs are unknown.
 pub const BAIL_REASON_WITHDRAW_CONFIG_UNKNOWN: &str = "withdraw_config_unknown";
+/// The channel no longer holds the burn, or holds it as failed: paying would pay twice.
+pub const BAIL_REASON_BURN_NOT_ON_CHANNEL: &str = "burn_not_on_channel";
 
-pub const BAIL_REASONS: [&str; 10] = [
+pub const BAIL_REASONS: [&str; 11] = [
     BAIL_REASON_UNSUPPORTED_MINT,
     BAIL_REASON_WITHDRAWALS_BLOCKED,
     BAIL_REASON_TARGET_MINT_MISSING,
@@ -242,6 +244,7 @@ pub const BAIL_REASONS: [&str; 10] = [
     BAIL_REASON_MINT_PROFILE_MISMATCH,
     BAIL_REASON_DESTINATION_REFUSES_CREDITS,
     BAIL_REASON_WITHDRAW_CONFIG_UNKNOWN,
+    BAIL_REASON_BURN_NOT_ON_CHANNEL,
 ];
 
 // Confidential withdrawals: park labels, and the sender's applies and AES repairs.

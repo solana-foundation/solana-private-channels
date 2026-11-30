@@ -47,6 +47,7 @@
 - Runbook `docs/runbooks/confidential_transfers.md` (setup ceremony with backup verification and a quarterly backup drill, one entry per confidential park label and alert) and `docs/CONFIDENTIAL_SCOPE_CORRECTIONS.md`
 
 ### Indexer and operators
+- The withdraw operator checks that the channel still holds a withdrawal's burn right before releasing it. A burn the channel no longer has, or holds as failed, parks the row in manual review (`burn_not_on_channel`); a channel that cannot answer yet makes the row wait. This catches a channel restored without the indexer DB, for withdrawals not yet released ([docs/PITR.md](docs/PITR.md))
 - The escrow operator creates channel mints with `InitializePermanentDelegate(OPERATOR_PERMANENT_DELEGATE)` and `InitializeMint2`, and never mints into a channel mint whose delegate is missing or another key (manual review, `permanent delegate mismatch`)
 - Solvency reconciliation reads channel supply from Token-2022 mints
 

@@ -44,6 +44,7 @@ use private_channel_escrow_program_client::programs::PRIVATE_CHANNEL_ESCROW_PROG
 use private_channel_escrow_program_client::AllowedMint;
 use private_channel_metrics::MetricLabel;
 use solana_sdk::pubkey::Pubkey;
+use solana_sdk::signature::Signature;
 use spl_associated_token_account::get_associated_token_address_with_program_id;
 use spl_token_2022::extension::ExtensionType;
 use std::str::FromStr;
@@ -1512,6 +1513,102 @@ async fn attach_hook_extras(
     Ok(None)
 }
 
+/// Park a release whose burn the channel no longer holds. A channel restored without the
+/// indexer DB can erase a burn that a pending row still names, and paying it pays twice.
+/// A channel that cannot answer yet makes the row wait. `None` means send.
+async fn check_burn_on_channel(
+    processor_state: &ProcessorState,
+    transaction: &DbTransaction,
+) -> Result<Option<BailReason>, OperatorError> {
+    let Some(claims) = &processor_state.consumed else {
+        return Ok(None);
+    };
+    let channel = claims.channel_rpc();
+    let (Ok(burn), Ok(burn_slot)) = (
+        Signature::from_str(&transaction.signature),
+        u64::try_from(transaction.slot),
+    ) else {
+        return Err(OperatorError::Program(ProgramError::InvalidBuilder {
+            reason: format!(
+                "withdrawal row {} has an unreadable burn signature or slot",
+                transaction.id
+            ),
+        }));
+    };
+    let label = metrics::BAIL_REASON_BURN_NOT_ON_CHANNEL;
+    // An expired release journal must not block the wait, or recovery would park the row
+    // under the requeue cap instead.
+    let wait = |why: String| async move {
+        BailReason {
+            label,
+            message: format!("burn {burn} not checked on the channel yet: {why}"),
+            wait: true,
+            expired_below: match processor_state.mint_cache.rpc_client() {
+                Some(rpc) => {
+                    expired_journal_height(
+                        processor_state.mint_cache.storage(),
+                        rpc,
+                        transaction.id,
+                    )
+                    .await
+                }
+                None => None,
+            },
+        }
+    };
+
+    // Read first: a node serving a block at or after the burn slot holds every block up to
+    // it, so the status read next cannot come from before the burn.
+    let reached = match channel.get_blocks_with_limit(burn_slot, 1).await {
+        Ok(slots) => !slots.is_empty(),
+        Err(e) => return Ok(Some(wait(format!("block list unreadable: {e}")).await)),
+    };
+    let status = match channel.get_signature_statuses_with_history(&[burn]).await {
+        Ok(response) if response.value.len() == 1 => response.value.into_iter().next().flatten(),
+        Ok(response) => {
+            let entries = response.value.len();
+            return Ok(Some(
+                wait(format!(
+                    "status reply has {entries} entries for 1 signature"
+                ))
+                .await,
+            ));
+        }
+        Err(e) => return Ok(Some(wait(format!("status unreadable: {e}")).await)),
+    };
+    match status {
+        Some(status) if status.err.is_none() => return Ok(None),
+        Some(_) => {}
+        None if !reached => {
+            return Ok(Some(
+                wait(format!("the channel has not reached slot {burn_slot}")).await,
+            ))
+        }
+        None => match channel.get_first_available_block().await {
+            Ok(floor) if burn_slot < floor => {
+                warn!(
+                    txn_id = transaction.id,
+                    %burn,
+                    burn_slot,
+                    floor,
+                    "Burn is below the channel's retained history; releasing it unchecked"
+                );
+                return Ok(None);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Ok(Some(
+                    wait(format!("first available block unreadable: {e}")).await,
+                ))
+            }
+        },
+    }
+    Ok(Some(BailReason::new(
+        label,
+        format!("burn {burn} at slot {burn_slot} is missing or failed on the channel"),
+    )))
+}
+
 pub async fn process_release_funds(
     processor_state: &mut ProcessorState,
     mut fetcher_rx: mpsc::Receiver<DbTransaction>,
@@ -1632,6 +1729,12 @@ pub async fn process_release_funds(
                 )
                 .await?
                 {
+                    park_row(&storage, &storage_tx, pt_label, &transaction, bail).await;
+                    return Ok(());
+                }
+
+                // Last before the send: a channel restored on its own can erase this burn.
+                if let Some(bail) = check_burn_on_channel(processor_state, &transaction).await? {
                     park_row(&storage, &storage_tx, pt_label, &transaction, bail).await;
                     return Ok(());
                 }
@@ -2861,6 +2964,209 @@ mod tests {
             matches!(builder, Some(TransactionBuilder::ReleaseFunds(_))),
             "the withdrawal must be dispatched"
         );
+    }
+
+    /// Answer one channel RPC `method` with `result`.
+    fn mock_channel_reply(
+        server: &mut mockito::ServerGuard,
+        method: &str,
+        result: serde_json::Value,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(format!(
+                r#""method"\s*:\s*"{method}""#
+            )))
+            .with_status(200)
+            .with_body(
+                serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string(),
+            )
+            .create()
+    }
+
+    /// A channel restored without the indexer DB can lose a burn that a pending row still
+    /// names, so a release goes out only while the channel holds its burn. A channel that
+    /// cannot answer yet makes the row wait instead of failing the pipeline.
+    #[tokio::test]
+    async fn a_release_is_sent_only_while_the_channel_holds_its_burn() {
+        let burn_slot: u64 = 1_000;
+        let later_block = burn_slot + 5;
+        let landed = serde_json::json!({
+            "slot": burn_slot, "confirmations": null, "err": null,
+            "status": { "Ok": null }, "confirmationStatus": "finalized"
+        });
+        let failed = serde_json::json!({
+            "slot": burn_slot, "confirmations": null, "err": "AccountInUse",
+            "status": { "Err": "AccountInUse" }, "confirmationStatus": "finalized"
+        });
+        let absent = serde_json::Value::Null;
+        // (case, blocks from the burn slot, or None for an unreachable channel, burn status,
+        //  first available block, want)
+        type Case = (
+            &'static str,
+            Option<Vec<u64>>,
+            serde_json::Value,
+            u64,
+            &'static str,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "burn on the channel",
+                Some(vec![burn_slot]),
+                landed,
+                0,
+                "sent",
+            ),
+            (
+                "burn failed on the channel",
+                Some(vec![burn_slot]),
+                failed,
+                0,
+                "parked",
+            ),
+            (
+                "burn missing past its slot",
+                Some(vec![later_block]),
+                absent.clone(),
+                0,
+                "parked",
+            ),
+            (
+                "channel not at the burn slot yet",
+                Some(vec![]),
+                absent.clone(),
+                0,
+                "waiting",
+            ),
+            (
+                "burn below the retained history",
+                Some(vec![later_block]),
+                absent.clone(),
+                burn_slot + 1,
+                "sent",
+            ),
+            ("channel unreachable", None, absent, 0, "waiting"),
+        ];
+        for (case, blocks, burn_status, first_available_block, want) in cases {
+            let mint = Pubkey::new_unique();
+            let mock = MockStorage::new();
+            let storage = Arc::new(Storage::Mock(mock.clone()));
+            insert_mint_row(&storage, &mint);
+            let mut channel = mockito::Server::new_async().await;
+            let _channel_replies = blocks.map(|blocks| {
+                [
+                    mock_channel_reply(&mut channel, "getBlocksWithLimit", serde_json::json!(blocks)),
+                    mock_channel_reply(
+                        &mut channel,
+                        "getSignatureStatuses",
+                        serde_json::json!({ "context": { "slot": later_block }, "value": [burn_status] }),
+                    ),
+                    mock_channel_reply(
+                        &mut channel,
+                        "getFirstAvailableBlock",
+                        serde_json::json!(first_available_block),
+                    ),
+                ]
+            });
+            let mut ps = processor_state_answering(
+                &storage,
+                allowed_mint_account_response(500, true, false),
+            );
+            ps.consumed = Some(crate::operator::sender::ConsumedClaims::new(
+                crate::operator::sender::ConsumedSetCache::with_entries(&[mint], vec![]),
+                Arc::new(rpc_at(&channel.url())),
+                true,
+            ));
+            let mut withdrawal = withdrawal_for(&mint, 5);
+            withdrawal.signature = solana_sdk::signature::Signature::new_unique().to_string();
+            withdrawal.slot = burn_slot as i64;
+
+            let (outcome, update, builder) = run_one_withdrawal(&mut ps, storage, withdrawal).await;
+
+            assert!(outcome.is_ok(), "{case}: {outcome:?}");
+            let row_status = mock.pending_transactions.lock().unwrap()[0].status;
+            let parked = update.and_then(|parked| parked.error_message);
+            let got = match (&builder, parked.as_deref(), row_status) {
+                (Some(TransactionBuilder::ReleaseFunds(_)), None, _) => "sent",
+                (None, Some(message), _) if message.starts_with("burn_not_on_channel") => "parked",
+                (None, None, TransactionStatus::Pending) => "waiting",
+                _ => "something else",
+            };
+            assert_eq!(
+                got, want,
+                "{case}: park message {parked:?}, row {row_status:?}"
+            );
+        }
+    }
+
+    /// A row whose earlier release attempt expired still waits for an unreachable channel.
+    /// Left in `Processing`, recovery would requeue it until the cap parked it under the
+    /// wrong label.
+    #[tokio::test]
+    async fn a_row_with_an_expired_release_attempt_waits_for_the_channel() {
+        let expired_height: i64 = 100;
+        let confirmed_height = 400;
+        let mint = Pubkey::new_unique();
+        let mock = MockStorage::new();
+        let storage = Arc::new(Storage::Mock(mock.clone()));
+        insert_mint_row(&storage, &mint);
+        let mut withdrawal = withdrawal_for(&mint, 5);
+        withdrawal.signature = solana_sdk::signature::Signature::new_unique().to_string();
+        mock.release_signatures.lock().unwrap().insert(
+            withdrawal.id,
+            vec![crate::storage::common::models::StoredSig {
+                signature: solana_sdk::signature::Signature::new_unique().to_string(),
+                last_valid_block_height: expired_height,
+                blockhash_slot: Some(8),
+            }],
+        );
+        let mut target = std::collections::HashMap::new();
+        target.insert(
+            RpcRequest::GetAccountInfo,
+            allowed_mint_account_response(500, true, false),
+        );
+        target.insert(
+            RpcRequest::GetBlockHeight,
+            serde_json::json!(confirmed_height),
+        );
+        target.insert(
+            RpcRequest::GetSignatureStatuses,
+            serde_json::json!({ "context": { "slot": 500 }, "value": [null] }),
+        );
+        let mut ps = ProcessorState {
+            admin_pubkey: Pubkey::new_unique(),
+            release_funds_state: Some(make_release_funds_state()),
+            mint_cache: crate::operator::MintCache::with_rpc(
+                storage.clone(),
+                Arc::new(RpcClientWithRetry::new_mocked(target)),
+            ),
+            consumed: Some(crate::operator::sender::ConsumedClaims::new(
+                crate::operator::sender::ConsumedSetCache::with_entries(&[mint], vec![]),
+                Arc::new(unreachable_rpc()),
+                true,
+            )),
+            confidential_keys: None,
+        };
+
+        let (outcome, update, builder) = run_one_withdrawal(&mut ps, storage, withdrawal).await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            update.is_none(),
+            "{:?}",
+            update.and_then(|u| u.error_message)
+        );
+        assert!(
+            builder.is_none(),
+            "nothing is sent before the burn is checked"
+        );
+        let row = mock.pending_transactions.lock().unwrap()[0].clone();
+        assert_eq!(
+            row.status,
+            TransactionStatus::Pending,
+            "not left for recovery"
+        );
+        assert!(row.not_before.is_some_and(|at| at > Utc::now()));
     }
 
     /// Hook presence comes from the reviewed profile, never from a value this

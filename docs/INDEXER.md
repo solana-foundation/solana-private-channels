@@ -283,7 +283,7 @@ Polls database for pending transactions with row-level locking to prevent duplic
 
 Validates transactions and builds Solana instructions that are managed by the Solana Private Channels instance's authorized operators/admins. The processor is responsible for two main tasks:
 - Processing deposits (Mainnet → Solana Private Channels) - handles building a `MintTo` instruction for the user on the Solana Private Channels payment channel.
-- Processing withdrawals (Solana Private Channels to Mainnet) - handles building a `ReleaseFunds` instruction for the user on Mainnet, which consumes that withdrawal's nonce in the escrow instance's withdrawal bitmap.
+- Processing withdrawals (Solana Private Channels to Mainnet) - handles building a `ReleaseFunds` instruction for the user on Mainnet, which consumes that withdrawal's nonce in the escrow instance's withdrawal bitmap. Right before the send it checks the channel still holds the burn; a missing or failed burn parks the row (`burn_not_on_channel`).
 
 **Location**: [`indexer/src/operator/processor.rs`](../indexer/src/operator/processor.rs)
 

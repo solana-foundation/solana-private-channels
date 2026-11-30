@@ -57,6 +57,7 @@ use {
         signature::{Keypair, Signature, Signer},
         transaction::Transaction,
     },
+    solana_system_interface::instruction::transfer,
     std::{sync::Arc, time::Duration},
     test_utils::mint_helper::TEST_WITHDRAW_FEE,
     test_utils::operator_helper::{same_host_fallback_url, OperatorHandle},
@@ -444,6 +445,23 @@ async fn set_mint_gates(
     Ok(())
 }
 
+/// The validator plays the channel here, and the operator releases only a burn the channel
+/// holds, so a seeded withdrawal names a transaction that landed.
+async fn land_stand_in_burn(
+    client: &RpcClient,
+    payer: &Keypair,
+) -> Result<Signature, Box<dyn std::error::Error>> {
+    let blockhash = client.get_latest_blockhash().await?;
+    // Above the rent-exempt minimum, so the new account is accepted.
+    let transaction = Transaction::new_signed_with_payer(
+        &[transfer(&payer.pubkey(), &Pubkey::new_unique(), 1_000_000)],
+        Some(&payer.pubkey()),
+        &[payer],
+        blockhash,
+    );
+    Ok(client.send_and_confirm_transaction(&transaction).await?)
+}
+
 fn make_withdrawal(
     signature: String,
     mint: Pubkey,
@@ -548,7 +566,7 @@ async fn deposit_blocked_mint_still_releases() -> Result<(), Box<dyn std::error:
 
     set_mint_gates(&env.client, &admin, env.instance, env.mint, true, false).await?;
 
-    let signature = Signature::new_unique().to_string();
+    let signature = land_stand_in_burn(&env.client, &admin).await?.to_string();
     env.storage
         .insert_db_transaction(&make_withdrawal(
             signature.clone(),

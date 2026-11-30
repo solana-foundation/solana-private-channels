@@ -1536,13 +1536,13 @@ groups:
               refId: C
 
       - uid: public-withdrawal-wait-age
-        title: "A public withdrawal has waited over 15 minutes for its custody check"
+        title: "A public withdrawal has waited over 15 minutes for its custody or burn check"
         condition: C
         for: 0s
         noDataState: OK
         execErrState: Error
         annotations:
-          summary: "Withdraw operator {{ $labels.job }}: the oldest public withdrawal on a configured mint has waited {{ $values.A }}s for its custody to be provable (a release of the mint not yet recorded, or a lagging confidential balance). At 30 minutes it parks public_balance_low. Runbook: docs/runbooks/confidential_transfers.md, section public_balance_low."
+          summary: "Withdraw operator {{ $labels.job }}: the oldest public withdrawal has waited {{ $values.A }}s, either for its custody to be provable on a configured mint (a release of the mint not yet recorded, or a lagging confidential balance), or for the channel to confirm its burn (log `not checked on the channel yet`). A custody wait parks public_balance_low at 30 minutes; a burn wait never parks, so check the channel read node. Runbook: docs/runbooks/confidential_transfers.md, section public_balance_low."
         labels:
           severity: warning
         data:

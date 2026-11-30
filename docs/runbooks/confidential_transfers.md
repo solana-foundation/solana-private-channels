@@ -302,7 +302,10 @@ its last valid block height at confirmed commitment and none landed; until then 
 `processing`. After 30 minutes from the first wait the row parks `public_balance_low`
 (`... after 30 min; rule out a drain`). Waiting rows show on
 `private_channel_operator_public_withdrawals_waiting`, and the
-`public-withdrawal-wait-age` alert fires when the oldest has waited over 15 minutes.
+`public-withdrawal-wait-age` alert fires when the oldest has waited over 15 minutes. A
+public withdrawal waiting for the channel to confirm its burn (`not checked on the channel
+yet` in the operator log) shows on the same gauge and alert. That wait never parks; check
+the channel read node.
 
 1. Rule out a drain first: the mint's permanent delegate (if any) can move public funds
    but not confidential ones. Check `private_channel_reconciliation_confidential_mismatch{mint}`

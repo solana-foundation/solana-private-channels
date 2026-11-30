@@ -110,6 +110,7 @@ have prefixes.
 | `escrow ATA frozen for mint:` | A.non-halting | no | pre-flight |
 | `refuses non-confidential credits` | A.non-halting | no | pre-flight |
 | `withdrawals blocked for mint:` | A.non-halting | no | allowlist gate |
+| `burn_not_on_channel:` | L - burn not on the channel | no | burn check before the send |
 | `remint failed:` | B - stranded after remint failure | no | `sender/remint.rs` |
 | `remint idempotency classification unavailable` | C - ambiguous (RPC unreachable) | no | `sender/remint.rs` |
 | `but the bitmap is on generation` together with `no signatures to verify` | H - rotated past generation (use this, not C) | no | `sender/transaction.rs` |
@@ -923,6 +924,21 @@ had recorded a release for this nonce, so the claim refused. Nothing was reminte
 2. If it landed for this withdrawal, the user was paid: mark the row `completed` with that
    signature. Do not remint.
 3. If the record does not match this withdrawal, [escalate](_escalation.md) (Tier 2).
+
+## Path L - burn not on the channel
+
+`error_message` starts with `burn_not_on_channel:`. Right before the release, the channel
+already served blocks past the row's `slot` but had no successful transaction for its burn
+`signature`. Nothing was broadcast. The usual cause is a channel restored without the
+indexer DB, and the user's channel balance then still holds the amount. **Do not re-arm**
+while the burn is missing: paying it would pay twice.
+
+1. Check the burn as in [Path F Step 2](#step-2---check-whether-the-burn-landed-on-the-privatechannel-side).
+2. If it landed after all, re-arm the row to `pending` (Path A.non-halting re-arm).
+3. If it did not, find the restore and fix the skew as for a
+   [channel fence refusal](../PITR.md#what-a-refusal-after-a-restore-means): restore the
+   indexer DB to a target at least 60 seconds before the channel's, which drops this row.
+   If no restore explains it, [escalate](_escalation.md) (Tier 2).
 
 ## Post-incident artifacts (required)
 
