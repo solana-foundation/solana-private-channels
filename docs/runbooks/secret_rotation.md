@@ -150,10 +150,13 @@ goes through the environment, never a command line. Restart the replica rather t
 NEW="$(. scripts/env-resolve.sh && resolve_var POSTGRES_REPLICATION_PASSWORD .env)"
 printf '%s\n' '\set pw `printenv PW`' "ALTER ROLE <replication_user> PASSWORD :'pw';" \
   | PW="$NEW" docker exec -i -e PW private-channel-postgres-primary psql -U <postgres_user> -d postgres
-printf '%s\n' '\set pw `printenv PW`' \
-  "SELECT format('user=<replication_user> password=%s host=postgres-primary port=5432', :'pw') AS ci \gset" \
-  "ALTER SYSTEM SET primary_conninfo = :'ci';" \
-  | PW="$NEW" docker exec -i -e PW private-channel-postgres-replica psql -U <postgres_user> -d postgres
+# conninfo syntax: quote the password and escape its \ and ' so spaces survive.
+PW="$NEW" docker exec -i -e PW private-channel-postgres-replica psql -U <postgres_user> -d postgres <<'SQL'
+\set pw `printenv PW`
+SELECT format('user=<replication_user> password=''%s'' host=postgres-primary port=5432',
+  replace(replace(:'pw', '\', '\\'), '''', '\''')) AS ci \gset
+ALTER SYSTEM SET primary_conninfo = :'ci';
+SQL
 unset NEW
 docker restart private-channel-postgres-replica private-channel-pg-backup-primary
 ```
