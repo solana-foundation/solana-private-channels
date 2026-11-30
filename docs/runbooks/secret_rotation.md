@@ -147,7 +147,7 @@ goes through the environment, never a command line. Restart the replica rather t
 `pg_reload_conf()`: a reload logs the new `primary_conninfo`, password included.
 
 ```bash
-NEW="$(grep '^POSTGRES_REPLICATION_PASSWORD=' .env | cut -d= -f2-)"
+NEW="$(. scripts/env-resolve.sh && resolve_var POSTGRES_REPLICATION_PASSWORD .env)"
 printf '%s\n' '\set pw `printenv PW`' "ALTER ROLE <replication_user> PASSWORD :'pw';" \
   | PW="$NEW" docker exec -i -e PW private-channel-postgres-primary psql -U <postgres_user> -d postgres
 printf '%s\n' '\set pw `printenv PW`' \

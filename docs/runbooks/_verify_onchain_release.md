@@ -40,6 +40,7 @@ SELECT id,
        status,
        counterpart_signature,
        remint_signatures,
+       created_at,
        updated_at
   FROM transactions
  WHERE id = :transaction_id;

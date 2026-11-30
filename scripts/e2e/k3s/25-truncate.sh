@@ -40,6 +40,8 @@ grep -qiE 'withdraw-indexer-db-url|withdraw indexer' <<<"$out" || die "a missing
 ok "a missing --withdraw-indexer-db-url is refused"
 # Checkpoint gate: stall the withdraw indexer until the channel tip is more than the cut's
 # keep-slots past where it stopped, so its checkpoint is behind the cut, then cut.
+# Restore the withdraw indexer on every exit, including a failed slot read or timeout.
+trap 'hk -n $NS scale sts/indexer-private-channel --replicas=1 >>"$LOG"' EXIT
 hk -n $NS scale sts/indexer-private-channel --replicas=0 >>"$LOG"
 pf $NS svc/write-node 18910:8900
 pf $NS svc/read-node 18901:8901
