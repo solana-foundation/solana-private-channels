@@ -72,7 +72,8 @@ gateway_enforce_jwt: true
 # gateway_whitelist_instance: <escrow instance PDA>
 
 # gateway_whitelist_reads_per_second: max Mainnet reads per second the check makes;
-# past it, withdrawals go unchecked. Keep it below the RPC key's plan. Default 20 in
+# past it, or past one client IP's tenth of it, withdrawals go unchecked. Keep it
+# below the RPC key's plan. Default 20 in
 # vars/common.yml.
 # gateway_whitelist_reads_per_second: 20
 
@@ -150,3 +151,7 @@ monitoring_postgres_exporter_port: 9187
 # Indexer postgres-exporter needs a distinct host port from the primary
 # exporter (9187) so both can be scraped without colliding.
 monitoring_postgres_exporter_indexer_port: 9188
+
+# Float-funded (gasless) account creations the write node allows per block, at least 4.
+# Lower bounds storage growth under abuse; higher leaves room for gasless bursts.
+# max_float_funded_creations_per_block: 8

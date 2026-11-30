@@ -5,7 +5,8 @@
 cp .env.example .env
 # Edit .env with your keys
 # Required (no defaults shipped): set POSTGRES_PASSWORD and POSTGRES_REPLICATION_PASSWORD
-# (and JWT_SECRET if enabling auth, ADMIN_PRIVATE_KEY for the operator) or services fail to start
+# (and JWT_SIGNING_KEY, JWT_PUBLIC_KEY from scripts/jwt-keypair.sh if enabling auth,
+# ADMIN_PRIVATE_KEY, and OPERATOR_PRIVATE_KEY for the withdraw operator) or services fail to start
 # Generate strong values with: openssl rand -hex 32
 ```
 
@@ -13,8 +14,8 @@ cp .env.example .env
 
 Steps 1-3 below are escrow governance and are signed by `keypairs/escrow-admin.json`,
 the `Instance.admin` key. The services run as a *different* key, the channel admin in
-`ADMIN_PRIVATE_KEY`, which holds receipt-mint authority and is what step 2 registers as
-the operator. Keep them separate: `SetNewAdmin` only rewrites `Instance.admin`, so a key
+`ADMIN_PRIVATE_KEY`, which holds receipt-mint authority. Step 2 registers the withdraw
+operator, never the channel admin. Keep them separate: `SetNewAdmin` only rewrites `Instance.admin`, so a key
 that is also the channel admin keeps its receipt-mint authority and its Operator PDA
 after a handover and can still drain escrow custody.
 
@@ -39,7 +40,7 @@ cargo run --bin create_instance -- \
 ```
 
 ## 2. Add Operator
-`<OPERATOR_PUBKEY>` is the withdraw operator's key (`solana-keygen pubkey keypairs/withdraw-operator.json` after `make build-devnet`), not the channel admin key.
+`<OPERATOR_PUBKEY>` is the withdraw operator's key (`solana-keygen pubkey keypairs/withdraw-operator.json` after `make build-devnet`), not the channel admin key. An instance set up before this registered the channel admin; remove that Operator PDA as [UPGRADING.md](../../UPGRADING.md#secrets-management-upgrade) describes.
 ```bash
 cargo run --bin add_operator -- \
   https://api.devnet.solana.com \
@@ -83,7 +84,7 @@ cargo run --bin withdraw -- \
 ```
 Prints the mint's withdraw fee and minimum before sending, and stops if `<AMOUNT>` is below the minimum. The balance must cover `<AMOUNT>` plus the fee, and only `<AMOUNT>` is released on Solana. The operator admin withdraws without either.
 
-The tool reads the mint's withdraw config before sending. With JWT on (`JWT_SECRET` set) the public gateway refuses that read without a token, so point it at the read node: `PRIVATE_CHANNEL_READ_RPC_URL=http://localhost:8901`. Sending still goes through the gateway URL.
+The tool reads the mint's withdraw config before sending. With JWT on (`JWT_PUBLIC_KEY` set) the public gateway refuses that read without a token, so point it at the read node: `PRIVATE_CHANNEL_READ_RPC_URL=http://localhost:8901`. Sending still goes through the gateway URL.
 
 ## Seize (permanent delegate, channel only)
 
@@ -106,7 +107,7 @@ balance (or `--amount`) with `TransferChecked`, and freezes the source again. Th
 authority defaults to the delegate key. It simulates with `sigVerify` first, because the node
 drops a refused delegate move without an RPC error.
 
-With JWT on (`JWT_SECRET` set) the public gateway refuses the account reads and the simulation
+With JWT on (`JWT_PUBLIC_KEY` set) the public gateway refuses the account reads and the simulation
 without a token, so point them at the read node: `PRIVATE_CHANNEL_READ_RPC_URL=http://localhost:8901`.
 Sending still goes through the gateway URL.
 

@@ -37,12 +37,14 @@ postgres_gateway_password: p6
 postgres_monitoring_password: p7
 postgres_grafana_password: p8
 postgres_indexer_password: p9
-jwt_secret: 0123456789abcdef0123456789abcdef
+jwt_signing_key: 2ReFNEe1wUYcpYf84RB273u8fk3PdBeECvYyqCStnf9cLo7j7HvmKEvRAKXrBPgmkQVikAAcjkgNDz1qSqC8rpzD
+jwt_public_key: 6rB8n7nqhEMbN31STXEoxbmYaVvwD5VjX14gXQzzXkiM
 grafana_admin_password: g
 ghcr_user: u
 ghcr_token: t
 yellowstone_token: y
 EOF
+chmod 600 "$D/secrets.yml"
 
 # Expect the config asserts to pass; prints the resolved compose_services.
 expect_services() {
@@ -313,6 +315,11 @@ test_signers() {
   # The same key in both roles buys no separation; localnet keeps the single-key dev path.
   expect_refused signer_equal_keys "must differ" "${SIG_DEVNET[@]}" -e "operator_keypair_path=$TMP/admin.json"
   expect_pass signer_equal_keys_localnet "${SIG_BASE[@]}" -e "operator_keypair_path=$TMP/admin.json"
+  # The release key listed as an extra admin collapses the roles the same way, list or string form.
+  expect_refused signer_operator_in_extra_admin_keys "must differ" "${SIG_DEVNET[@]}" \
+    -e "{\"extra_admin_keys\": [\"$(solana-keygen pubkey "$TMP/operator.json")\"]}"
+  expect_refused signer_operator_in_extra_admin_keys_string "must differ" "${SIG_DEVNET[@]}" \
+    -e "extra_admin_keys=$(solana-keygen pubkey "$TMP/admin.json"),$(solana-keygen pubkey "$TMP/operator.json")"
 
   signer_vars "$TMP/av.yml" admin vault
   signer_vars "$TMP/ov.yml" operator vault
@@ -378,14 +385,46 @@ test_operator_pda() {
   pda_case pda_missing "$op"
   owner="$ESCROW_ID"
   printf '{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":{"owner":"%s","lamports":1,"data":["","base64"],"executable":false}}}' "$owner" >"$TMP/pda-ok.json"
-  stub_http 200 "$TMP/pda-ok.json" "Content-Type: application/json"
+  # Per-PDA answers: only the PDAs given here exist, every other account is null.
+  local admin extra op_pda admin_pda extra_pda
+  admin="$(solana-keygen pubkey "$TMP/admin.json")"
+  [[ -f "$TMP/extra-admin.json" ]] || solana-keygen new --no-bip39-passphrase --silent --outfile "$TMP/extra-admin.json" >/dev/null
+  extra="$(solana-keygen pubkey "$TMP/extra-admin.json")"
+  derive() { solana find-program-derived-address "$ESCROW_ID" string:operator "pubkey:$INSTANCE" "pubkey:$1"; }
+  op_pda="$(derive "$op")"
+  admin_pda="$(derive "$admin")"
+  extra_pda="$(derive "$extra")"
+  pda_dir() {
+    local dir="$TMP/pda-dir-$1" k
+    shift
+    rm -rf "$dir" && mkdir -p "$dir"
+    cp "$TMP/pda-null.json" "$dir/default"
+    for k in "$@"; do cp "$TMP/pda-ok.json" "$dir/$k"; done
+    stub_http 200 "$dir" "Content-Type: application/json"
+  }
+  pda_dir present "$op_pda"
   pda_case pda_present pass
+  grep -q "pc_allow_admin_operator_pda" "$TMP/pda_present.log" && fail "pda_present: override warning without the override"
+  # The admin with an Operator PDA can release escrow with no burn, so it is refused.
+  pda_dir admin "$op_pda" "$admin_pda"
+  pda_case admin_pda_present_is_refused "remove_operator"
+  grep -q "$admin" "$TMP/admin_pda_present_is_refused.log" || fail "admin_pda_present_is_refused: admin pubkey not named"
+  pda_dir extra "$op_pda" "$extra_pda"
+  pda_case extra_admin_pda_present_is_refused "remove_operator" -e "{\"extra_admin_keys\": [\"$extra\"]}"
+  pda_case extra_admin_pda_unlisted_passes pass
+  # A comma-separated string, as `-e extra_admin_keys=a,b` passes it, is checked too.
+  pda_case extra_admin_pda_string_form_is_refused "remove_operator" -e "extra_admin_keys=,$extra,,,"
+  # The transition override passes and warns on every run.
+  pda_dir override "$op_pda" "$admin_pda"
+  pda_case admin_pda_override_passes pass -e pc_allow_admin_operator_pda=true
+  grep -q "WARNING: pc_allow_admin_operator_pda" "$TMP/admin_pda_override_passes.log" || fail "admin_pda_override_passes: no warning"
   printf '{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":{"owner":"11111111111111111111111111111111","lamports":1,"data":["","base64"],"executable":false}}}' >"$TMP/pda-bad.json"
   stub_http 200 "$TMP/pda-bad.json" "Content-Type: application/json"
   pda_case pda_wrong_owner "owned by"
   STUB_PORT="$(free_port)"
   pda_case pda_unreachable pass
   grep -q "could not check the Operator PDA" "$TMP/pda_unreachable.log" || fail "pda_unreachable: no warning"
+  grep -q "could not check the admin Operator PDA" "$TMP/pda_unreachable.log" || fail "pda_unreachable: no admin warning"
 
   # Localnet runs the same check whenever an instance is set, explicit or carried over.
   local lnet=("${SIG_BASE[@]}" -e reset_state=false -e validator_reset=false -e image_registry=127.0.0.1:5000/o
@@ -446,27 +485,29 @@ test_render_signers() {
   echo "ok: signer render"
 }
 
-# JWT_SECRET_PREVIOUS follows the same rules as gateway and auth, and stays blank
-# whenever RBAC is off.
+# JWT_PUBLIC_KEY_PREVIOUS needs a different current key, and stays blank whenever
+# RBAC is off.
 test_jwt_previous() {
   if ! command -v solana-keygen >/dev/null; then
     skip "JWT previous cases (solana-keygen missing)"
     return
   fi
   signer_setup
-  local cur=0123456789abcdef0123456789abcdef
-  expect_refused jwt_previous_short "jwt_secret_previous" "${SIG_BASE[@]}" -e jwt_secret_previous=short
+  local previous=previous
   # Equal after trimming, so the surrounding spaces must not make it pass.
-  expect_refused jwt_previous_equal "jwt_secret_previous" "${SIG_BASE[@]}" -e "{\"jwt_secret_previous\": \" $cur \"}"
-  expect_refused jwt_previous_blank_current "jwt_secret_previous" "${SIG_BASE[@]}" -e jwt_secret= \
-    -e jwt_secret_previous=fedcba9876543210fedcba9876543210
+  expect_refused jwt_previous_equal "jwt_public_key_previous" "${SIG_BASE[@]}" \
+    -e '{"jwt_public_key_previous": " 6rB8n7nqhEMbN31STXEoxbmYaVvwD5VjX14gXQzzXkiM "}'
+  # Hex has a 0, which base58 lacks.
+  expect_refused jwt_public_key_format "not base58" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e jwt_public_key=0123456789abcdef0123456789abcdef
+  expect_refused jwt_previous_blank_current "jwt_public_key_previous" "${SIG_BASE[@]}" -e jwt_public_key= \
+    -e jwt_public_key_previous=$previous
   expect_pass jwt_previous_unset "${SIG_BASE[@]}"
-  expect_pass jwt_previous_ok "${SIG_BASE[@]}" -e jwt_secret_previous=fedcba9876543210fedcba9876543210
-  grep -q fedcba9876543210 "$TMP/jwt_previous_ok.log" "$TMP/jwt_previous_short.log" && fail "jwt previous leaked"
-  render "$TMP/jwt-off.env" -e gateway_enforce_jwt=false -e jwt_secret_previous=fedcba9876543210fedcba9876543210
-  grep -qx 'JWT_SECRET_PREVIOUS=' "$TMP/jwt-off.env" || fail "JWT_SECRET_PREVIOUS must render blank with RBAC off"
+  expect_pass jwt_previous_ok "${SIG_BASE[@]}" -e jwt_public_key_previous=$previous
+  render "$TMP/jwt-off.env" -e gateway_enforce_jwt=false -e jwt_public_key_previous=$previous
+  grep -qx 'JWT_PUBLIC_KEY_PREVIOUS=' "$TMP/jwt-off.env" || fail "JWT_PUBLIC_KEY_PREVIOUS must render blank with RBAC off"
   grep -qx 'GATEWAY_REQUIRE_JWT=' "$TMP/jwt-off.env" || fail "GATEWAY_REQUIRE_JWT must render blank with RBAC off"
-  render "$TMP/jwt-on.env" -e jwt_secret_previous=fedcba9876543210fedcba9876543210
+  render "$TMP/jwt-on.env" -e jwt_public_key_previous=$previous
   grep -qx 'GATEWAY_REQUIRE_JWT=1' "$TMP/jwt-on.env" || fail "GATEWAY_REQUIRE_JWT=1 not rendered with RBAC on"
   echo "ok: jwt previous render"
 }
@@ -521,7 +562,9 @@ test_secrets_render() {
   local sv
   sv() { grep -E "^$1:" "$D/secrets.yml" | sed -E "s/^$1: '?([^']*)'?$/\1/"; }
   [[ "$(asroot cat "$host/secrets/postgres-primary/POSTGRES_PASSWORD")" == "$(sv postgres_password)" ]] || fail "postgres-primary POSTGRES_PASSWORD value"
-  [[ "$(asroot cat "$host/secrets/gateway/JWT_SECRET")" == "$(sv jwt_secret)" ]] || fail "gateway JWT_SECRET value"
+  [[ "$(asroot cat "$host/secrets/auth/JWT_SIGNING_KEY")" == "$(sv jwt_signing_key)" ]] || fail "auth JWT_SIGNING_KEY value"
+  [[ "$(asroot cat "$host/secrets/gateway/JWT_PUBLIC_KEY")" == "$(sv jwt_public_key)" ]] || fail "gateway JWT_PUBLIC_KEY value"
+  asroot test -e "$host/secrets/gateway/JWT_SIGNING_KEY" && fail "the gateway got the JWT signing key"
   [[ "$(asroot cat "$host/secrets/operator-solana/COMMON_SOURCE_RPC_URL")" == "$(sv rpc_url)" ]] || fail "operator-solana rpc value"
   [[ "$(asroot cat "$host/secrets/write-node/PRIVATE_CHANNEL_ACCOUNTSDB_CONNECTION_URL")" == \
      "postgres://private_channel_runtime:$(sv postgres_runtime_password)@postgres-primary:5432/private_channel" ]] || fail "write-node DB URL"
@@ -541,7 +584,7 @@ test_secrets_render() {
   # Completeness: every secret the base compose interpolates for a service has a file.
   asroot python3 - "$REPO/docker-compose.devnet.yml" "$host" <<'PY' || fail "secret_files is incomplete (see above)"
 import os, re, sys, yaml
-SECRET = re.compile(r'\$\{(POSTGRES_PASSWORD|POSTGRES_\w*_PASSWORD|JWT_SECRET\w*|ADMIN_PRIVATE_KEY|OPERATOR_PRIVATE_KEY|INDEXER_YELLOWSTONE_TOKEN|ALERT_WEBHOOK_URL|RECONCILIATION_WEBHOOK_URL|GF_ADMIN_PASSWORD|LOCAL_VALIDATOR_RPC_URL|DEVNET_RPC_URL|DEVNET_FALLBACK_RPC_URL|GATEWAY_WHITELIST_RPC_URL|ESCROW_CONFIDENTIAL_KEYS)')
+SECRET = re.compile(r'\$\{(POSTGRES_PASSWORD|POSTGRES_\w*_PASSWORD|JWT_SIGNING_KEY|JWT_PUBLIC_KEY\w*|ADMIN_PRIVATE_KEY|OPERATOR_PRIVATE_KEY|INDEXER_YELLOWSTONE_TOKEN|ALERT_WEBHOOK_URL|RECONCILIATION_WEBHOOK_URL|GF_ADMIN_PASSWORD|LOCAL_VALIDATOR_RPC_URL|DEVNET_RPC_URL|DEVNET_FALLBACK_RPC_URL|GATEWAY_WHITELIST_RPC_URL|ESCROW_CONFIDENTIAL_KEYS)')
 compose, host = sys.argv[1], sys.argv[2]
 missing = []
 for svc, c in yaml.safe_load(open(compose))["services"].items():
@@ -653,8 +696,59 @@ EOF
   echo "ok: secrets render"
 }
 
+# secrets.yml holds every deploy credential, so a file readable by group or other is refused.
+test_secrets_mode() {
+  if ! command -v solana-keygen >/dev/null; then
+    skip "secrets mode cases (solana-keygen missing)"
+    return
+  fi
+  signer_setup
+  chmod 644 "$D/secrets.yml"
+  expect_refused secrets_file_mode_0644_is_refused "chmod 600" "${SIG_BASE[@]}"
+  # k3s.yml loads the same file through the same tasks.
+  if playbook "$TMP/secrets_mode_k3s.log" "$D/k3s.yml" --tags __no_such_phase__ "${SIG_BASE[@]}"; then
+    fail "secrets_file_mode_0644_k3s: k3s.yml passed, expected refusal"
+  elif ! grep -q "chmod 600" "$TMP/secrets_mode_k3s.log"; then
+    fail "secrets_file_mode_0644_k3s: refused without the chmod hint"
+  else
+    echo "ok: secrets_file_mode_0644_k3s refused"
+  fi
+  chmod 640 "$D/secrets.yml"
+  expect_refused secrets_file_mode_0640_is_refused "chmod 600" "${SIG_BASE[@]}"
+  chmod 600 "$D/secrets.yml"
+  expect_pass secrets_file_mode_0600_loads "${SIG_BASE[@]}"
+  chmod 400 "$D/secrets.yml"
+  expect_pass secrets_file_mode_0400_loads "${SIG_BASE[@]}"
+  # A symlink is judged by its target, the file include_vars reads.
+  mv "$D/secrets.yml" "$TMP/secrets.target.yml"
+  ln -s "$TMP/secrets.target.yml" "$D/secrets.yml"
+  chmod 644 "$TMP/secrets.target.yml"
+  expect_refused secrets_file_symlink_0644_is_refused "chmod 600" "${SIG_BASE[@]}"
+  chmod 600 "$TMP/secrets.target.yml"
+  expect_pass secrets_file_symlink_0600_loads "${SIG_BASE[@]}"
+  rm "$D/secrets.yml"
+  mv "$TMP/secrets.target.yml" "$D/secrets.yml"
+
+  # The Doppler backend never reads the file, so its mode does not matter.
+  mkdir -p "$TMP/dbin"
+  cat >"$TMP/dbin/doppler" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == --version ]] && { echo v3; exit 0; }
+cat "$DOPPLER_FAKE_JSON"
+EOF
+  chmod +x "$TMP/dbin/doppler"
+  python3 - "$D/secrets.yml" >"$TMP/doppler-mode.json" <<'PY2'
+import json, sys, yaml
+print(json.dumps({k.upper(): str(v) for k, v in yaml.safe_load(open(sys.argv[1])).items()}))
+PY2
+  chmod 644 "$D/secrets.yml"
+  PATH="$TMP/dbin:$PATH" DOPPLER_TOKEN=fake DOPPLER_FAKE_JSON="$TMP/doppler-mode.json" \
+    expect_pass doppler_backend_skips_the_mode_check "${SIG_BASE[@]}"
+  chmod 600 "$D/secrets.yml"
+}
+
 # PC_TEST_ONLY=<regex> runs only the matching test functions.
-for t in test_syntax test_preflight_cases test_env_render test_ghcr_scope test_signers test_operator_pda test_render_signers test_jwt_previous test_secrets_render; do
+for t in test_syntax test_preflight_cases test_env_render test_ghcr_scope test_signers test_operator_pda test_render_signers test_jwt_previous test_secrets_render test_secrets_mode; do
   if [[ -z "${PC_TEST_ONLY:-}" || "$t" =~ $PC_TEST_ONLY ]]; then "$t"; fi
 done
 

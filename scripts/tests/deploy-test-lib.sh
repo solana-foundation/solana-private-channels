@@ -99,19 +99,30 @@ render() {
 }
 
 # Starts an HTTP stub answering every request with a canned reply and sets
-# STUB_PORT. Usage: stub_http <status> <body-file|""> [Header: value ...]
+# STUB_PORT. Usage: stub_http <status> <body-file|body-dir|""> [Header: value ...]
+# With a dir, a JSON-RPC request gets <dir>/<params[0]> when present, else <dir>/default.
 stub_http() {
   local status="$1" body="$2"
   shift 2
   cat >"$TMP/stub_http.py" <<'PY'
-import http.server, sys
+import http.server, json, os, sys
 status = int(sys.argv[1])
-body = open(sys.argv[2], "rb").read() if sys.argv[2] else b""
+src = sys.argv[2]
+body = open(src, "rb").read() if src and not os.path.isdir(src) else b""
 headers = [h.split(":", 1) for h in sys.argv[3:]]
+def body_for(raw):
+    if not (src and os.path.isdir(src)):
+        return body
+    try:
+        key = str(json.loads(raw)["params"][0])
+    except Exception:
+        key = ""
+    path = os.path.join(src, os.path.basename(key)) if key else ""
+    return open(path if path and os.path.isfile(path) else os.path.join(src, "default"), "rb").read()
 class H(http.server.BaseHTTPRequestHandler):
     def reply(self):
         n = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(n)
+        body = body_for(self.rfile.read(n))
         self.send_response(status)
         for k, v in headers:
             self.send_header(k.strip(), v.strip())
@@ -152,16 +163,10 @@ sentinel_secrets() {
   for key in postgres_password postgres_replication_password postgres_runtime_password \
     postgres_auth_runtime_password postgres_auth_owner_password postgres_gateway_password \
     postgres_monitoring_password postgres_grafana_password postgres_indexer_password \
-    grafana_admin_password ghcr_token yellowstone_token \
-    admin_vault_token operator_vault_token admin_turnkey_api_private_key \
+    grafana_admin_password ghcr_token yellowstone_token jwt_signing_key jwt_public_key \
+    jwt_public_key_previous admin_vault_token operator_vault_token admin_turnkey_api_private_key \
     operator_turnkey_api_private_key admin_privy_app_secret operator_privy_app_secret; do
     val="SNTL${tag}x${key}"
-    printf '%s: %s\n' "$key" "$val" >>"$out"
-    printf '%s\n' "$val" >>"$TMP/sentinels.txt"
-  done
-  # 32+ bytes so the JWT asserts accept them.
-  for key in jwt_secret jwt_secret_previous; do
-    val="SNTL${tag}x${key}xxxxxxxxxxxxxxxxxxxxxxxx"
     printf '%s: %s\n' "$key" "$val" >>"$out"
     printf '%s\n' "$val" >>"$TMP/sentinels.txt"
   done
@@ -175,6 +180,7 @@ sentinel_secrets() {
     printf 'SNTL%sx%s\n' "$tag" "$key" >>"$TMP/sentinels.txt"
   done
   printf 'ghcr_user: u\n' >>"$out"
+  chmod 600 "$out"
 }
 
 # Fails when any sentinel from $TMP/sentinels.txt appears in the given files or dirs.

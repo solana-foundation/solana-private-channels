@@ -51,7 +51,7 @@ world-readable file:
   read `X_FILE` when set and `X` otherwise (so raw compose still works), Grafana uses
   `__FILE` and `$__file{}`, and the exporters `DATA_SOURCE_PASS_FILE`.
 - Secrets in files: the nine Postgres passwords (and the DB URLs built from them),
-  `JWT_SECRET`, `JWT_SECRET_PREVIOUS`, Grafana's admin password, both webhooks, the
+  `JWT_SIGNING_KEY`, `JWT_PUBLIC_KEY`, `JWT_PUBLIC_KEY_PREVIOUS`, Grafana's admin password, both webhooks, the
   signer secrets (`*_PRIVATE_KEY`, `*_VAULT_TOKEN`, `*_TURNKEY_API_PRIVATE_KEY`,
   `*_PRIVY_APP_SECRET`), `INDEXER_YELLOWSTONE_TOKEN`, and off localnet the provider RPC
   URLs (`COMMON_RPC_URL`, `COMMON_SOURCE_RPC_URL`, `COMMON_FALLBACK_RPC_URL`,
@@ -94,7 +94,7 @@ so a blank secret is caught identically on both surfaces. Currently required:
 - `GF_ADMIN_PASSWORD` — Grafana's admin login; the literal `admin` is rejected
 
 No working defaults ship for these. Generate each with `openssl rand -hex 32`.
-`JWT_SECRET` is required only when auth/RBAC is enabled (see `.env.example`). When set it must be at least 32 bytes after trimming; the gateway treats an empty value as auth off and refuses a whitespace-only one, and auth refuses an empty one. `GATEWAY_REQUIRE_JWT=1` (rendered by the Ansible deploy whenever RBAC is on) makes the gateway refuse a blank `JWT_SECRET` instead. `JWT_SECRET_PREVIOUS` is optional and set only during a rotation; the gateway and auth refuse it under 32 bytes, equal to `JWT_SECRET`, or without `JWT_SECRET`.
+`JWT_SIGNING_KEY` and `JWT_PUBLIC_KEY` are required only when auth/RBAC is enabled (see `.env.example`); `scripts/jwt-keypair.sh` makes both. Only auth gets the signing key. The gateway treats an empty `JWT_PUBLIC_KEY` as auth off and refuses a malformed or whitespace-only one, and auth refuses a keypair whose public key does not match. `GATEWAY_REQUIRE_JWT=1` (rendered by the Ansible deploy whenever RBAC is on) makes the gateway refuse a blank `JWT_PUBLIC_KEY` instead. `JWT_PUBLIC_KEY_PREVIOUS` is optional and set only during a rotation; the gateway and auth refuse it when equal to `JWT_PUBLIC_KEY` or without it.
 
 The Ansible deploy runs `check-required-env.sh` on its rendered `.env` with the secret
 values passed in the checker's own process environment, which wins over the file, so the
@@ -157,15 +157,21 @@ required `permanent_delegate`.
 The read node gets the same admin keys, delegate and compliance owner as the write node,
 because it serves `simulateTransaction`.
 
+`PRIVATE_CHANNEL_MAX_FLOAT_FUNDED_CREATIONS_PER_BLOCK` (default 8, at least 4) is read by the
+write node only. Compose and `templates/env.j2` default it to 8 (the Ansible var is
+`max_float_funded_creations_per_block`), and the Helm chart renders it on the write node from
+`config.maxFloatFundedCreationsPerBlock`.
+
 Signers have one key set per role, `ADMIN_*` (the channel admin) and `OPERATOR_*` (the
 withdraw operator's release key). `ADMIN_SIGNER` and `OPERATOR_SIGNER` pick `memory`
 (`*_PRIVATE_KEY`), `vault` (`*_VAULT_ADDR`, `*_VAULT_TOKEN`, `*_VAULT_KEY_NAME`,
 `*_VAULT_PUBKEY`), `turnkey` (`*_TURNKEY_API_PUBLIC_KEY`, `*_TURNKEY_API_PRIVATE_KEY`,
 `*_TURNKEY_ORGANIZATION_ID`, `*_TURNKEY_PRIVATE_KEY_ID`, `*_TURNKEY_PUBKEY`) or `privy`
 (`*_PRIVY_APP_ID`, `*_PRIVY_APP_SECRET`, `*_PRIVY_WALLET_ID`). `operator-solana` gets only
-`ADMIN_*`; `operator-private-channel` gets both. In raw compose a blank
-`OPERATOR_PRIVATE_KEY` falls back to `ADMIN_PRIVATE_KEY`, so a single-key dev env keeps
-working; the remote backends' vars reach a container only through an override, which the
+`ADMIN_*`; `operator-private-channel` gets both. In the localnet
+`docker-compose.yml` a blank `OPERATOR_PRIVATE_KEY` falls back to `ADMIN_PRIVATE_KEY`, so a
+single-key dev env keeps working; `docker-compose.devnet.yml` has no fallback, and the
+withdraw operator refuses to start without its own key; the remote backends' vars reach a container only through an override, which the
 Ansible deploy renders for the selected backend. The deploy renders
 `PRIVATE_CHANNEL_ADMIN_KEYS` from the admin pubkey plus `extra_admin_keys`, the overlap
 used during a channel admin rotation.
