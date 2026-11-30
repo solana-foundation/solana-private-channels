@@ -120,9 +120,10 @@ When either check breaches for three consecutive ticks, the operator **halts**:
    is proven either way.
 3. Sets the durable `reconciliation_halt` flag (reason recorded). A failed write
    is retried every 5 s while this process runs. A restart drops the retry: the
-   operator writes the flag again only after re-confirming the shortfall over
-   three ticks (about 10 minutes at the default interval). Until it lands, the
-   withdraw operator keeps releasing: stop it by hand.
+   restarted escrow operator boots with its fence closed, re-confirms the breach
+   over three new ticks and writes the flag again. A restarted escrow indexer
+   refuses to boot on the shortfall. While the flag is unset the withdraw operator
+   keeps releasing: stop it by hand.
 4. Quarantines every active (`pending`/`processing`/`parked`) withdrawal to
    `manual_review`.
 5. Posts the halt webhook. The Grafana `solvency fence tripped` alert also fires
