@@ -398,16 +398,17 @@ impl Storage {
 
     /// Per-mint sum of unsettled deposits (pending / processing / parked / pending_remint),
     /// the in-flight envelope of the runtime reconciliation halt decision, plus settled
-    /// deposits and withdrawals in any status above each type's bound.
+    /// deposits above the custody slot and withdrawals above the supply anchor whose release
+    /// was seen landing by the custody slot.
     pub async fn get_in_flight_amounts_by_mint(
         &self,
-        deposits_after: Option<u64>,
-        withdrawals_after: Option<u64>,
+        custody_slot: Option<u64>,
+        supply_anchor: Option<u64>,
     ) -> Result<Vec<MintInFlightAmount>, StorageError> {
         get_in_flight_amounts_by_mint::get_in_flight_amounts_by_mint(
             self,
-            deposits_after,
-            withdrawals_after,
+            custody_slot,
+            supply_anchor,
         )
         .await
     }
@@ -3098,14 +3099,34 @@ mod tests {
         t
     }
 
+    /// A withdrawal row with nonce `id`.
+    fn withdrawal_txn(id: i64, status: TransactionStatus, slot: i64, amount: u64) -> DbTransaction {
+        let mut t = sloted_txn(id, TransactionType::Withdrawal, status, slot, amount);
+        t.withdrawal_nonce = Some(id);
+        t
+    }
+
+    /// Record that the escrow indexer saw the release for `nonce` land at Solana `slot`.
+    fn observe_release(mock: &MockStorage, nonce: i64, slot: i64) {
+        mock.observed_releases.lock().unwrap().insert(
+            nonce,
+            DbObservedRelease {
+                withdrawal_nonce: nonce,
+                signature: format!("release_{nonce}"),
+                slot,
+                amount: None,
+            },
+        );
+    }
+
     /// (in_flight, adjustment) for mint_a under the given bounds.
     async fn envelope_parts(
         storage: &Storage,
-        deposits_after: Option<u64>,
-        withdrawals_after: Option<u64>,
+        custody_slot: Option<u64>,
+        supply_anchor: Option<u64>,
     ) -> (BigDecimal, BigDecimal) {
         let rows = storage
-            .get_in_flight_amounts_by_mint(deposits_after, withdrawals_after)
+            .get_in_flight_amounts_by_mint(custody_slot, supply_anchor)
             .await
             .unwrap();
         rows.into_iter()
@@ -3114,37 +3135,47 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Terminal rows count only strictly above their own type's bound, and an in-flight row
-    /// above a bound is still counted once, as in-flight.
+    /// Terminal deposits count only strictly above the custody slot, withdrawals only above
+    /// the supply anchor with a release seen by the custody slot, and an in-flight row above a
+    /// bound is still counted once, as in-flight.
     #[tokio::test]
     async fn envelope_adds_terminal_rows_above_each_types_bound() {
         use TransactionStatus::*;
         use TransactionType::*;
+        let custody_slot = 1_000;
         let (storage, mock) = make_mock_storage();
         {
             let mut db = mock.pending_transactions.lock().unwrap();
             db.push(sloted_txn(1, Deposit, Completed, 1_000, 1));
             db.push(sloted_txn(2, Deposit, Completed, 1_001, 2));
             db.push(sloted_txn(3, Deposit, Failed, 1_002, 4));
-            db.push(sloted_txn(4, Withdrawal, Completed, 10, 8));
-            db.push(sloted_txn(5, Withdrawal, ManualReview, 11, 16));
+            db.push(withdrawal_txn(4, Completed, 10, 8));
+            db.push(withdrawal_txn(5, ManualReview, 11, 16));
             // Above the deposit bound but a withdrawal, whose bound it is below.
-            db.push(sloted_txn(6, Withdrawal, Completed, 5_000, 32));
+            db.push(withdrawal_txn(6, Completed, 5_000, 32));
             db.push(sloted_txn(7, Deposit, Processing, 2_000, 64));
-            // Unsettled withdrawals count only above their bound, and only as the adjustment.
-            db.push(sloted_txn(8, Withdrawal, Pending, 11, 128));
-            db.push(sloted_txn(9, Withdrawal, Pending, 10, 256));
+            // A withdrawal with no release seen, or one seen after the custody read, is still
+            // in custody and never counts.
+            db.push(withdrawal_txn(8, Pending, 11, 128));
+            db.push(withdrawal_txn(9, Completed, 11, 256));
         }
-        let (in_flight, adjustment) = envelope_parts(&storage, Some(1_000), Some(10)).await;
+        for released in [4, 5, 6] {
+            observe_release(&mock, released, custody_slot);
+        }
+        observe_release(&mock, 9, custody_slot + 1);
+        let (in_flight, adjustment) =
+            envelope_parts(&storage, Some(custody_slot as u64), Some(10)).await;
         assert_eq!(in_flight, BigDecimal::from(64u64));
-        assert_eq!(adjustment, BigDecimal::from(2u64 + 4 + 16 + 32 + 128));
+        assert_eq!(adjustment, BigDecimal::from(2u64 + 4 + 16 + 32));
 
         // Raising the withdrawal bound drops every withdrawal, leaving the deposits.
-        let (_, adjustment) = envelope_parts(&storage, Some(1_000), Some(5_000)).await;
+        let (_, adjustment) =
+            envelope_parts(&storage, Some(custody_slot as u64), Some(5_000)).await;
         assert_eq!(adjustment, BigDecimal::from(2u64 + 4));
     }
 
-    /// A missing bound skips its arm instead of counting that type's whole history.
+    /// A missing bound skips its arm instead of counting that type's whole history. The
+    /// withdrawal arm also needs the custody slot its releases are checked against.
     #[tokio::test]
     async fn envelope_without_a_bound_skips_that_arm() {
         use TransactionStatus::*;
@@ -3153,17 +3184,19 @@ mod tests {
         {
             let mut db = mock.pending_transactions.lock().unwrap();
             db.push(sloted_txn(1, Deposit, Completed, 1, 1));
-            db.push(sloted_txn(2, Withdrawal, Completed, 1, 2));
+            db.push(withdrawal_txn(2, Completed, 1, 2));
         }
+        observe_release(&mock, 2, 0);
         let zero = BigDecimal::from(0u64);
         assert_eq!(envelope_parts(&storage, None, None).await.1, zero);
         assert_eq!(
             envelope_parts(&storage, Some(0), None).await.1,
             BigDecimal::from(1u64)
         );
+        assert_eq!(envelope_parts(&storage, None, Some(0)).await.1, zero);
         assert_eq!(
-            envelope_parts(&storage, None, Some(0)).await.1,
-            BigDecimal::from(2u64)
+            envelope_parts(&storage, Some(0), Some(0)).await.1,
+            BigDecimal::from(1u64 + 2)
         );
         assert_eq!(
             envelope_parts(&storage, Some(u64::MAX), Some(u64::MAX))
@@ -3222,7 +3255,8 @@ mod tests {
     }
 
     /// Every status is either in the envelope or counted by the slot arms; a new status
-    /// must be classified here before this compiles. Only deposits enter the envelope.
+    /// must be classified here before this compiles. Only deposits enter the envelope, and a
+    /// withdrawal with a release seen by the custody slot counts whatever its status.
     #[tokio::test]
     async fn every_status_is_counted_exactly_once_above_the_bound() {
         use TransactionStatus::*;
@@ -3246,10 +3280,10 @@ mod tests {
         for (i, status) in all.into_iter().enumerate() {
             for kind in [TransactionType::Deposit, TransactionType::Withdrawal] {
                 let (storage, mock) = make_mock_storage();
-                mock.pending_transactions
-                    .lock()
-                    .unwrap()
-                    .push(sloted_txn(i as i64, kind, status, 50, 7));
+                let mut row = sloted_txn(i as i64, kind, status, 50, 7);
+                row.withdrawal_nonce = Some(i as i64);
+                mock.pending_transactions.lock().unwrap().push(row);
+                observe_release(&mock, i as i64, 10);
                 let (in_flight, adjustment) = envelope_parts(&storage, Some(10), Some(10)).await;
                 let seven = BigDecimal::from(7u64);
                 let zero = BigDecimal::from(0u64);

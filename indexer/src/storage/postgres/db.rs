@@ -3893,29 +3893,31 @@ impl PostgresDb {
     /// Per-mint sum of unsettled deposits (the in-flight envelope). Withdrawals stay out: their
     /// burn is already in the supply read, and a wider envelope would hide a real shortfall.
     ///
-    /// Settled deposits above `deposits_after` and withdrawals in any status above
-    /// `withdrawals_after` are summed apart as the adjustment; one statement, so each row is
-    /// counted once.
+    /// Settled deposits above `custody_slot`, and withdrawals above `supply_anchor` whose
+    /// release the escrow indexer saw land at or before `custody_slot`, are summed apart as
+    /// the adjustment; one statement, so each row is counted once.
     pub async fn get_in_flight_amounts_by_mint_internal(
         &self,
-        deposits_after: Option<i64>,
-        withdrawals_after: Option<i64>,
+        custody_slot: Option<i64>,
+        supply_anchor: Option<i64>,
     ) -> Result<Vec<MintInFlightAmount>, sqlx::Error> {
-        // A withdrawal explains supply above custody only when its release landed and its burn is
-        // newer than the supply anchor, so in any status it counts only through its slot arm.
-        // `slot` holds Solana slots for deposits and channel slots for withdrawals, so each arm has its own bound.
+        // `slot` holds Solana slots for deposits and channel slots for withdrawals, so each arm
+        // has its own bound. A withdrawal explains supply above custody only when its burn is
+        // newer than the supply anchor and its release left custody by the custody read; one
+        // still in flight is in custody, and counting it would hide a real shortfall.
         let mut rows = ENVELOPE_ROWS.to_string();
         let mut binds = Vec::new();
-        for (kind, bound) in [
-            ("deposit", deposits_after),
-            ("withdrawal", withdrawals_after),
-        ] {
-            if let Some(bound) = bound {
-                binds.push(bound);
-                rows.push_str(&format!(
-                    " OR (transaction_type = '{kind}' AND slot > ${})",
-                    binds.len()
-                ));
+        if let Some(custody_slot) = custody_slot {
+            binds.push(custody_slot);
+            rows.push_str(" OR (transaction_type = 'deposit' AND slot > $1)");
+            if let Some(supply_anchor) = supply_anchor {
+                binds.push(supply_anchor);
+                rows.push_str(
+                    " OR (transaction_type = 'withdrawal' AND slot > $2 AND EXISTS (
+                        SELECT 1 FROM observed_releases r
+                         WHERE r.withdrawal_nonce = transactions.withdrawal_nonce
+                           AND r.slot <= $1))",
+                );
             }
         }
         let sql = format!(

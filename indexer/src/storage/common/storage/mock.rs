@@ -706,13 +706,27 @@ impl MockStorage {
 
     pub async fn get_in_flight_amounts_by_mint(
         &self,
-        deposits_after: Option<u64>,
-        withdrawals_after: Option<u64>,
+        custody_slot: Option<u64>,
+        supply_anchor: Option<u64>,
     ) -> Result<Vec<MintInFlightAmount>, StorageError> {
         self.check_should_fail("get_in_flight_amounts_by_mint")?;
-        *self.last_envelope_bounds.lock().unwrap() = Some((deposits_after, withdrawals_after));
-        // Mirror the Postgres query: per mint, unsettled deposits into the envelope and every other
-        // row above its own type's bound into the adjustment, across every store, deduped by id.
+        *self.last_envelope_bounds.lock().unwrap() = Some((custody_slot, supply_anchor));
+        // Mirror the Postgres query: per mint, unsettled deposits into the envelope and, into the
+        // adjustment, settled deposits above the custody slot and withdrawals above the supply
+        // anchor whose release was seen by the custody slot, across every store, deduped by id.
+        let released_by_custody: std::collections::HashSet<i64> = match custody_slot {
+            Some(custody_slot) => {
+                let custody_slot = i64::try_from(custody_slot).unwrap_or(i64::MAX);
+                self.observed_releases
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|release| release.slot <= custody_slot)
+                    .map(|release| release.withdrawal_nonce)
+                    .collect()
+            }
+            None => std::collections::HashSet::new(),
+        };
         let mut seen_ids = std::collections::HashSet::new();
         let mut sums: HashMap<String, (BigDecimal, BigDecimal)> = HashMap::new();
         {
@@ -735,12 +749,17 @@ impl MockStorage {
                             | TransactionStatus::Parked
                             | TransactionStatus::PendingRemint
                     );
-                let bound = match t.transaction_type {
-                    TransactionType::Deposit => deposits_after,
-                    TransactionType::Withdrawal => withdrawals_after,
+                let counts = match t.transaction_type {
+                    TransactionType::Deposit => {
+                        custody_slot.is_some_and(|b| t.slot > i64::try_from(b).unwrap_or(i64::MAX))
+                    }
+                    TransactionType::Withdrawal => {
+                        supply_anchor.is_some_and(|b| t.slot > i64::try_from(b).unwrap_or(i64::MAX))
+                            && t.withdrawal_nonce
+                                .is_some_and(|nonce| released_by_custody.contains(&nonce))
+                    }
                 };
-                let above = bound.is_some_and(|b| t.slot > i64::try_from(b).unwrap_or(i64::MAX));
-                if !in_envelope && !above {
+                if !in_envelope && !counts {
                     continue;
                 }
                 let entry = sums.entry(t.mint.clone()).or_default();

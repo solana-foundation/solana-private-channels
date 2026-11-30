@@ -1271,11 +1271,11 @@ async fn in_flight_envelope_sums_unsettled_per_mint() -> Result<(), Box<dyn std:
 async fn envelope_parts(
     storage: &Storage,
     mint: &str,
-    deposits_after: Option<u64>,
-    withdrawals_after: Option<u64>,
+    custody_slot: Option<u64>,
+    supply_anchor: Option<u64>,
 ) -> Result<(BigDecimal, BigDecimal), Box<dyn std::error::Error>> {
     let rows = storage
-        .get_in_flight_amounts_by_mint(deposits_after, withdrawals_after)
+        .get_in_flight_amounts_by_mint(custody_slot, supply_anchor)
         .await?;
     Ok(rows
         .into_iter()
@@ -1290,24 +1290,30 @@ async fn envelope_parts(
 async fn envelope_adjustment_boundary_per_type() -> Result<(), Box<dyn std::error::Error>> {
     let (pool, storage, _pg) = start_postgres().await?;
     let mint = Pubkey::new_unique().to_string();
+    let custody_slot: i64 = 1_000;
 
     insert_transaction(&pool, "d_at", &mint, 1, "deposit", "completed", 1_000).await?;
     insert_transaction(&pool, "d_above", &mint, 2, "deposit", "completed", 1_001).await?;
-    insert_transaction(&pool, "w_at", &mint, 4, "withdrawal", "completed", 10).await?;
-    insert_transaction(&pool, "w_above", &mint, 8, "withdrawal", "completed", 11).await?;
+    let w_at = insert_withdrawal(&pool, "w_at", &mint, 4, "completed", 10).await?;
+    let w_above = insert_withdrawal(&pool, "w_above", &mint, 8, "completed", 11).await?;
     // Between the two bounds: above the withdrawal bound only.
     insert_transaction(&pool, "d_mid", &mint, 16, "deposit", "completed", 500).await?;
-    insert_transaction(&pool, "w_mid", &mint, 32, "withdrawal", "completed", 500).await?;
+    let w_mid = insert_withdrawal(&pool, "w_mid", &mint, 32, "completed", 500).await?;
+    for nonce in [w_at, w_above, w_mid] {
+        observe_release(&storage, nonce, custody_slot).await?;
+    }
 
-    let (in_flight, adjustment) = envelope_parts(&storage, &mint, Some(1_000), Some(10)).await?;
+    let (in_flight, adjustment) =
+        envelope_parts(&storage, &mint, Some(custody_slot as u64), Some(10)).await?;
     assert_eq!(in_flight, BigDecimal::from(0u64));
     assert_eq!(adjustment, BigDecimal::from(2u64 + 8 + 32));
 
-    // One arm at a time.
-    let (_, deposits) = envelope_parts(&storage, &mint, Some(1_000), None).await?;
+    // One arm at a time. The withdrawal arm needs the custody slot its releases are checked
+    // against, so without one there is no adjustment at all.
+    let (_, deposits) = envelope_parts(&storage, &mint, Some(custody_slot as u64), None).await?;
     assert_eq!(deposits, BigDecimal::from(2u64));
     let (_, withdrawals) = envelope_parts(&storage, &mint, None, Some(10)).await?;
-    assert_eq!(withdrawals, BigDecimal::from(8u64 + 32));
+    assert_eq!(withdrawals, BigDecimal::from(0u64));
 
     // u64::MAX clamps to i64::MAX and matches nothing rather than wrapping negative.
     let (_, none) = envelope_parts(&storage, &mint, Some(u64::MAX), Some(u64::MAX)).await?;
@@ -1320,32 +1326,61 @@ async fn envelope_adjustment_boundary_per_type() -> Result<(), Box<dyn std::erro
 async fn envelope_adjustment_matches_the_mock() -> Result<(), Box<dyn std::error::Error>> {
     let (pool, storage, _pg) = start_postgres().await?;
     let mint = Pubkey::new_unique().to_string();
+    let custody_slot: i64 = 1_000;
 
     insert_transaction(&pool, "r1", &mint, 1, "deposit", "completed", 1_000).await?;
     insert_transaction(&pool, "r2", &mint, 2, "deposit", "completed", 1_001).await?;
     insert_transaction(&pool, "r3", &mint, 4, "deposit", "failed", 1_002).await?;
-    insert_transaction(&pool, "r4", &mint, 8, "withdrawal", "completed", 10).await?;
-    insert_transaction(&pool, "r5", &mint, 16, "withdrawal", "manual_review", 11).await?;
-    insert_transaction(&pool, "r6", &mint, 32, "withdrawal", "completed", 5_000).await?;
+    let r4 = insert_withdrawal(&pool, "r4", &mint, 8, "completed", 10).await?;
+    let r5 = insert_withdrawal(&pool, "r5", &mint, 16, "manual_review", 11).await?;
+    let r6 = insert_withdrawal(&pool, "r6", &mint, 32, "completed", 5_000).await?;
     insert_transaction(&pool, "r7", &mint, 64, "deposit", "processing", 2_000).await?;
-    insert_transaction(&pool, "r8", &mint, 128, "withdrawal", "pending", 11).await?;
-    insert_transaction(&pool, "r9", &mint, 256, "withdrawal", "pending", 10).await?;
+    insert_withdrawal(&pool, "r8", &mint, 128, "pending", 11).await?;
+    let r9 = insert_withdrawal(&pool, "r9", &mint, 256, "completed", 11).await?;
+    for nonce in [r4, r5, r6] {
+        observe_release(&storage, nonce, custody_slot).await?;
+    }
+    observe_release(&storage, r9, custody_slot + 1).await?;
 
-    let parts = envelope_parts(&storage, &mint, Some(1_000), Some(10)).await?;
+    let parts = envelope_parts(&storage, &mint, Some(custody_slot as u64), Some(10)).await?;
     assert_eq!(
         parts,
         (
             BigDecimal::from(64u64),
-            BigDecimal::from(2u64 + 4 + 16 + 32 + 128)
+            BigDecimal::from(2u64 + 4 + 16 + 32)
         )
     );
-    let (_, adjustment) = envelope_parts(&storage, &mint, Some(1_000), Some(5_000)).await?;
+    let (_, adjustment) =
+        envelope_parts(&storage, &mint, Some(custody_slot as u64), Some(5_000)).await?;
     assert_eq!(adjustment, BigDecimal::from(2u64 + 4));
     Ok(())
 }
 
+/// A withdrawal above the supply anchor counts only when the escrow indexer saw its release
+/// land at or before the custody slot. One seen later, or not at all, is still in custody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_counts_only_with_a_release_seen_by_the_custody_slot(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, storage, _pg) = start_postgres().await?;
+    let mint = Pubkey::new_unique().to_string();
+    let custody_slot: i64 = 1_000;
+
+    let at_custody = insert_withdrawal(&pool, "at_custody", &mint, 1, "processing", 11).await?;
+    let after_custody =
+        insert_withdrawal(&pool, "after_custody", &mint, 2, "completed", 11).await?;
+    insert_withdrawal(&pool, "unseen", &mint, 4, "pending", 11).await?;
+    observe_release(&storage, at_custody, custody_slot).await?;
+    observe_release(&storage, after_custody, custody_slot + 1).await?;
+
+    let (_, adjustment) =
+        envelope_parts(&storage, &mint, Some(custody_slot as u64), Some(10)).await?;
+    assert_eq!(adjustment, BigDecimal::from(1u64));
+    Ok(())
+}
+
 /// Every status is either in the envelope or counted by its slot arm, never both; a new
-/// status must be classified here before this compiles. Only deposits enter the envelope.
+/// status must be classified here before this compiles. Only deposits enter the envelope, and
+/// a withdrawal with a release seen by the custody slot counts whatever its status.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_status_is_counted_exactly_once_above_the_bound(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1372,7 +1407,12 @@ async fn every_status_is_counted_exactly_once_above_the_bound(
         for kind in ["deposit", "withdrawal"] {
             let mint = Pubkey::new_unique().to_string();
             let sig = format!("{label}_{kind}");
-            insert_transaction(&pool, &sig, &mint, 7, kind, label, 50).await?;
+            if kind == "withdrawal" {
+                let nonce = insert_withdrawal(&pool, &sig, &mint, 7, label, 50).await?;
+                observe_release(&storage, nonce, 10).await?;
+            } else {
+                insert_transaction(&pool, &sig, &mint, 7, kind, label, 50).await?;
+            }
             let parts = envelope_parts(&storage, &mint, Some(10), Some(10)).await?;
             let (seven, zero) = (BigDecimal::from(7u64), BigDecimal::from(0u64));
             let expected = if in_envelope(status, kind) {
@@ -1386,38 +1426,25 @@ async fn every_status_is_counted_exactly_once_above_the_bound(
     Ok(())
 }
 
-/// An unsettled withdrawal counts only as the adjustment, and only above the supply anchor:
-/// at or below it the supply read already shows its burn, so it cannot explain a shortfall.
+/// An unsettled withdrawal whose release already landed (a release can land before its row is
+/// `completed`) counts only as the adjustment, and only above the supply anchor: at or below
+/// it the supply read already shows its burn, so it cannot explain a shortfall.
 #[tokio::test(flavor = "multi_thread")]
 async fn unsettled_withdrawals_count_only_above_the_anchor(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (pool, storage, _pg) = start_postgres().await?;
     let zero = BigDecimal::from(0u64);
+    let custody_slot: i64 = 10;
     for status in ["pending", "processing", "parked", "pending_remint"] {
         let mint = Pubkey::new_unique().to_string();
-        insert_transaction(
-            &pool,
-            &format!("{status}_at"),
-            &mint,
-            5,
-            "withdrawal",
-            status,
-            10,
-        )
-        .await?;
-        insert_transaction(
-            &pool,
-            &format!("{status}_up"),
-            &mint,
-            7,
-            "withdrawal",
-            status,
-            11,
-        )
-        .await?;
-        let parts = envelope_parts(&storage, &mint, None, Some(10)).await?;
+        let at = insert_withdrawal(&pool, &format!("{status}_at"), &mint, 5, status, 10).await?;
+        let up = insert_withdrawal(&pool, &format!("{status}_up"), &mint, 7, status, 11).await?;
+        for nonce in [at, up] {
+            observe_release(&storage, nonce, custody_slot).await?;
+        }
+        let parts = envelope_parts(&storage, &mint, Some(custody_slot as u64), Some(10)).await?;
         assert_eq!(parts, (zero.clone(), BigDecimal::from(7u64)), "{status}");
-        let parts = envelope_parts(&storage, &mint, None, None).await?;
+        let parts = envelope_parts(&storage, &mint, Some(custody_slot as u64), None).await?;
         assert_eq!(
             parts,
             (zero.clone(), zero.clone()),
