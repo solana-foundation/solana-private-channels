@@ -85,7 +85,11 @@ So:
   restored too, to a target **at least 60 seconds earlier** than the primary's. Every
   indexer row is written after the channel commit it describes, so an earlier target is
   safe by order alone; the margin covers clock skew between the two database hosts. Do not
-  shrink it.
+  shrink it. Any release after the indexer target (including one in that margin) then makes
+  the withdraw operator refuse to start until it is tied to its row, and one whose burn is
+  after the primary target paid a burn the channel no longer has. Follow
+  [Channel fence refused](runbooks/withdrawal_pipeline_halt_runbook.md#channel-fence-refused)
+  from its step 2 before restoring.
 - **Primary only is forbidden.** In most cases the withdraw indexer and both operators
   refuse to start on it (the channel fence, below), but not always: the fence covers the
   channel up to the withdraw indexer's last flushed checkpoint, normally a few seconds
@@ -108,10 +112,12 @@ both indexers and both operators first, and starts them again only in the order 
 > in `docker-compose.yml`), so volumes are prefixed `private-channel_` and containers
 > `private-channel-`. Run `docker volume ls | grep postgres` to confirm. All
 > `docker compose` commands below assume you're in the repo root (they resolve
-> `docker-compose.yml` and the `private-channel` project automatically); if compose
-> reports unset variables, prepend the standard env chain
-> `--env-file versions.env --env-file .env.local`, or use the guarded `make docker-*`
-> targets.
+> `docker-compose.yml` and the `private-channel` project automatically). Without env
+> files compose refuses every command (`required variable ADMIN_SIGNER is missing a
+> value`), so prepend the same env chain the stack was started with, the Makefile's
+> `--env-file versions.env --env-file .env.local --env-file .env`. Leaving out `.env`
+> recreates each service you `up` with the template passwords and keys of `.env.local`.
+> The guarded `make docker-*` targets use this chain.
 
 ### Restore whole databases only
 
@@ -248,11 +254,12 @@ docker compose stop postgres-replica
 docker run --rm -v private-channel_postgres-replica-data:/data alpine sh -c "rm -rf /data/*"
 docker compose up -d postgres-replica pg-backup-primary
 
-# The write node first. Wait until it is healthy and its log shows
-# "Redis cache aligned with Postgres": the Redis cache survives a restore of the same
-# database, and the write node is what purges blocks from before the restore.
+# The write node first. Wait until it is healthy. With PRIVATE_CHANNEL_REDIS_CACHE_URL set,
+# also wait for "Redis cache aligned with Postgres": the Redis cache survives a restore of
+# the same database, and the write node is what purges blocks from before the restore.
+# Without Redis (the compose default) it logs "No Redis cache configured" instead.
 docker compose up -d write-node
-docker compose logs -f write-node   # wait for "Redis cache aligned with Postgres"
+docker compose logs -f write-node   # with Redis: wait for "Redis cache aligned with Postgres"
 
 # Then the read node (compose also waits for write-node to be healthy).
 docker compose up -d read-node
@@ -302,7 +309,10 @@ What happens after `postgres-indexer` is restored to an earlier point:
    burn and the renumbered rows cannot be told apart. So does a DB whose highest nonce is in
    a bitmap generation the chain has rotated past.
 5. **Startup reconciliation** - the escrow indexer still runs its balance reconciliation on
-   startup (unless in backfill-only mode).
+   startup (unless in backfill-only mode). Releases the restored DB no longer counts as
+   `completed` show as a custody shortfall, so it exits with `RECONCILIATION ALERT ... shortfall`
+   and restarts in a loop until those nonces are tied to rows (see below). It indexes before
+   that check, so `observed_releases` still fills.
 
 ## What a refusal after a restore means
 
@@ -316,8 +326,10 @@ holds a block with another hash, the node serves a later block whose parent is b
 the fence slot (its chain skips the slot), or the node serves a block between the fence
 slot and the checkpoint, where the indexer proved every slot empty. A block a node does not serve yet is never
 proof, because a read node's cached tip can be ahead of its replica. The log reads
-`channel fence mismatch: ...` with the proof, and the metric
-`private_channel_channel_fence_mismatch_total` increases.
+`Operator refusing to start: <proof>` (or `Indexer refusing to start: <proof>`), the
+process exits with an `Error:` line naming `ChannelFence`. The metric
+`private_channel_channel_fence_mismatch_total` increases in that process just before it exits,
+so Prometheus rarely sees it; watch for the crash loop and the log line.
 
 - Cause: the primary was restored without the indexer, or the indexer was restored to a
   target later than the primary's.
@@ -365,6 +377,14 @@ docker run --rm -v private-channel_postgres-primary-wal-archive:/archive alpine 
 docker run --rm -v private-channel_postgres-indexer-wal-archive:/archive alpine ls -la /archive/ | tail -5
 ```
 
+The compose stacks set no `archive_timeout`, so a segment is archived only when its 16 MB
+fills or a base backup runs. On a quiet stack the newest writes can sit unarchived for hours,
+and a restore to a later target time then has nothing to replay. To check the archiver itself,
+run `SELECT pg_switch_wal();` and see `archived_count` rise in `pg_stat_archiver` with
+`failed_count` unchanged. If you need a bounded loss window, add `-c archive_timeout=300` (the
+CNPG default on k3s) to both Postgres commands; each switch archives a full 16 MB segment, so
+size the archive volumes for it.
+
 ### Check base backups exist
 
 ```bash
@@ -393,7 +413,7 @@ On k3s the Barman Cloud plugin archives WAL continuously and takes a base backup
 
 The Services `postgres-primary`, `postgres-replica` and `postgres-indexer` belong to the Cluster that declares them, and two Clusters cannot both own them. So a restore recovers into a new Cluster first and moves the names after:
 
-1. Stop the app: `ansible-playbook down-k3s.yml -l <env>` (or scale the app workloads to 0; the old Clusters may stay up for the check below).
+1. Stop the app: `ansible-playbook down-k3s.yml -l <env>`, which also hibernates both Clusters (step 2 still reads a hibernated Cluster's spec), or scale only the app workloads to 0 to keep the old Clusters up for the check below.
 2. Find the source `serverName`: `kubectl -n private-channel get cluster pc-ledger -o jsonpath='{.spec.plugins[0].parameters.serverName}'`.
 3. Recover a new Cluster without the role Services, from the object store, to a target time and with a fresh `serverName`, by a pc-db upgrade with overrides (example for the ledger):
    ```bash

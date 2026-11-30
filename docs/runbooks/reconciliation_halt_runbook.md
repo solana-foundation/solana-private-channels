@@ -3,8 +3,8 @@
 This runbook covers the **runtime reconciliation halt** in the escrow operator.
 Unlike the alert-only behavior of the past, a **proven** insolvency now fails
 closed: it sets a durable DB flag that freezes **both** operators' fetchers
-(deposits and withdrawals), quarantines active withdrawals, forces the escrow
-operator's `/health` to 503, and posts a webhook.
+(deposits and withdrawals), quarantines active withdrawals, forces both
+operators' `/health` to 503, and posts a webhook.
 
 A halt is deliberate: it trades liveness for integrity. It only fires when one of
 two per-mint invariants (below) breaches for three consecutive finalized-read
@@ -108,8 +108,8 @@ tick instead of an old one. Custody reads send Solana's newest block as
 rather than failed. This needs the
 channel write node's clock and the operator's clock to agree to well within
 120 s (run NTP on both). Both checks use the same small bps cushion of
-custody; startup applies the same formula on top of `mismatch_threshold_raw`,
-defaulting to 0 so a boot tolerates nothing it is not configured to.
+custody; startup uses the larger of `mismatch_threshold_raw` and the same bps
+cushion, defaulting to 0 so a boot tolerates nothing it is not configured to.
 
 When either check breaches for three consecutive ticks, the operator **halts**:
 
@@ -125,8 +125,8 @@ When either check breaches for three consecutive ticks, the operator **halts**:
    withdraw operator keeps releasing: stop it by hand.
 4. Quarantines every active (`pending`/`processing`/`parked`) withdrawal to
    `manual_review`.
-5. Posts the halt webhook. This webhook is the only alert - there is no separate
-   sensitive alert layer; the alert fires together with the halt.
+5. Posts the halt webhook. The Grafana `solvency fence tripped` alert also fires
+   on the confirmed breach, together with the halt.
 
 ### Solvency fence (escrow operator)
 
@@ -142,9 +142,10 @@ while the fence is closed the check is probed again every 15 s between the
 configured ticks, so a healthy boot waits seconds (up to about 30 s per tick while
 the escrow indexer's checkpoint lags the custody slot) and one failed first tick
 costs a probe, not a whole interval. A probe can open the fence but counts for
-nothing else: it never advances a breach or dark streak, never halts and never
-pages, and it is skipped whenever one more tick could cross a threshold, so every
-halt and alert still comes from a tick on the configured cadence.
+nothing else: it never advances a breach or dark streak, never halts and pages no
+reconciliation alert (an orphan-deposit webhook can still post), and it is skipped
+whenever one more tick could cross a threshold, so every halt and reconciliation
+alert still comes from a tick on the configured cadence.
 A confirmed breach **trips** the fence before the flag write is attempted,
 so a failing write cannot leave this process minting; a tripped fence never
 reopens until the process restarts. The third dark tick in a row (see
@@ -287,7 +288,7 @@ How each state ends. None of them is resolved by reconciliation itself.
 - **stale_aes**: should clear within seconds once the sender's repair lands. If it
   lasts, check `operator-private-channel` (the withdraw operator, whose sender runs every
   apply and repair) is running and not insolvency-halted, and look for
-  `confidential_aes_repair_deferred{mint}`; any later apply, release or
+  `private_channel_operator_confidential_aes_repair_deferred{mint}`; any later apply, release or
   `MoveToPublic` also rewrites the copy. The sender keeps applying and repairing under
   an outage halt, so a hold that raised one clears itself; then clear the flag as for
   any outage. A hold that lasts three ticks means the sender cannot touch the mint:
@@ -340,7 +341,8 @@ supply above custody.
 
 - Deposits stop minting and withdrawals stop releasing across both operators.
   Remints of failed withdrawals continue.
-- The escrow operator's `/health` returns 503 with `"reason":"forced"`.
+- Both operators' `/health` return 503 with `"reason":"forced"` (the withdraw
+  operator's fetcher latches it on reading the flag).
 - Logs carry `RECONCILIATION HALT tripped; freezing both pipelines` with the
   reason: `short of supply by` (supply check) or `short of ledger liabilities`
   (liability check), plus the mint, gap, tolerance and tick count.
@@ -444,7 +446,7 @@ the halt reason:
    For a liability halt, custody below `deposits - released` means tokens left
    escrow without a recorded release. Only `ReleaseFunds` is indexed as an
    outflow, so check the escrow token accounts' history for other movements: a
-   permanent-delegate transfer (`mints.has_permanent_delegate`) or a Token-2022
+   permanent-delegate transfer (the mint's `AllowedMint` extensions name a permanent delegate) or a Token-2022
    fee effect is a real custody loss to the escrow even if the issuer calls it
    legitimate, and must be resolved before clearing. A liability gap that
    disappears once the escrow indexer catches up was lag, not a drain.
@@ -488,7 +490,8 @@ unfinished resync (see above):
 UPDATE reconciliation_halt SET halted = FALSE, halted_at = NOW() WHERE id = TRUE;
 ```
 
-The withdraw operator's fetcher resumes on its next poll (no restart required).
+The withdraw operator's fetcher resumes on its next poll, but its `/health`
+latch stays 503 until it restarts: restart it (or let the supervisor cycle it).
 The escrow operator resumes on its next poll if its fence is open, and on its
 next clean reconciliation tick if its fence is still closed (it booted under the
 halt, or saw dark inputs). If its fence tripped in process (it confirmed the breach

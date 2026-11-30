@@ -1182,7 +1182,7 @@ groups:
         noDataState: OK
         execErrState: Error
         annotations:
-          summary: "Escrow operator {{ $labels.job }}: mint {{ $labels.mint }} is held out of reconciliation (reason {{ $labels.reason }}). Nothing about its custody is checked until it clears; no automatic action is taken. Runbook: docs/runbooks/reconciliation_halt_runbook.md, section Confidential custody."
+          summary: "Escrow operator {{ $labels.job }}: mint {{ $labels.mint }} is held out of reconciliation (reason {{ $labels.reason }}). poisoned: each tick counts as inputs-dark, and three in a row halt both pipelines. key_mismatch: still compared on its public balance only, so a shortfall can halt. Runbook: docs/runbooks/reconciliation_halt_runbook.md, section Confidential custody."
         labels:
           severity: warning
         data:
@@ -1250,7 +1250,7 @@ groups:
         noDataState: OK
         execErrState: Error
         annotations:
-          summary: "Escrow operator {{ $labels.job }} confirmed an insolvency and tripped its solvency fence: no mint or release moves until the halt is cleared. Runbook: docs/runbooks/reconciliation_halt_runbook.md, section Solvency fence."
+          summary: "Escrow operator {{ $labels.job }} confirmed an insolvency and tripped its solvency fence: no mint moves until the halt is cleared and the escrow operator restarts; releases stop only once the durable halt flag is set. Runbook: docs/runbooks/reconciliation_halt_runbook.md, section Solvency fence."
         labels:
           severity: critical
         data:

@@ -48,14 +48,15 @@ release is refused during the swap.
    `manual_review` rows do not block.
 
 3. **Swap the operator signer** in `vars/<env>.yml` (or the `-e @` signer file):
-   - memory: point `operator_keypair_path` at the new keypair, or replace Doppler
-     `OPERATOR_KEYPAIR` (not on mainnet);
+   - memory: replace Doppler `OPERATOR_KEYPAIR` if it is set (it wins over the path),
+     else point `operator_keypair_path` at the new keypair (not on mainnet);
    - remote: set `operator_pubkey` and the backend vars of the new key, and its secret in
      `secrets.yml` or Doppler if it changed.
 
    The new key must differ from the channel admin's.
 4. **Deploy.** Preflight checks the new key's Operator PDA and refuses
-   to continue if step 1 did not land. The deploy starts the operator with the new key.
+   to continue if it reads no PDA (step 1 did not land); it only warns when the RPC read
+   fails. The deploy starts the operator with the new key.
 
    ```bash
    cd private-channel-deploy && ansible-playbook deploy.yml -l <group>
@@ -111,7 +112,8 @@ keys.
    For a remote old admin, pass `env:OLD_ADMIN` instead of the keypair path and set
    `OLD_ADMIN_SIGNER` plus that backend's vars, named like the operators' `ADMIN_*` ones
    with `OLD_ADMIN_` in front: `_VAULT_ADDR`, `_VAULT_TOKEN`, `_VAULT_KEY_NAME`,
-   `_VAULT_PUBKEY` (optional `_VAULT_CA_CERT`, a PEM file for a private CA);
+   `_VAULT_PUBKEY` (optional `_VAULT_CA_CERT`, a PEM file for a private CA; the CLI
+   has it, the operators do not);
    `_TURNKEY_API_PUBLIC_KEY`, `_TURNKEY_API_PRIVATE_KEY`, `_TURNKEY_ORGANIZATION_ID`,
    `_TURNKEY_PRIVATE_KEY_ID`, `_TURNKEY_PUBKEY`; `_PRIVY_APP_ID`, `_PRIVY_APP_SECRET`,
    `_PRIVY_WALLET_ID`; or `_PRIVATE_KEY` for memory. Export the secret ones from a file
@@ -126,7 +128,21 @@ keys.
    ```
 2. **Fund the new admin on Solana.** It pays every release and rotation once it takes
    over; the Grafana fee payer alerts warn below 1 SOL.
-3. **Open the overlap.** Set `extra_admin_keys: [<new-admin-pubkey>]` in
+3. **Open the overlap.** If the old admin holds an Operator PDA (the old single-key
+   setup), remove it first; off localnet the deploy refuses an admin key that holds one:
+
+   ```bash
+   export DATABASE_URL="postgres://<postgres_indexer_user>:$(sudo cat {{ host_data_dir }}/secrets/postgres-indexer/POSTGRES_PASSWORD)@127.0.0.1:5434/<postgres_indexer_db>"
+   cargo run --bin remove_operator -- <solana-rpc> <escrow-admin-keypair> <instance-id> <old-admin-pubkey>
+   unset DATABASE_URL
+   ```
+
+   Like operator step 5, it refuses while a release is in flight. The deploy only warns
+   when it cannot read the PDA, so confirm by hand that it is gone: `getAccountInfo` on
+   `solana find-program-derived-address <escrow-program-id> string:operator pubkey:<instance-id> pubkey:<old-admin-pubkey>`
+   must return `null`.
+
+   Then set `extra_admin_keys: [<new-admin-pubkey>]` in
    `vars/<env>.yml` and deploy. The node now accepts admin instructions signed by either
    key (`PRIVATE_CHANNEL_ADMIN_KEYS` lists both).
 4. **Stop both operators** so nothing mints, remints or writes a withdraw config with the
@@ -155,7 +171,8 @@ keys.
    database lists no mint (usually the wrong `DATABASE_URL`); pass `--allow-empty` only
    when the channel really has none.
 6. **Swap the admin signer and close the overlap.** Point `admin_keypair_path` (or the
-   remote signer's `admin_pubkey` and backend vars) at the new key, set
+   remote signer's `admin_pubkey` and backend vars) at the new key; if Doppler
+   `ADMIN_KEYPAIR` is set, replace it instead, since it wins over the path. Set
    `extra_admin_keys: []`, and deploy. The deploy starts both operators with the new
    admin, and the node stops accepting the old one.
 7. **Check the new treasury.** Make a test deposit of each allowed mint. The operator
@@ -172,20 +189,6 @@ keys.
 
    It must print the new admin. Fees collected between step 1 and this deposit went to
    the old admin; withdraw them like any balance (they now pay the fee and minimum).
-8. **Remove the old admin's Operator PDA**, if it held one (the old single-key setup):
-
-   ```bash
-   export DATABASE_URL="postgres://<postgres_indexer_user>:$(sudo cat {{ host_data_dir }}/secrets/postgres-indexer/POSTGRES_PASSWORD)@127.0.0.1:5434/<postgres_indexer_db>"
-   cargo run --bin remove_operator -- <solana-rpc> <escrow-admin-keypair> <instance-id> <old-admin-pubkey>
-   unset DATABASE_URL
-   ```
-
-   Like operator step 5, it refuses while a release is in flight. Once the old admin is
-   dropped from `extra_admin_keys` the deploy no longer probes it, so confirm by hand that
-   its Operator PDA is gone: `getAccountInfo` on
-   `solana find-program-derived-address <escrow-program-id> string:operator pubkey:<instance-id> pubkey:<old-admin-pubkey>`
-   must return `null`.
-
 If the old admin key is compromised, the overlap of step 3 lets it keep signing admin
 instructions on the channel until step 6, and it can mint until step 5. Run steps 3 to 6
 back to back.

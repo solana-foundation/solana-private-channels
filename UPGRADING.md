@@ -88,8 +88,9 @@ image swap:
   [docs/runbooks/t22_channel_reset.md](docs/runbooks/t22_channel_reset.md); its supply
   sign-off is the only gate.
 - **New env vars.** `PRIVATE_CHANNEL_PERMANENT_DELEGATE` (required on write and aio
-  nodes, no fallback), `OPERATOR_PERMANENT_DELEGATE` (required, must equal it) and the
-  optional `PRIVATE_CHANNEL_COMPLIANCE_OWNER` (blank or unset means seize is off). See
+  nodes, no fallback), `OPERATOR_PERMANENT_DELEGATE` (required, must equal it; not checked at
+  startup, but the deploy fills both from one value and compose falls back to the node's
+  when it is blank) and the optional `PRIVATE_CHANNEL_COMPLIANCE_OWNER` (blank or unset means seize is off). See
   [docs/CONFIG.md](docs/CONFIG.md).
 - **Channel ATAs change.** Clients must derive channel ATAs with the Token-2022 program
   id, and channel ownership handoffs stop working.
@@ -100,7 +101,9 @@ image swap:
 
 For stacks deployed with `private-channel-deploy`. Raw compose on `.env.local` is
 unchanged: `make docker-up` still signs both roles with the one admin key and reads
-secrets from env. Check that by hand after pulling this release (`make docker-up`, then a
+secrets from env. The exception is a checkout that ran `make build-devnet`: it leaves an
+`OPERATOR_PRIVATE_KEY` in `.env`, which local compose also loads, so remove that line before
+local runs or every local release fails. Check that by hand after pulling this release (`make docker-up`, then a
 deposit and a withdrawal).
 
 Raw compose on devnet changes: the next `make build-devnet` creates
@@ -197,7 +200,7 @@ them with its public key. `JWT_SECRET` and `JWT_SECRET_PREVIOUS` are no longer r
    and `jwt_public_key`. Raw compose: paste the two lines `scripts/jwt-keypair.sh` prints
    into `.env`.
 2. Delete `jwt_secret` and `jwt_secret_previous` (`JWT_SECRET`, `JWT_SECRET_PREVIOUS`).
-   Nothing reads them. In raw compose a leftover `JWT_SECRET` makes the gateway refuse to
+   No service reads them. In raw compose a leftover `JWT_SECRET` makes the gateway refuse to
    start until `JWT_PUBLIC_KEY` is set.
 3. Deploy auth and the gateway together.
 

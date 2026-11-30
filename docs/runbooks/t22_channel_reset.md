@@ -32,8 +32,9 @@ mints and custody stay as they are.
 - `psql` access to `postgres-primary` and `postgres-indexer`, and `curl` and `jq` on
   the host.
 
-`<channel-rpc>` below is the read node or write node on the host (for example
-`http://127.0.0.1:8901`), which needs no JWT. Through the gateway's public port it
+`<channel-rpc>` below is the read node on the host (for example
+`http://127.0.0.1:8901`), which needs no JWT. The write node serves no account
+reads. Through the gateway's public port it
 needs an Operator JWT.
 
 ## 1. Drain
@@ -181,4 +182,5 @@ Deploy the new `image_tag` and start in the order of
 Not part of the reset. To move the delegate to another key later, follow
 [Rotating the delegate](../ESCROW_INTERACTION_GUIDE.md#rotating-the-delegate): set the
 new key, restart, then immediately rotate every mint's on-chain delegate with deposits
-paused. Until a mint is rotated, the old key is unpoliced on it.
+paused. Until a mint is rotated it still names the old key, which the node keeps
+policing (it can only seize into the compliance ATA).

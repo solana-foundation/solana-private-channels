@@ -276,7 +276,7 @@ To build successfully on Apple Silicon:
 3. **If builds still fail**, try sequential builds to further reduce memory pressure:
 
 ```bash
-    docker compose --env-file .env.devnet -f docker-compose.devnet.yml build --parallel=false
+    docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet build --parallel=false
 ```
 
 These settings are not required on Intel Macs or x86_64 Linux hosts, where the build runs natively without emulation. The same memory guidance also applies to any low-memory host (e.g. CI runners with <8 GB RAM) that hits `SIGSEGV` or OOM during `cargo build --release`.
@@ -312,12 +312,12 @@ make integration-test
 
 ### Docker stack
 
-The Makefile wraps the full compose stack so you don't have to remember the `--env-file` chain. Precondition: copy the env template once (`cp .env.example .env.local`) and fill in the required secrets. No defaults are shipped: the nine `POSTGRES_*` passwords and `GF_ADMIN_PASSWORD` MUST all be set, and the nine database passwords MUST each differ from one another (`JWT_SIGNING_KEY` and `JWT_PUBLIC_KEY` too if you enable auth), or the stack refuses to start and names what is missing or shared. See [`docs/ENV_CONTRACT.md`](docs/ENV_CONTRACT.md#required-secrets-fail-closed) for the list. Generate each with `openssl rand -hex 32`. Put secrets in the gitignored `.env` (loaded last, overrides the templates) rather than the tracked `.env.local`. `COMMON_ESCROW_INSTANCE_ID` is blank in the template, and a blank value overrides the instance in the indexer TOML. Until you create the instance (`create_instance` in `scripts/devnet`) and set it, `indexer-solana` and both operators refuse to start and keep restarting; the rest of the stack runs.
+The Makefile wraps the full compose stack so you don't have to remember the `--env-file` chain. Precondition: put the required secrets in the gitignored `.env` in the repo root; `.env.local` is the tracked localnet template, so do not replace it or write secrets into it. No defaults are shipped: the nine `POSTGRES_*` passwords and `GF_ADMIN_PASSWORD` MUST all be set, and the nine database passwords MUST each differ from one another (`JWT_SIGNING_KEY` and `JWT_PUBLIC_KEY` too if you enable auth), or the stack refuses to start and names what is missing or shared. See [`docs/ENV_CONTRACT.md`](docs/ENV_CONTRACT.md#required-secrets-fail-closed) for the list. Generate each with `openssl rand -hex 32`. `.env` is loaded last and overrides the templates. `.env.local` does not set `COMMON_ESCROW_INSTANCE_ID`, so the indexer and operators read the placeholder instance in `indexer/config/local/*.toml` and refuse it (`escrow instance ... does not exist; check COMMON_ESCROW_INSTANCE_ID`). Until you create the instance and set it (steps below), `indexer-solana` and both operators keep restarting; the rest of the stack runs.
 
-**Run `make build-localnet` once before the first `make docker-up`.** It generates an operator keypair and patches the real `PRIVATE_CHANNEL_ADMIN_KEYS` / `ADMIN_PRIVATE_KEY` and program IDs into `.env.local`, replacing the template placeholders. Skipping it leaves `PRIVATE_CHANNEL_ADMIN_KEYS=your_admin_public_key`, which the write-node rejects at startup (`Invalid admin key … Invalid Base58 string`).
+**Run `make build-localnet` once before the first `make docker-up`.** It builds both programs, generates the channel admin keypair (`keypairs/operator-keypair.json`), writes its pubkey to `PRIVATE_CHANNEL_ADMIN_KEYS` (and to a blank `PRIVATE_CHANNEL_PERMANENT_DELEGATE`) in `.env.local`, and its private key to `ADMIN_PRIVATE_KEY` in `.env`. The pubkey edits are to a tracked file: move them to `.env` and `git checkout .env.local` if you do not want them committed. Program IDs are fixed in the template and are not touched. Skipping it leaves `PRIVATE_CHANNEL_ADMIN_KEYS=your_admin_public_key`, which the write-node rejects at startup (`Invalid admin key … Invalid Base58 string`).
 
 ```bash
-# First run only: bootstrap .env.local (admin key + program IDs)
+# First run only: build programs, create the channel admin key
 make build-localnet
 
 # Build all images
@@ -338,6 +338,24 @@ make docker-down
 make docker-clean && make docker-up
 ```
 
+**Localnet instance setup**, once per fresh validator (it resets its ledger on every container start). After the first `make docker-up`, with the validator on `http://localhost:18899`:
+
+```bash
+mkdir -p keypairs
+solana-keygen new -o keypairs/escrow-admin.json -s --no-bip39-passphrase   # escrow Instance.admin
+make generate-withdraw-operator-keypair                                     # release key, keypairs/withdraw-operator.json
+for k in escrow-admin operator-keypair withdraw-operator; do
+  solana airdrop 100 "$(solana-keygen pubkey keypairs/$k.json)" --url http://localhost:18899
+done
+cargo run --bin create_instance -- http://localhost:18899 ./keypairs/escrow-admin.json   # prints the instance address
+cargo run --bin add_operator -- http://localhost:18899 ./keypairs/escrow-admin.json <INSTANCE_ID> \
+  "$(solana-keygen pubkey keypairs/withdraw-operator.json)"
+# In .env: COMMON_ESCROW_INSTANCE_ID=<INSTANCE_ID> and OPERATOR_PRIVATE_KEY=<contents of keypairs/withdraw-operator.json>
+make docker-up            # recreates the indexer and operators with the instance
+```
+
+Without `OPERATOR_PRIVATE_KEY` the withdraw operator releases with `ADMIN_PRIVATE_KEY`, and then the Operator PDA must be the channel admin's; keep the keys separate as in production. Run `allow_mint` (see [`scripts/devnet/README.md`](scripts/devnet/README.md), with the localhost URL) only once `indexer-solana` is healthy.
+
 **Resetting after a credential change.** Postgres applies `POSTGRES_PASSWORD` / `POSTGRES_REPLICATION_PASSWORD` only when it *first* initializes its data volume. If you change those values — or reuse volumes another run initialized with different credentials (e.g. `bench-tps/scripts/run.sh`, which generates its own passwords) — the server keeps the old password while the clients send the new one. Symptoms: `password authentication failed for user "private_channel"` on the nodes, and `postgres-replica` stuck at *Waiting for primary to be ready*. Fix: `make docker-clean` (drops the volumes) then `make docker-up`, so Postgres re-initializes with the current credentials.
 
 Devnet variants exist for every target (`make docker-devnet-up`, `make docker-devnet-down`, etc.) and read `.env.devnet` instead. Run `make help` for the full list.
@@ -351,14 +369,13 @@ ports have **no node-side authentication** of their own, so the reference compos
 internal listener (`GATEWAY_INTERNAL_PORT`) carries no RBAC either and is never published, so it is
 reachable only from the Docker network, where the operator's own services run.
 
-To enable auth, set `JWT_SIGNING_KEY` and `JWT_PUBLIC_KEY` in your `.env.local` and start with the `auth` profile:
+To enable auth, set `JWT_SIGNING_KEY` and `JWT_PUBLIC_KEY` in the gitignored `.env` and start with the `auth` profile. Also set `GATEWAY_REQUIRE_JWT=1` there, so a gateway that loses its public key refuses to start instead of running with RBAC off:
 
 ```bash
-# Copy and configure env
-cp .env.example .env.local
-# Required (no defaults shipped): set POSTGRES_PASSWORD and POSTGRES_REPLICATION_PASSWORD in .env.local
-# To enable auth, paste the two lines scripts/jwt-keypair.sh prints into .env.local
-# Generate strong passwords with: openssl rand -hex 32
+# Required secrets (no defaults shipped) go in .env, as listed above
+# To enable auth, append the two lines scripts/jwt-keypair.sh prints
+./scripts/jwt-keypair.sh >> .env
+echo GATEWAY_REQUIRE_JWT=1 >> .env
 
 # Start full stack including the auth service (PROFILE=auth adds the auth profile;
 # omit it for the non-auth stack). Tear down with the same profile: make docker-down PROFILE=auth

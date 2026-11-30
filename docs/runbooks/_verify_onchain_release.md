@@ -85,11 +85,14 @@ match against `withdrawal_nonce` from Step 1.
 
 Outcomes:
 - A signature matches the nonce and is `Finalized` → `LANDED <signature>`.
-- No matching signature in the recent window and the row is older than the
-  RPC's history window (typically ~1k–2k recent sigs per pubkey) →
-  `NOT_LANDED`.
-- RPC unavailable or window doesn't cover the row's `updated_at` →
-  `AMBIGUOUS`.
+- No matching signature, and the oldest signature returned is older than the
+  row's `created_at` (the window covers every attempt, since none is sent before
+  the row exists) → `NOT_LANDED`.
+- No matching signature, but the oldest signature returned is newer than
+  `created_at`, or the history is empty or starts at the first available block
+  (`getFirstAvailableBlock`; truncation or `--limit-ledger-size` pruned the rest) →
+  `AMBIGUOUS`: the release may have rotated out of the window.
+- RPC unavailable → `AMBIGUOUS`.
 
 ## What "AMBIGUOUS" means in practice
 
