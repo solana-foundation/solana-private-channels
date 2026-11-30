@@ -324,18 +324,28 @@ impl TransactionProcessor {
 
         let slot_instructions = self.slot_buffers.remove(&slot).unwrap_or_default();
         // Decryption is CPU-bound, so it runs off the async executor; rows keep their order.
-        // In instruction order, so a foreign configure parks a deposit later in the same slot.
+        // In execution order, so a foreign configure parks a deposit later in the same slot.
         let instance = self.configured_escrow_instance_id;
         let keys = self.confidential_keys.clone();
         let mut foreign = self.foreign_mints.clone();
         let (slot_instructions, confidential_rows, foreign) =
             match tokio::task::spawn_blocking(move || {
-                let rows: Vec<_> = slot_instructions
-                    .iter()
-                    .map(|ix| {
-                        convert_confidential(ix, instance.as_ref(), keys.as_deref(), &mut foreign)
-                    })
-                    .collect();
+                // Decoders emit top-level instructions before CPIs; a CPI runs inside its parent.
+                let mut order: Vec<usize> = (0..slot_instructions.len()).collect();
+                order.sort_by_key(|&k| {
+                    let ix = &slot_instructions[k];
+                    let inner = ix.inner_index.map_or(0, |inner| u64::from(inner) + 1);
+                    (ix.transaction_index, ix.instruction_index, inner)
+                });
+                let mut rows: Vec<_> = slot_instructions.iter().map(|_| None).collect();
+                for k in order {
+                    rows[k] = convert_confidential(
+                        &slot_instructions[k],
+                        instance.as_ref(),
+                        keys.as_deref(),
+                        &mut foreign,
+                    );
+                }
                 (slot_instructions, rows, foreign)
             })
             .await
@@ -3834,6 +3844,38 @@ mod confidential_tests {
         )
         .await
         .unwrap();
+        assert_parked(&inserted(&mock)[0], &raw);
+    }
+
+    /// The decoders emit a transaction's top-level instructions before its CPIs, so a configure
+    /// run by CPI in instruction 0 arrives after a top-level deposit in instruction 1.
+    #[tokio::test]
+    async fn a_foreign_configure_by_cpi_parks_a_later_top_level_deposit() {
+        const FOREIGN: [u8; 32] = [47; 32];
+        let keys = cts::keys();
+        let (mut processor, mock) = processor_with(Some(cts::keys()));
+        let parked = deposit(
+            &At {
+                instruction_index: 1,
+                ..at(10, "tx")
+            },
+            FOREIGN,
+            &keys,
+            70_000,
+            5_000,
+        );
+        let raw = raw_of(&parked);
+        let by_cpi = configure(
+            &At {
+                inner_index: Some(0),
+                ..at(10, "tx")
+            },
+            FOREIGN,
+            cts::other_keys().pubkey(),
+        );
+        run_slot(&mut processor, 10, vec![parked, by_cpi])
+            .await
+            .unwrap();
         assert_parked(&inserted(&mock)[0], &raw);
     }
 
