@@ -709,7 +709,8 @@ mod tests {
         );
     }
 
-    /// Run with `--ignored --nocapture`: timing depends on the host.
+    /// Run with `cargo test --release -- --ignored --nocapture`: a debug build
+    /// decrypts too slowly to meet the rate, and timing depends on the host.
     #[test]
     #[ignore]
     fn deposits_decrypt_at_least_20_per_second() {

@@ -23,6 +23,9 @@ playbook "$STEP-file" k3s.yml "${inst_args[@]}" || die "file-backend baseline de
 h0="$(hashes)"; u0="$(uids)"
 env -u DOPPLER_TOKEN doppler configs create "$cfg" --project "$project" --environment dev --silent || die "config create failed"
 bash "$REPO/scripts/doppler-import.sh" --project "$project" --config "$cfg" "$RUN/e2e-$E2E_PROFILE-secrets.yml" >>"$LOG" 2>&1 || die "import failed"
+# The provider RPC credentials are staged into secrets.yml too (devnet), so Doppler needs them.
+rpc="$RUN/e2e-$E2E_PROFILE-secrets.rpc.yml"
+[[ ! -f "$rpc" ]] || bash "$REPO/scripts/doppler-import.sh" --project "$project" --config "$cfg" "$rpc" >>"$LOG" 2>&1 || die "rpc import failed"
 env -u DOPPLER_TOKEN doppler configs tokens create e2e --project "$project" --config "$cfg" --plain | ctl "umask 077; cat > /root/.pc-e2e-doppler-token"
 # The file backend's secrets.yml stays on disk; DOPPLER_TOKEN selects the Doppler backend.
 PB_ENV='DOPPLER_TOKEN=$(cat /root/.pc-e2e-doppler-token)' playbook "$STEP-doppler" k3s.yml "${inst_args[@]}" || die "Doppler-backend deploy failed"

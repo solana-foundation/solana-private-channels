@@ -728,7 +728,7 @@ mod tests {
         PrivateChannelIndexerConfig {
             program_type: ProgramType::Escrow,
             storage_type: StorageType::Postgres,
-            rpc_url: "http://localhost:8899".to_string(),
+            rpc_url: "http://127.0.0.1:1".to_string(),
             fallback_rpc_url: None,
             source_rpc_url: None,
             postgres: PostgresConfig {
@@ -1358,7 +1358,7 @@ mod tests {
     async fn rotation_retry_drain_refreshes_the_park_while_it_holds_an_entry() {
         let mock = mock_with_parked_row(QUEUED_ROW);
         let before = row_updated_at(&mock, QUEUED_ROW).expect("seeded row");
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         state.rotation_retry_queue.push(queued_release(7));
         state.pending_rotation = Some(pending_rotation_builder());
 
@@ -1391,7 +1391,7 @@ mod tests {
     #[tokio::test]
     async fn rotation_retry_drain_holds_entries_while_a_rotation_is_queued() {
         let mock = mock_with_parked_row(QUEUED_ROW);
-        let mut state = sender_state_with_storage("http://localhost:8899", mock);
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock);
         state.rotation_retry_queue.push(queued_release(7));
         state.pending_rotation = Some(pending_rotation_builder());
 
@@ -1408,7 +1408,7 @@ mod tests {
     /// storage updates.
     #[tokio::test]
     async fn drain_in_flight_empty_queue_returns_immediately() {
-        let mut state = make_sender_state("http://localhost:8899");
+        let mut state = make_sender_state("http://127.0.0.1:1");
         assert!(state.in_flight.is_empty());
 
         let (storage_tx, mut storage_rx) = mpsc::channel(10);

@@ -55,16 +55,8 @@ use {
     },
     testcontainers::{runners::AsyncRunner, ContainerAsync},
     testcontainers_modules::postgres::Postgres,
-    tokio::sync::OnceCell,
 };
 
-struct SharedPostgres {
-    host: String,
-    port: u16,
-    _container: ContainerAsync<Postgres>,
-}
-
-static SHARED_POSTGRES: OnceCell<SharedPostgres> = OnceCell::const_new();
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn sanitize_db_component(input: &str) -> String {
@@ -90,38 +82,25 @@ fn sanitize_db_component(input: &str) -> String {
     out
 }
 
-async fn shared_postgres() -> &'static SharedPostgres {
-    SHARED_POSTGRES
-        .get_or_init(|| async {
-            let container = Postgres::default()
-                .with_db_name("postgres")
-                .with_user("postgres")
-                .with_password("password")
-                .start()
-                .await
-                .expect("Failed to start shared PostgreSQL test container");
-
-            let host = container
-                .get_host()
-                .await
-                .expect("Failed to resolve shared PostgreSQL host")
-                .to_string();
-            let port = container
-                .get_host_port_ipv4(5432)
-                .await
-                .expect("Failed to resolve shared PostgreSQL port");
-
-            SharedPostgres {
-                host,
-                port,
-                _container: container,
-            }
-        })
+// Each test owns its container so dropping it at the end of the test removes it.
+// A static is never dropped, and nextest runs every test in its own process.
+async fn create_isolated_db_url(test_name: &str) -> (String, ContainerAsync<Postgres>) {
+    let container = Postgres::default()
+        .with_db_name("postgres")
+        .with_user("postgres")
+        .with_password("password")
+        .start()
         .await
-}
-
-async fn create_isolated_db_url(test_name: &str) -> String {
-    let shared = shared_postgres().await;
+        .expect("Failed to start PostgreSQL test container");
+    let host = container
+        .get_host()
+        .await
+        .expect("Failed to resolve PostgreSQL host")
+        .to_string();
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("Failed to resolve PostgreSQL port");
     let suffix = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
     let db_name = format!(
         "private_channel_{}_{}",
@@ -129,13 +108,10 @@ async fn create_isolated_db_url(test_name: &str) -> String {
         suffix
     );
 
-    let admin_url = format!(
-        "postgres://postgres:password@{}:{}/postgres",
-        shared.host, shared.port
-    );
+    let admin_url = format!("postgres://postgres:password@{}:{}/postgres", host, port);
     let mut admin = PgConnection::connect(&admin_url)
         .await
-        .expect("Failed to connect to shared PostgreSQL admin database");
+        .expect("Failed to connect to PostgreSQL admin database");
 
     let create_stmt = format!("CREATE DATABASE \"{}\"", db_name);
     sqlx::query(&create_stmt)
@@ -143,10 +119,8 @@ async fn create_isolated_db_url(test_name: &str) -> String {
         .await
         .expect("Failed to create isolated integration-test database");
 
-    format!(
-        "postgres://postgres:password@{}:{}/{}",
-        shared.host, shared.port, db_name
-    )
+    let url = format!("postgres://postgres:password@{}:{}/{}", host, port, db_name);
+    (url, container)
 }
 
 fn slot_block_info(slot: u64) -> BlockInfo {
@@ -225,7 +199,7 @@ async fn backends_waiting_on_a_lock(conn: &mut PgConnection) -> i64 {
 /// in the same transaction were rolled back — no partial slot 2 data remains.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_batch_constraint_injection() {
-    let url = create_isolated_db_url("write_batch_constraint_injection").await;
+    let (url, _pg) = create_isolated_db_url("write_batch_constraint_injection").await;
 
     let mut db = AccountsDB::new(&url, false)
         .await
@@ -361,7 +335,7 @@ async fn test_write_batch_constraint_injection() {
 /// That is the ordinary idle state: nothing requires a block to back a slot.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rolled_back_block_leaves_the_live_slot_ahead() {
-    let url = create_isolated_db_url("rolled_back_block_live_slot").await;
+    let (url, _pg) = create_isolated_db_url("rolled_back_block_live_slot").await;
 
     let mut db = AccountsDB::new(&url, false)
         .await
@@ -437,7 +411,7 @@ async fn a_rolled_back_block_leaves_the_live_slot_ahead() {
 /// Postgres rolled back the in-flight transaction and no partial data remains.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_batch_process_kill_simulation() {
-    let url = create_isolated_db_url("write_batch_process_kill_simulation").await;
+    let (url, _pg) = create_isolated_db_url("write_batch_process_kill_simulation").await;
 
     // Initialize the schema via AccountsDB (creates all tables).
     let db = AccountsDB::new(&url, false)
@@ -563,7 +537,7 @@ async fn test_write_batch_process_kill_simulation() {
 /// the two writes are atomic and cannot be split by a crash.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_store_block_atomicity() {
-    let url = create_isolated_db_url("store_block_atomicity").await;
+    let (url, _pg) = create_isolated_db_url("store_block_atomicity").await;
 
     let mut db = AccountsDB::new(&url, false)
         .await
@@ -624,7 +598,7 @@ async fn test_store_block_atomicity() {
 /// and park on the slot primary key; rolling it back releases them into contention.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_writers_racing_one_slot_leave_a_single_ledger() {
-    let url = create_isolated_db_url("two_writers_racing_one_slot").await;
+    let (url, _pg) = create_isolated_db_url("two_writers_racing_one_slot").await;
 
     let mut db = AccountsDB::new(&url, false)
         .await
@@ -747,7 +721,7 @@ async fn two_writers_racing_one_slot_leave_a_single_ledger() {
 /// catches it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_writer_whose_slot_was_truncated_away_is_still_rejected() {
-    let url = create_isolated_db_url("truncated_away_slot").await;
+    let (url, _pg) = create_isolated_db_url("truncated_away_slot").await;
     let mut db = AccountsDB::new(&url, false)
         .await
         .expect("Failed to create AccountsDB");
@@ -806,7 +780,7 @@ async fn a_writer_whose_slot_was_truncated_away_is_still_rejected() {
 /// writer epoch refuses a superseded writer whatever its parent says.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_writers_on_one_parent_leave_one_block() {
-    let url = create_isolated_db_url("two_writers_on_one_parent").await;
+    let (url, _pg) = create_isolated_db_url("two_writers_on_one_parent").await;
     let mut db = AccountsDB::new(&url, false)
         .await
         .expect("Failed to create AccountsDB");
@@ -860,7 +834,7 @@ async fn two_writers_on_one_parent_leave_one_block() {
 /// it must let only one of them extend the tip.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_batches_on_different_slots_serialize() {
-    let url = create_isolated_db_url("concurrent_batches_serialize").await;
+    let (url, _pg) = create_isolated_db_url("concurrent_batches_serialize").await;
     let mut seed = fenced_db(&url).await;
     seed.write_batch(&[], vec![], Some(slot_block_info(1)))
         .await

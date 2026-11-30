@@ -2803,7 +2803,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     fn make_sender_state() -> SenderState {
-        make_sender_state_with_server("http://localhost:8899")
+        make_sender_state_with_server("http://127.0.0.1:1")
     }
 
     fn make_remint_info(txn_id: i64) -> WithdrawalRemintInfo {
@@ -2875,7 +2875,7 @@ mod tests {
         mock.insert_release_signature(10, sig.to_string(), 0, None)
             .await
             .unwrap();
-        let mut state = sender_state_with_storage("http://localhost:8899", mock);
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock);
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
 
         // Populate remint cache and some pending signatures
@@ -2929,7 +2929,7 @@ mod tests {
         mock.insert_release_signature(10, sig.to_string(), 0, None)
             .await
             .unwrap();
-        let mut state = sender_state_with_storage("http://localhost:8899", mock);
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock);
         state.remint_backlog_cursor = Some(0);
         let (storage_tx, _storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(5, make_remint_info(10));
@@ -3038,7 +3038,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         let (storage_tx, _storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
         // Only attempt 1 reached the stash: the push runs in the send's Ok arm.
@@ -3094,7 +3094,7 @@ mod tests {
             .unwrap();
         mock.set_should_fail("get_release_signatures", true);
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
         state.pending_signatures.insert(
@@ -3142,7 +3142,7 @@ mod tests {
             .unwrap();
         mock.set_should_fail("set_pending_remint", true);
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
         state.pending_signatures.insert(
@@ -3200,7 +3200,7 @@ mod tests {
         mock.set_should_fail("set_pending_remint", true);
         mock.pending_transactions.lock().unwrap()[0].status = TransactionStatus::PendingRemint;
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
         state.pending_signatures.insert(
@@ -3253,7 +3253,7 @@ mod tests {
             rows[0].remint_signatures = Some(vec![broadcast.to_string()]);
         }
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
         state.pending_signatures.insert(
@@ -3312,7 +3312,7 @@ mod tests {
         // PendingRemint write never committed and the retry finds no row to take.
         mock.pending_transactions.lock().unwrap()[0].status = TransactionStatus::Pending;
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
         state.pending_signatures.insert(
@@ -3367,7 +3367,7 @@ mod tests {
         mock.set_should_fail("set_pending_remint", true);
         mock.set_should_fail("get_transaction_status", true);
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
         state.pending_signatures.insert(
@@ -3467,7 +3467,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         state.release_leases.insert(nonce, stale_lease);
         let (storage_tx, mut storage_rx) = mpsc::channel(1);
         send_manual_review(
@@ -3580,7 +3580,7 @@ mod tests {
         let nonce = 7;
         let mock = mock_with_processing_row(txn_id);
         let lease = row_updated_at(&mock, txn_id).expect("seeded row present");
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         state.release_leases.insert(nonce, lease);
         state.in_flight_withdrawals.insert(nonce);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
@@ -3624,7 +3624,7 @@ mod tests {
             mock.pending_transactions.lock().unwrap()[0].recovery_requeue_attempts =
                 MAX_RECOVERY_REQUEUE_ATTEMPTS;
             let lease = row_updated_at(&mock, txn_id).expect("seeded row present");
-            let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+            let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
             state.release_leases.insert(nonce, lease);
             state.remint_cache.insert(nonce, make_remint_info(txn_id));
             let (storage_tx, mut storage_rx) = mpsc::channel(10);
@@ -3703,7 +3703,7 @@ mod tests {
             .unwrap();
         let current_lease = row_updated_at(&mock, txn_id).expect("seeded row present");
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         state.release_leases.insert(nonce, stale_lease);
         state.remint_cache.insert(nonce, make_remint_info(txn_id));
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
@@ -3739,7 +3739,7 @@ mod tests {
     #[tokio::test]
     async fn a_stashed_signature_blocks_the_pre_broadcast_requeue() {
         let mut state =
-            sender_state_with_storage("http://localhost:8899", mock_with_processing_row(12));
+            sender_state_with_storage("http://127.0.0.1:1", mock_with_processing_row(12));
         state.remint_cache.insert(6, make_remint_info(12));
         state.pending_signatures.insert(
             6,
@@ -3781,7 +3781,7 @@ mod tests {
         let nonce = 9;
         let mock = mock_with_processing_row(txn_id);
         let lease = row_updated_at(&mock, txn_id).expect("seeded row present");
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         state.release_leases.insert(nonce, lease);
         state.in_flight_withdrawals.insert(nonce);
         let (storage_tx, mut storage_rx) = mpsc::channel(10);
@@ -4392,7 +4392,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock);
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock);
         let (storage_tx, _storage_rx) = mpsc::channel(10);
         state.remint_cache.insert(5, make_remint_info(10));
         state.pending_signatures.insert(
@@ -4755,7 +4755,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut state = sender_state_with_storage("http://localhost:8899", mock.clone());
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock.clone());
         state.release_leases.insert(nonce, stale_lease);
         let (storage_tx, mut storage_rx) = mpsc::channel(1);
         route_builder_error(
@@ -6259,7 +6259,7 @@ mod tests {
         mock.insert_release_signature(91, broadcast.to_string(), 1, None)
             .await
             .unwrap();
-        let mut state = sender_state_with_storage("http://localhost:8899", mock);
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock);
         state.remint_cache.insert(1, make_remint_info(91));
         state.pending_signatures.insert(
             1,
@@ -6309,7 +6309,7 @@ mod tests {
         mock.insert_release_signature(91, broadcast.to_string(), 1, None)
             .await
             .unwrap();
-        let mut state = sender_state_with_storage("http://localhost:8899", mock);
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock);
         state.remint_cache.insert(1, make_remint_info(91));
         state.pending_signatures.insert(
             1,
@@ -6366,7 +6366,7 @@ mod tests {
         mock: MockStorage,
         nonce: u64,
     ) -> (SenderState, mpsc::Receiver<TransactionStatusUpdate>) {
-        let mut state = sender_state_with_storage("http://localhost:8899", mock);
+        let mut state = sender_state_with_storage("http://127.0.0.1:1", mock);
         // No pending_signatures: the stash is what the gate finds empty.
         state
             .remint_cache
@@ -8723,7 +8723,7 @@ mod tests {
         let (result_tx, _result_rx) = mpsc::channel(8);
         let (storage_tx, _storage_rx) = mpsc::channel(8);
         let rpc = Arc::new(RpcClientWithRetry::with_retry_config(
-            "http://localhost:8899".to_string(),
+            "http://127.0.0.1:1".to_string(),
             RetryConfig::default(),
             CommitmentConfig::confirmed(),
         ));
@@ -8755,7 +8755,7 @@ mod tests {
         let (result_tx, _result_rx) = mpsc::channel(8);
         let (storage_tx, _storage_rx) = mpsc::channel(8);
         let rpc = Arc::new(RpcClientWithRetry::with_retry_config(
-            "http://localhost:8899".to_string(),
+            "http://127.0.0.1:1".to_string(),
             RetryConfig::default(),
             CommitmentConfig::confirmed(),
         ));

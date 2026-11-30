@@ -1544,7 +1544,10 @@ mod tests {
     /// A block time past the limit means the node's tip is old, so its absences prove nothing.
     #[tokio::test]
     async fn tip_is_fresh_rejects_an_old_block_time() {
-        for (age, fresh) in [(1, true), (121, false), (-121, false)] {
+        // The mock fixes the block time now and tip_is_fresh reads the clock again later, so
+        // the outside cases keep a few seconds of margin or a second tick lands them inside.
+        let outside = crate::operator::escrow_sweep::CHANNEL_MAX_AGE_SECS + 5;
+        for (age, fresh) in [(1, true), (outside, false), (-outside, false)] {
             let mut server = mockito::Server::new_async().await;
             server
                 .mock("POST", "/")

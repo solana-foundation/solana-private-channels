@@ -1701,7 +1701,7 @@ mod tests {
         let mock = MockStorage::new();
         let storage = Arc::new(Storage::Mock(mock.clone()));
         let rpc = Arc::new(crate::operator::RpcClientWithRetry::with_retry_config(
-            "http://localhost:8899".to_string(),
+            "http://127.0.0.1:1".to_string(),
             crate::operator::RetryConfig::default(),
             solana_commitment_config::CommitmentConfig::confirmed(),
         ));
