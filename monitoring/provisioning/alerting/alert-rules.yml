@@ -1572,11 +1572,11 @@ groups:
       - uid: burn-check-waiting
         title: "Withdrawals keep waiting for the channel to confirm their burn"
         condition: C
-        for: 0s
+        for: 30m
         noDataState: OK
         execErrState: Error
         annotations:
-          summary: "Withdraw operator {{ $labels.job }}: withdrawals of mint {{ $labels.mint }} were sent back to Pending {{ $values.A }} times in 30 minutes because the channel could not confirm their burn (log `not checked on the channel yet`). Public and confidential withdrawals both count. These waits never park, so check the channel read node. Runbook: docs/runbooks/withdrawal_manual_review.md, section Path L."
+          summary: "Withdraw operator {{ $labels.job }}: withdrawals of mint {{ $labels.mint }} have kept going back to Pending for 30 minutes because the channel could not confirm their burn (log `not checked on the channel yet`). Public and confidential withdrawals both count. These waits never park, so check the channel read node. Runbook: docs/runbooks/withdrawal_manual_review.md, section Path L."
         labels:
           severity: warning
         data:
@@ -1586,7 +1586,7 @@ groups:
               to: 0
             datasourceUid: prometheus
             model:
-              expr: sum by (job, mint) (increase(private_channel_operator_burn_check_waits_total[30m]))
+              expr: sum by (job, mint) (increase(private_channel_operator_burn_check_waits_total[10m]))
               instant: true
               refId: A
           - refId: C
@@ -1600,7 +1600,7 @@ groups:
               conditions:
                 - evaluator:
                     type: gt
-                    params: [10]
+                    params: [0]
               refId: C
 
       - uid: bitmap-generation-near-full-with-parks

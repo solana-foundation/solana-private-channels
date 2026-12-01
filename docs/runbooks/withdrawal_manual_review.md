@@ -174,6 +174,8 @@ the stale-parked sweep own those rows; do not bulk-flip them by hand. If
 the trigger row has no `withdrawal_nonce` at all the sweep is unbounded and
 every active withdrawal is collateral.
 
+Before re-arming or refunding out of band, check the burn as in [Path L](#path-l---burn-not-on-the-channel).
+
 1. **Verify on-chain.** Run [`_verify_onchain_release.md`](_verify_onchain_release.md)
    for the trigger row. Expected verdict: `NOT_LANDED` (build failed before
    any RPC call). If `LANDED` → switch to Path C reconciliation. If
@@ -249,6 +251,8 @@ after a permanent release failure never runs. Every disposition below has
 to say explicitly what the user is owed. That is always the row's `amount`,
 never the withdraw fee: the fee was paid to the treasury, and refunding it
 would reopen the free retry loop it exists to close.
+
+Before re-arming or refunding out of band, check the burn as in [Path L](#path-l---burn-not-on-the-channel).
 
 1. **Verify on-chain.** Run [`_verify_onchain_release.md`](_verify_onchain_release.md)
    for this row. Expected: `NOT_LANDED` (pre-flight aborted before send).
@@ -395,6 +399,8 @@ incident response.
 The original withdrawal failed AND the remint also failed. Both the on-chain
 release and the channel-side remint may have left partial state.
 `error_message` looks like: `<original_error> | remint failed: <remint_error>`.
+
+Before re-arming or refunding out of band, check the burn as in [Path L](#path-l---burn-not-on-the-channel).
 
 1. **Verify on-chain release.** Run
    [`_verify_onchain_release.md`](_verify_onchain_release.md).
@@ -932,6 +938,9 @@ already served blocks past the row's `slot` but had no successful transaction fo
 `signature`. Nothing was broadcast. The usual cause is a channel restored without the
 indexer DB, and the user's channel balance then still holds the amount. **Do not re-arm**
 while the burn is missing: paying it would pay twice.
+The burn check runs last, so a row parked by any earlier gate was never checked. Before
+re-arming or refunding out of band any withdrawal row (Paths A, A.halting, B), run Step 1
+below. If the burn is missing, handle the row here instead: a refund would pay twice too.
 
 1. Check the burn as in [Path F Step 2](#step-2---check-whether-the-burn-landed-on-the-privatechannel-side).
 2. If it landed after all, re-arm the row to `pending` (Path A.non-halting re-arm).
@@ -944,7 +953,7 @@ A burn the channel cannot answer for yet (its node is behind the burn's `slot`, 
 fails) parks nothing: the row goes back to `pending` with the wait backoff, logs
 `not checked on the channel yet`, and counts on
 `private_channel_operator_burn_check_waits_total{mint}`. The `burn-check-waiting` alert
-fires past 10 such waits for a mint in 30 minutes; check the channel read node.
+fires once a mint has kept waiting for 30 minutes; check the channel read node.
 
 ## Post-incident artifacts (required)
 
