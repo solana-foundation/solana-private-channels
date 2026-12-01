@@ -24,7 +24,7 @@ Exactly one of:
 - `LANDED <signature>` - mint confirmed on the private channel; tokens were minted.
 - `NOT_LANDED` - no mint in operator history for this deposit's source event.
 - `AMBIGUOUS` - RPC unreachable, no decisive evidence, or the lookback
-  window does not cover `processed_at`.
+  window does not cover `created_at`.
 
 **If output is `AMBIGUOUS`, stop. [Escalate](_escalation.md) (Tier 2).
 Do not retry.** A blind retry
@@ -45,6 +45,7 @@ SELECT id,
        amount,
        counterpart_signature,
        status,
+       created_at,
        updated_at
   FROM transactions
  WHERE id = :transaction_id;
@@ -52,6 +53,10 @@ SELECT id,
 
 If `counterpart_signature` is set, the operator already recorded a mint
 sig - verify it directly in Step 2 and skip Step 3.
+
+`created_at` bounds the search in Step 3. The row is written before any
+mint is sent, so every attempt is newer than it. Do not use `processed_at`:
+it is set when the row leaves `processing`, after the mint.
 
 ### Step 2 - confirm a known signature
 
@@ -132,12 +137,12 @@ A match has all of:
 Outcomes:
 - One match → output `LANDED <signature>`. Use this signature in
   recovery.
-- No match within the lookback window AND `processed_at` is more recent
+- No match within the lookback window AND `created_at` is more recent
   than the oldest signature returned → output `NOT_LANDED`.
-- No match BUT `processed_at` predates the oldest signature returned →
+- No match BUT `created_at` predates the oldest signature returned →
   output `AMBIGUOUS` (the original mint may have rotated out of the RPC's
   history window). [Escalate](_escalation.md) (Tier 2).
-- No match, `processed_at` is older than the time of the first available
+- No match, `created_at` is older than the time of the first available
   block (`getBlockTime` of the slot `getFirstAvailableBlock` returns, in Unix
   seconds, e.g. `date -u -d @<block-time>`), and the history is empty or
   starts at that block: output `AMBIGUOUS`. Truncation

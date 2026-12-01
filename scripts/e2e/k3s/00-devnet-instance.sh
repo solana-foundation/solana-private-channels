@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Devnet prerequisite: fresh e2e keys funded from the temp-program authority (DEVNET_FUNDER,
 # a keypair path on this machine), a fresh instance on the upgraded temp escrow program,
-# the withdraw operator added, and a mint allowed. Records every signature.
+# the withdraw operator added. Records every signature. The mint is created and allowed
+# by step 17 once the stack runs: an AllowedMint the indexer never saw is quarantined.
 . "$(dirname "$0")/lib.sh"
 [[ $E2E_PROFILE == devnet ]] || die "devnet only"
 progress "STEP $STEP ($E2E_PROFILE) devnet instance"
@@ -29,17 +30,5 @@ if [[ -z "${INSTANCE:-}" ]]; then
   sig add_operator "$(grep -o '[1-9A-HJ-NP-Za-km-z]\{80,\}' <<<"$out" | head -1)"
 fi
 ok "instance $INSTANCE, operator $OPERATOR_PUB added"
-if [[ -z "${MINT:-}" ]]; then
-  ckeygen mint
-  ctl "spl-token create-token -u devnet --fee-payer $(key escrow-admin) --mint-authority $(cpub escrow-admin) $(key mint)" >>"$LOG" 2>&1 || die "create-token failed"
-  save MINT "$(cpub mint)"
-  sleep 15
-  ata="$(ctl "spl-token create-account -u devnet --fee-payer $(key user) --owner $(cpub user) $MINT 2>&1" | awk '/Creating account/ {print $3}')"
-  ctl "spl-token mint -u devnet --fee-payer $(key escrow-admin) --mint-authority $(key escrow-admin) $MINT 1 $ata" >>"$LOG" 2>&1 || die "mint-to failed"
-  sleep 30
-  out="$(ctl "cd $CTL_REPO && $BINS/allow_mint $DRPC $(key escrow-admin) $INSTANCE $MINT 1000 1000 0")" || die "allow_mint failed"
-  sig allow_mint "$(grep -o '[1-9A-HJ-NP-Za-km-z]\{80,\}' <<<"$out" | head -1)"
-fi
-ok "mint $MINT allowed"
 echo "escrow_instance_id: $INSTANCE" >"$RUN/e2e-devnet-instance.yml"
 pass

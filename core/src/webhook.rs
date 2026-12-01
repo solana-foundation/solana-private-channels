@@ -128,7 +128,8 @@ impl WebhookClient {
                         format!("HTTP {}: {}", status, body)
                     }
                 }
-                Err(error) => format!("request failed: {}", error),
+                // Webhook URLs carry their token; keep it out of the logged error.
+                Err(error) => format!("request failed: {}", error.without_url()),
             };
 
             if attempts >= self.retry_config.max_attempts {
@@ -334,6 +335,27 @@ mod tests {
         assert_eq!(err.attempts(), 1);
         assert!(
             err.message().contains("request failed"),
+            "got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn post_json_failure_message_omits_the_url() {
+        let client =
+            WebhookClient::new(Duration::from_secs(1), WebhookRetryConfig::single_attempt())
+                .unwrap();
+
+        let result = client
+            .post_json(
+                "http://127.0.0.1:1/hooks/SECRET-TOKEN",
+                &TestPayload { msg: "nope".into() },
+                "test",
+            )
+            .await;
+        let err = result.unwrap_err();
+        assert!(
+            !err.message().contains("SECRET-TOKEN") && !err.message().contains("127.0.0.1"),
             "got: {}",
             err.message()
         );

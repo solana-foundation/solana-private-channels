@@ -46,7 +46,7 @@ dispatch table below routes by webhook + `transaction_type`.
 > [`indexer_start_slot_ahead_of_checkpoint.md`](indexer_start_slot_ahead_of_checkpoint.md).
 > The **channel fence** refusal is the third: the channel primary was restored
 > behind the indexer DB, so the withdraw indexer and both operators exit at
-> boot with `channel fence mismatch`; see
+> boot with an error naming `ChannelFence`; see
 > [`withdrawal_pipeline_halt_runbook.md`](withdrawal_pipeline_halt_runbook.md#channel-fence-refused).
 >
 > A **startup backfill** that cannot fetch or decode a slot also exits and is
@@ -90,10 +90,11 @@ is redone by recovery, which pages again; otherwise handle it as the payload's
 status. A row can also be paged twice with different reasons: a late outcome
 from an earlier attempt still pages when the row is already in that status.
 Neither reason is stored on the row, so check both against the row's current
-state before following a path below. All dispatch below is keyed on the webhook
-payload.
+state before following a path below. Dispatch below is keyed on the webhook
+payload plus the row's `transaction_type`, which the payload does not carry:
+look it up with `SELECT transaction_type FROM transactions WHERE id = <transaction_id>`.
 
-| Alert (webhook payload) | `transaction_type` | Symptom | Runbook |
+| Alert (webhook payload) | `transaction_type` (from the row) | Symptom | Runbook |
 |---|---|---|---|
 | `status=manual_review` | `withdrawal` | Single row stopped; pipeline may also be halted. | [`withdrawal_manual_review.md`](withdrawal_manual_review.md) |
 | `status=manual_review` | `deposit` | Single row stopped — deterministic build error (processor), sender-side post-JIT mint failure (mint authority mismatch / corrupt state), recovery-worker idempotency lookup failure, or mint not in the `AllowMint` allowlist (processor-side gate). No halt, no collateral. | [`deposit_manual_review.md`](deposit_manual_review.md) |
@@ -104,8 +105,8 @@ payload.
 
 ## First action regardless of alert
 
-1. Capture the alert payload (transaction_id, error_message, processed_at,
-   `transaction_type`).
+1. Capture the alert payload (transaction_id, error_message, processed_at) and
+   the row's `transaction_type` (not in the payload; read it from `transactions`).
 2. Run the on-chain verification procedure that matches the
    `transaction_type`:
    - Withdrawals → [`_verify_onchain_release.md`](_verify_onchain_release.md)
@@ -155,10 +156,10 @@ The runbooks call this out at every relevant site.
   the withdrawal-bitmap startup halt (log-discovered, not paged).
 - [`reconciliation_halt_runbook.md`](reconciliation_halt_runbook.md) - the runtime
   reconciliation halt: a proven per-mint insolvency freezes both operators'
-  fetchers, quarantines active withdrawals and forces the escrow operator's
+  fetchers, quarantines active withdrawals and forces both operators'
   `/health` to 503. Inputs that stay unreadable for three ticks halt the same
-  way, without the quarantine. The halt webhook is the only alert (configure
-  `reconciliation_webhook_url`); the 503 also trips the service-down probes.
+  way, without the quarantine. The halt webhook (configure `reconciliation_webhook_url`) and
+  the Grafana fence-tripped and inputs-dark alerts page; the 503 also trips the service-down probes.
   Recovery is manual.
 - [`indexer_block_unavailable.md`](indexer_block_unavailable.md) - the indexer
   refusing to checkpoint past a slot whose block the RPC endpoint will not serve.
@@ -204,7 +205,7 @@ The runbooks call this out at every relevant site.
 ## Drills
 
 [`indexer/tests/runbook_drills.rs`](../../indexer/tests/runbook_drills.rs)
-contains eighteen `#[ignore]`-flagged drills that verify these runbooks'
+contains twenty-one `#[ignore]`-flagged drills that verify these runbooks'
 commands actually do what the prose claims. Drills are **manually
 triggered, not in CI** - they exist so a human about to use a runbook
 (or about to publish an edit) can confirm the diagnostic and recovery
@@ -231,6 +232,9 @@ pins the relevant contract.
 | `drill_16_withdrawal_manual_review_recovery_missing_nonce_flow` | withdrawal | `withdrawal_manual_review.md` § Path F: recovery-worker `withdrawal row missing nonce` triage substring present in `recovery.rs`; recovery branch SQL is row-scoped; no re-arm SQL exists for this path. |
 | `drill_17_deposit_manual_review_allowlist_gate_recovery_flows` | deposit | Allowlist-gate recovery flow in `deposit_manual_review.md` is in sync with source: triage strings still exist and recovery SQL is row-scoped. |
 | `drill_18_halt_sweep_respects_nonce_floor` | withdrawal | Halt sweep is bounded below by the poison nonce: sub-poison `pending`/`processing`/`parked` rows survive; the poison and everything above it are quarantined. |
+| `drill_19_freshness_cap_message_dispatches_to_path_j` | withdrawal | `withdrawal_manual_review.md` triage: the freshness row outranks Path I, since the processor's requeue-cap message also matches the Path I row. |
+| `drill_20_confidential_custody_diagnostics` | both | `reconciliation_halt_runbook.md` § Confidential custody: the `poisoned_rows` SQL runs as written, and every hold label has a state row and an end. |
+| `drill_21_withdrawal_manual_review_missing_nonce_burn_landed_resolution` | withdrawal | `withdrawal_manual_review.md` § Path F Step 3 burn landed: the manual-remint SQL ends the row `failed_reminted` with its `landed_remint_signature`; the manual-release SQL assigns a nonce via `nextval` then marks `completed` with the release signature; sibling rows untouched. |
 
 Trigger (`make` shorthand, runs from repo root):
 

@@ -8,7 +8,7 @@ Triggered by webhook payload `status=manual_review` for a row with
 Deposits never halt the pipeline. The processor's classifier
 (`processor.rs::classify_processor_error`) is shared with the withdrawal
 side, but the deposit loop continues after each quarantine
-(`process_deposit_funds`, `processor.rs:704-722` - note the absence of
+(`process_deposit_funds` - note the absence of
 `halt_withdrawal_pipeline` and the loop `continue` semantics). There is
 no nonce, no remint.
 
@@ -32,13 +32,16 @@ There are **four trigger surfaces** that can land a deposit in
    read or parsed (so it never reached the RPC check). Recovery quarantines
    on uncertainty rather than risk a double-mint. The `transactions` row
    itself is fine. See **Path E**.
-4. **Processor-side allowlist gate** — the deposit's `mint` has no row
-   in the `mints` allowlist (`MintCache::assert_mint_allowlisted`). Row
+4. **Processor-side allowlist gate** — the deposit's `mint` was not
+   `allowed` in `mint_status_history` at the deposit's slot
+   (`MintCache::assert_mint_allowed_at_slot`). Row
    data is fine; no `MintTo` was attempted. See **Path F**.
 
 ## Symptom
 
-- Webhook with `status=manual_review`, `transaction_type=deposit`.
+- Webhook with `status=manual_review`. The payload has no `transaction_type`;
+  confirm the row is a deposit with
+  `SELECT transaction_type FROM transactions WHERE id = :transaction_id`.
 - ERROR-level log line `Transaction <id> ManualReview`.
 
 ## Triage
@@ -46,22 +49,27 @@ There are **four trigger surfaces** that can land a deposit in
 `error_message` distinguishes the four trigger surfaces and dispatches
 to the right Path below.
 
+For the processor-side rows, the short labels `invalid_pubkey`,
+`invalid_builder` and `program_error` appear only in the WARN log `reason`
+field and in `private_channel_operator_transaction_quarantined_total`, not in
+`error_message`.
+
 ### Processor-side surface (`processor.rs::process_deposit_funds`)
 
 | `error_message` contains | Cause |
 |---|---|
-| `invalid_pubkey` | `mint` or `recipient` field is not a valid base58 pubkey. |
-| `invalid_builder` | Builder rejected the row's data (e.g. negative amount). |
-| `program_error` | Generic builder error not covered by the specific variants. |
+| `Invalid pubkey '` | `mint` or `recipient` field is not a valid base58 pubkey. |
+| `Program error: Invalid instruction builder:` | Builder rejected the row's data (e.g. negative amount). |
+| `Program error:` (any other) | Generic builder error not covered by the specific variants. |
 | `could not verify mint landed` | The recovery worker could not determine whether the deposit's mint landed: the PrivateChannel RPC was uncertain, or a stored signature could not be read or parsed. Quarantined on uncertainty rather than risk a double-mint. See **Path E**. |
-| `legacy in-flight deposit, verify on-chain before re-mint` | A one-time upgrade quarantine: this deposit was already `processing` when the pre-broadcast-persist code was deployed, so it has no persisted signature and recovery cannot prove it never minted. Verify on-chain before re-arming. See **Path E** (treat as `AMBIGUOUS` until the on-chain check resolves). |
+| (no webhook: an id returned by the one-time upgrade query) | A one-time upgrade quarantine: this deposit was already `processing` when the pre-broadcast-persist code was deployed, so it has no persisted signature and recovery cannot prove it never minted. The query writes no message and sends no webhook. Verify on-chain before re-arming. See **Path E** (treat as `AMBIGUOUS` until the on-chain check resolves). |
 | `recovery requeues without progress` | The deposit was re-armed 3 times without the mint landing, and recovery quarantined rather than loop forever. Two things spend that counter: the recovery worker demoting a stale `processing` row, and the sender re-arming a deposit whose just-in-time `InitializeMint` could not be completed. Row data is fine; the mint keeps failing to land. See **Path G**. |
 
 ### Sender-side post-JIT surface (`sender/mint.rs`)
 
 | `error_message` contains | Cause |
 |---|---|
-| `Mint instruction failed after JIT: mint_authority mismatch` | The on-chain mint's `mint_authority` is not the operator's admin pubkey. Two known triggers: (a) an existing mint on the private channel is owned by a different authority and `mint_to` produced one of the three classified `InstructionError` variants (rare — the most common rotated-admin case produces `OwnerMismatch` → `Custom(3)`, which routes to `Failed` instead of here); (b) post-`InitializeMint` race where another party initialized the same mint with a different authority during our send window. |
+| `Mint instruction failed after JIT: mint_authority mismatch` | The on-chain mint's `mint_authority` is not the operator's admin pubkey. Two known triggers: (a) an existing mint on the private channel is owned by a different authority and `mint_to` produced one of the three classified `InstructionError` variants (rare — the most common rotated-admin case produces `OwnerMismatch` → `Custom(4)`, which routes to `Failed` instead of here); (b) post-`InitializeMint` race where another party initialized the same mint with a different authority during our send window. |
 | `Mint instruction failed after JIT: corrupt mint state` | The mint's account data does not decode as a valid Token-2022 mint (`COption` discriminant invalid, length mismatched). Defensive, should not occur in normal operation; investigate before any recovery. |
 | `Mint instruction failed after JIT: permanent delegate mismatch` | The mint's authority is the operator's admin, but its `PermanentDelegate` extension is missing, revoked, or names a key other than `OPERATOR_PERMANENT_DELEGATE`. The operator never mints into such a mint because the channel could not seize from it. This check runs only on a mint the operator creates or finds uninitialized; a config mismatch on a new mint usually ends in `recovery requeues without progress` instead (see **Path G**). Usual cause: the operator and the node (`PRIVATE_CHANNEL_PERMANENT_DELEGATE`) disagree after a delegate rotation, or the mint was rotated on chain before the operator was restarted. |
 
@@ -100,7 +108,7 @@ mint memo (`private_channel:mint-idempotency:<source_event_id>`) is still
 emitted as a forensic marker for manual review, but recovery no longer
 depends on scanning for it.
 
-That said: **if `error_message` is `program_error`** the trigger is less
+That said: **if `error_message` is any other `Program error:`** the trigger is less
 specific and may indicate a real on-chain rejection. In that case run
 [`_verify_onchain_mint.md`](_verify_onchain_mint.md) before deciding.
 
@@ -247,8 +255,8 @@ UPDATE transactions SET status = 'pending', recovery_requeue_attempts = 0, updat
 
 ### Path E - recovery-worker could not classify the persisted signature
 
-`error_message` contains `could not verify mint landed` (or, for a legacy
-upgrade row, `legacy in-flight deposit, verify on-chain before re-mint`).
+`error_message` contains `could not verify mint landed` (or the row is one of
+the ids returned by the one-time upgrade query below).
 
 Deposit recovery is signature-driven: on every sweep the worker reads the
 deposit's persisted broadcast signature and asks the PrivateChannel RPC
@@ -274,9 +282,12 @@ the operator's current PrivateChannel RPC endpoint:
 
 ```bash
 curl -s -X POST -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' \
   <private-channel-rpc-url>
 ```
+
+A healthy endpoint returns a `result` slot that advances between calls.
+The channel RPC has no `getHealth` method.
 
 If RPC is unhealthy, address that first. If the suffix instead names an
 unparseable stored signature, RPC health is not the cause; proceed
@@ -327,21 +338,38 @@ process time, but the indexer may have caught up since. Confirm the current stat
 
 ```sql
 SELECT id, signature, mint, slot FROM transactions WHERE id = :transaction_id;
-SELECT * FROM mints WHERE mint_address = :mint;
+
+-- The gate's own check: the status coming into the slot, plus every change inside it.
+(SELECT status, effective_slot FROM mint_status_history
+  WHERE mint_address = :mint AND effective_slot < :slot
+  ORDER BY effective_slot DESC, transaction_index DESC,
+           instruction_index DESC, COALESCE(inner_index, -1) DESC
+  LIMIT 1)
+UNION ALL
+SELECT status, effective_slot FROM mint_status_history
+ WHERE mint_address = :mint AND effective_slot = :slot;
+
+SELECT mint_address FROM mints WHERE mint_address = :mint;
 ```
 
-If the second query now returns a row, the gap closed on its own. Skip to
-**Step 3a** re-arm — no backfill needed.
+If the second query now returns an `allowed` row and the third returns a row,
+the gap closed on its own. Run only the final `UPDATE` (re-arm) of
+**Step 3a**; no backfill needed. A `mints` row alone is not enough: the gate
+reads `mint_status_history`. If the history passes but `mints` has no row, run
+only the `INSERT INTO mints` and the re-arm of Step 3a.
 
 #### Step 2 - was this mint ever authorized on-chain?
 
 If the gap is real, find out whether an `AllowMint` instruction was ever
 emitted. `mints` is populated by the indexer from `AllowMint` on the
 escrow program, scoped to the configured `escrow_instance_id`. Search
-the operator-admin's mainnet signature history:
+the signature history of the escrow instance admin (`Instance.admin`, the key that
+signs `allow_mint`), and of every earlier instance admin if `SetNewAdmin` ran. Not the
+channel admin in `ADMIN_PRIVATE_KEY`: it never signs an `AllowMint`, so its history
+would wrongly send you to 3b:
 
 ```bash
-solana transaction-history <operator-admin-pubkey> \
+solana transaction-history <escrow-instance-admin-pubkey> \
   --url <solana-mainnet-rpc-url> --limit 1000
 ```
 
@@ -463,7 +491,7 @@ can review the finality timing.
 #### Step 2 - find why the mint never lands
 
 There are two shapes to separate first. Check
-`OPERATOR_TRANSACTION_ERRORS{error_reason="mint_jit_transient"}` and the
+`private_channel_operator_transaction_errors_total{error_reason="mint_jit_transient"}` and the
 operator logs for this `transaction_id`:
 
 - **Mint never initialized.** The logs carry `JIT` lines for this row, ending in
@@ -520,16 +548,18 @@ with no deposits mid-`processing`) before deploying. If a drain is not
 possible, run this one-time query **once, immediately after the upgrade and
 before the recovery worker first sweeps**, to quarantine any legacy
 `processing` deposit that has no persisted signature so an operator verifies
-it on-chain (Path E) instead of risking a blind re-mint:
+it on-chain (Path E) instead of risking a blind re-mint. The table has no
+message column and a direct update sends no webhook, so record the returned
+ids and run Path E for each:
 
 ```sql
 UPDATE transactions
    SET status = 'manual_review',
-       error_message = 'SOLA2-12 upgrade: legacy in-flight deposit, verify on-chain before re-mint',
        updated_at = NOW()
  WHERE transaction_type = 'deposit'
    AND status = 'processing'
-   AND id NOT IN (SELECT transaction_id FROM pending_release_signatures);
+   AND id NOT IN (SELECT transaction_id FROM pending_release_signatures)
+RETURNING id;
 ```
 
 It is bounded by the in-flight-at-deploy count and never needs to run again:
@@ -546,7 +576,7 @@ a missing signature reliably means "never sent".
   `spl-token authorize` signature (if applicable), and the engineering
   ticket for any mint-replacement coordination.
 - For Path E: RPC endpoint health snapshot and the
-  `getHealth` / verification responses captured at triage time.
+  `getSlot` / verification responses captured at triage time.
 - For Path F: which branch (3a/3b/3c), the `AllowMint` signature if
   found, any backfill SQL, refund ticket, and — for 3b — the full
   deleted row contents and the classified root cause (user error /

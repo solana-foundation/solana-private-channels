@@ -1,8 +1,11 @@
 use solana_account_decoder_client_types::UiAccountEncoding;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
+use solana_client::rpc_client::RpcClientConfig;
 use solana_client::rpc_response::{Response, RpcBlockhash};
+use solana_client::rpc_sender::{RpcSender, RpcTransportStats};
 use solana_commitment_config::CommitmentConfig;
+use solana_rpc_client::http_sender::HttpSender;
 use solana_rpc_client_api::client_error;
 use solana_rpc_client_api::client_error::ErrorKind;
 use solana_rpc_client_api::config::{RpcAccountInfoConfig, RpcTransactionConfig};
@@ -125,6 +128,40 @@ pub struct RpcClientWithRetry {
     pub retry_config: RetryConfig,
 }
 
+/// Provider RPC URLs often carry the API key in the path, and a transport error's text
+/// includes the URL; strip it so retries and failures never log the key.
+struct UrlScrubbingSender(HttpSender);
+
+#[async_trait::async_trait]
+impl RpcSender for UrlScrubbingSender {
+    async fn send(
+        &self,
+        request: RpcRequest,
+        params: serde_json::Value,
+    ) -> client_error::Result<serde_json::Value> {
+        self.0.send(request, params).await.map_err(scrub_url)
+    }
+
+    fn get_transport_stats(&self) -> RpcTransportStats {
+        self.0.get_transport_stats()
+    }
+
+    fn url(&self) -> String {
+        self.0.url()
+    }
+}
+
+fn scrub_url(mut e: client_error::Error) -> client_error::Error {
+    if matches!(*e.kind, ErrorKind::Reqwest(_)) {
+        if let ErrorKind::Reqwest(re) =
+            std::mem::replace(&mut *e.kind, ErrorKind::Custom(String::new()))
+        {
+            *e.kind = ErrorKind::Reqwest(re.without_url());
+        }
+    }
+    e
+}
+
 impl RpcClientWithRetry {
     /// Create a new RPC client with custom retry config
     pub fn with_retry_config(
@@ -133,7 +170,10 @@ impl RpcClientWithRetry {
         commitment: CommitmentConfig,
     ) -> Self {
         Self {
-            rpc_client: Arc::new(RpcClient::new_with_commitment(url, commitment)),
+            rpc_client: Arc::new(RpcClient::new_sender(
+                UrlScrubbingSender(HttpSender::new(url)),
+                RpcClientConfig::with_commitment(commitment),
+            )),
             retry_config,
         }
     }
@@ -811,6 +851,25 @@ impl RpcClientWithRetry {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn transport_error_omits_the_rpc_url() {
+        let url = "http://127.0.0.1:1/SECRET-KEY";
+        let raw = HttpSender::new(url)
+            .send(RpcRequest::GetSlot, serde_json::Value::Null)
+            .await
+            .unwrap_err();
+        assert!(raw.to_string().contains("SECRET-KEY"), "control: {raw}");
+        let scrubbed = UrlScrubbingSender(HttpSender::new(url))
+            .send(RpcRequest::GetSlot, serde_json::Value::Null)
+            .await
+            .unwrap_err();
+        assert!(
+            !scrubbed.to_string().contains("SECRET-KEY"),
+            "got: {scrubbed}"
+        );
+        assert!(matches!(*scrubbed.kind, ErrorKind::Reqwest(_)));
+    }
+
     /// Serve `entries` as the page of `address` history after `before`.
     async fn page(
         server: &mut mockito::ServerGuard,
@@ -1485,7 +1544,10 @@ mod tests {
     /// A block time past the limit means the node's tip is old, so its absences prove nothing.
     #[tokio::test]
     async fn tip_is_fresh_rejects_an_old_block_time() {
-        for (age, fresh) in [(1, true), (121, false), (-121, false)] {
+        // The mock fixes the block time now and tip_is_fresh reads the clock again later, so
+        // the outside cases keep a few seconds of margin or a second tick lands them inside.
+        let outside = crate::operator::escrow_sweep::CHANNEL_MAX_AGE_SECS + 5;
+        for (age, fresh) in [(1, true), (outside, false), (-outside, false)] {
             let mut server = mockito::Server::new_async().await;
             server
                 .mock("POST", "/")

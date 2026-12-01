@@ -478,10 +478,13 @@ async fn drill_2_path_a_data_error_recovery() -> Result<(), Box<dyn std::error::
     let updated = sqlx::query(
         r#"
         UPDATE transactions
-           SET status = 'pending', updated_at = NOW()
+           SET status = 'pending', recovery_requeue_attempts = 0, updated_at = NOW()
          WHERE transaction_type = 'withdrawal'
            AND status = 'manual_review'
            AND id <> ALL($1)
+           AND landed_remint_signature IS NULL
+           AND NOT EXISTS (SELECT 1 FROM pending_remint_signatures r
+                            WHERE r.transaction_id = transactions.id)
         "#,
     )
     .bind(&excluded_ids[..])
@@ -1159,10 +1162,13 @@ async fn drill_10_deposit_failed_recovery_flows() -> Result<(), Box<dyn std::err
     // ── NOT_LANDED branch — re-arm to pending ─────────────────────────
     let not_landed_id = seed_deposit(&pool, "failed").await?;
     eprintln!("NOT_LANDED branch: re-arming");
-    sqlx::query("UPDATE transactions SET status='pending', updated_at=NOW() WHERE id=$1")
-        .bind(not_landed_id)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "UPDATE transactions SET status = 'pending', recovery_requeue_attempts = 0, updated_at = NOW()
+          WHERE id = $1",
+    )
+    .bind(not_landed_id)
+    .execute(&pool)
+    .await?;
     assert_eq!(status_of(&pool, not_landed_id).await?, "pending");
 
     // Deposits have no nonce, so no nonce-uniqueness contract to verify here
@@ -1252,10 +1258,13 @@ async fn drill_14_deposit_manual_review_post_jit_recovery_flows(
     let collateral_id = seed_deposit(&pool, "pending").await?;
     let terminal_id = seed_deposit(&pool, "completed").await?;
 
-    sqlx::query("UPDATE transactions SET status='pending', updated_at=NOW() WHERE id=$1")
-        .bind(trigger_id)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "UPDATE transactions SET status = 'pending', recovery_requeue_attempts = 0, updated_at = NOW()
+          WHERE id = $1",
+    )
+    .bind(trigger_id)
+    .execute(&pool)
+    .await?;
 
     assert_eq!(
         status_of(&pool, trigger_id).await?,
@@ -1280,10 +1289,13 @@ async fn drill_14_deposit_manual_review_post_jit_recovery_flows(
     // adds a `WHERE error_message LIKE …` clause and breaks
     // fungibility with drill_10.
     let other_mr_id = seed_deposit(&pool, "manual_review").await?;
-    sqlx::query("UPDATE transactions SET status='pending', updated_at=NOW() WHERE id=$1")
-        .bind(other_mr_id)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "UPDATE transactions SET status = 'pending', recovery_requeue_attempts = 0, updated_at = NOW()
+          WHERE id = $1",
+    )
+    .bind(other_mr_id)
+    .execute(&pool)
+    .await?;
     assert_eq!(
         status_of(&pool, other_mr_id).await?,
         "pending",
@@ -1406,10 +1418,13 @@ async fn drill_17_deposit_manual_review_allowlist_gate_recovery_flows(
     // `mint_status_history` (the slot-aware gate reads the latter), re-arm
     // the row to `pending`. SQL must be id-targeted and not reference
     // `error_message` (drill_14's fungibility contract).
-    sqlx::query("UPDATE transactions SET status='pending', updated_at=NOW() WHERE id=$1")
-        .bind(branch_3a_id)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "UPDATE transactions SET status = 'pending', recovery_requeue_attempts = 0, updated_at = NOW()
+          WHERE id = $1",
+    )
+    .bind(branch_3a_id)
+    .execute(&pool)
+    .await?;
     assert_eq!(
         status_of(&pool, branch_3a_id).await?,
         "pending",
@@ -1914,10 +1929,13 @@ async fn drill_15_deposit_manual_review_recovery_idempotency_failure_flow(
     let trigger_id = seed_deposit(&pool, "manual_review").await?;
     let collateral_id = seed_deposit(&pool, "manual_review").await?;
 
-    sqlx::query("UPDATE transactions SET status='pending', updated_at=NOW() WHERE id=$1")
-        .bind(trigger_id)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "UPDATE transactions SET status = 'pending', recovery_requeue_attempts = 0, updated_at = NOW()
+          WHERE id = $1",
+    )
+    .bind(trigger_id)
+    .execute(&pool)
+    .await?;
 
     assert_eq!(
         status_of(&pool, trigger_id).await?,
@@ -2211,5 +2229,111 @@ async fn drill_20_confidential_custody_diagnostics() -> Result<(), Box<dyn std::
     }
 
     eprintln!("Confidential custody diagnostics verified against the reconciliation read.");
+    Ok(())
+}
+
+// ── Drill 21: Path F burn landed, manual remint or release resolution ──────
+//
+// `withdrawal_manual_review.md` § Path F Step 3 "Burn landed" resolves a
+// missing-nonce row as `failed_reminted` or `completed`, never `failed`.
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn drill_21_withdrawal_manual_review_missing_nonce_burn_landed_resolution(
+) -> Result<(), Box<dyn std::error::Error>> {
+    drill_header(
+        "withdrawal_manual_review.md",
+        "Path F Step 3 - burn landed (manual remint / manual release)",
+    );
+
+    let (pool, _storage, _pg) = start_postgres().await?;
+
+    // High seed nonces so the sequence (starts at 0) cannot collide with them.
+    let remint_id = seed_withdrawal(&pool, "manual_review", 1001, None).await?;
+    let release_id = seed_withdrawal(&pool, "manual_review", 1002, None).await?;
+    for id in [remint_id, release_id] {
+        sqlx::query("UPDATE transactions SET withdrawal_nonce = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+    }
+    let sibling_id = seed_withdrawal(&pool, "manual_review", 1003, None).await?;
+
+    // ── Manual remint (verbatim from runbook) ─────────────────────────
+    let remint_sig = Signature::new_unique().to_string();
+    sqlx::query(
+        r#"
+        UPDATE transactions
+           SET status = 'failed_reminted', landed_remint_signature = $2,
+               processed_at = NOW(), updated_at = NOW()
+         WHERE id = $1
+        "#,
+    )
+    .bind(remint_id)
+    .bind(&remint_sig)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        status_of(&pool, remint_id).await?,
+        "failed_reminted",
+        "Path F burn-landed remint must end the row in failed_reminted"
+    );
+    let landed: Option<String> =
+        sqlx::query_scalar("SELECT landed_remint_signature FROM transactions WHERE id = $1")
+            .bind(remint_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(landed.as_deref(), Some(remint_sig.as_str()));
+
+    // ── Manual release: assign a nonce, then mark completed (verbatim) ──
+    sqlx::query(
+        "UPDATE transactions SET withdrawal_nonce =
+  nextval('withdrawal_nonce_seq') WHERE id = $1",
+    )
+    .bind(release_id)
+    .execute(&pool)
+    .await?;
+    let nonce: Option<i64> =
+        sqlx::query_scalar("SELECT withdrawal_nonce FROM transactions WHERE id = $1")
+            .bind(release_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        nonce.is_some(),
+        "release path must give the row a nonce first"
+    );
+
+    let release_sig = Signature::new_unique().to_string();
+    sqlx::query(
+        r#"
+        UPDATE transactions
+           SET status = 'completed', counterpart_signature = $2,
+               processed_at = NOW(), updated_at = NOW()
+         WHERE id = $1
+        "#,
+    )
+    .bind(release_id)
+    .bind(&release_sig)
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        status_of(&pool, release_id).await?,
+        "completed",
+        "Path F burn-landed release must end the row in completed"
+    );
+    let cs: Option<String> =
+        sqlx::query_scalar("SELECT counterpart_signature FROM transactions WHERE id = $1")
+            .bind(release_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(cs.as_deref(), Some(release_sig.as_str()));
+
+    assert_eq!(
+        status_of(&pool, sibling_id).await?,
+        "manual_review",
+        "Path F resolution SQL must NOT touch sibling manual_review rows"
+    );
+
+    eprintln!("Path F burn-landed resolution SQL verified.");
     Ok(())
 }

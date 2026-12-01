@@ -264,7 +264,7 @@ A writable account other than the fee payer that no instruction is given, or onl
 
 Admin-only Token-2022 instructions are `InitializeMint` (0), `InitializeMint2` (20) and `InitializePermanentDelegate` (35). A transaction that contains one needs an admin signature and runs in the AdminVM, which accepts nothing else.
 
-The AdminVM creates a mint only from `InitializePermanentDelegate` immediately followed by `InitializeMint` or `InitializeMint2` on the same mint, with the delegate equal to `PRIVATE_CHANNEL_PERMANENT_DELEGATE`. Any other shape (a mint init without the delegate before it, a delegate without its mint init, another delegate key) fails with `InvalidArgument`. With no delegate configured it creates no mint.
+The AdminVM creates a mint only from `InitializePermanentDelegate` immediately followed by `InitializeMint` or `InitializeMint2` on the same mint, with the delegate equal to `PRIVATE_CHANNEL_PERMANENT_DELEGATE`. A mint init without the delegate before it, a delegate without its mint init, or another delegate key fails with `InvalidArgument`; a malformed delegate instruction or any other Token-2022 instruction fails with `InvalidInstructionData`. With no delegate configured it creates no mint.
 
 An init that targets either native mint (`So11111111111111111111111111111111111111112` or `9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP`) is rejected with `InvalidArgument`.
 

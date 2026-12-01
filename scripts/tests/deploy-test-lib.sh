@@ -145,6 +145,7 @@ PY
     [[ -s "$portfile" ]] && break
     sleep 0.1
   done
+  # shellcheck disable=SC2034 # read by the sourcing test scripts
   STUB_PORT="$(head -1 "$portfile")"
 }
 

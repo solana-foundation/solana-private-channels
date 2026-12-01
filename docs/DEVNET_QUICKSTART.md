@@ -121,16 +121,16 @@ solana-keygen new -o ./keypairs/user.json -s --no-bip39-passphrase
 
 ## Step 4: Generate Operator Keypair
 
-The operator keypair signs transactions for minting on the Solana Private Channels payment channel and releasing from escrow.
+The operator keypair signs transactions for minting on the Solana Private Channels payment channel. `make build-devnet` loads it from `keypairs/operator-keypair.json`, keeping an existing file and creating one only if it is missing.
 
 Generate a **new** keypair here. It must not be the wallet that created the instance in Step 3, which is the escrow `Instance.admin`. `SetNewAdmin` only rewrites `Instance.admin`, so a key that is also the operator keeps its receipt-mint authority and its Operator PDA after a handover and can still drain escrow custody.
 
 ```shell
 # Generate a new keypair
-solana-keygen new -o operator-keypair.json -s --no-bip39-passphrase
+solana-keygen new -o ./keypairs/operator-keypair.json -s --no-bip39-passphrase
 
 # Get the public key
-solana-keygen pubkey operator-keypair.json
+solana-keygen pubkey ./keypairs/operator-keypair.json
 ```
 
 This is the channel admin key. The withdraw operator signs releases with its own key, which `make build-devnet` creates at `keypairs/withdraw-operator.json` and writes to `.env` as `OPERATOR_PRIVATE_KEY`. Step 7 registers that one.

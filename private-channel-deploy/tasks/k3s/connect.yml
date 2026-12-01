@@ -2,6 +2,14 @@
 # Connect: a short-lived deployer token bound to a per-run Secret, an SSH tunnel to the
 # API and a temporary kubeconfig. The host's admin kubeconfig never leaves the host.
 
+# k3s-connect.yml and down-k3s.yml skip the k3s.yml preflight, so the cap is checked here too.
+- name: Refuse a token lifetime above the cap before minting one
+  ansible.builtin.assert:
+    that:
+    - k3s_token_duration is match('^[0-9]+[hm]$')
+    - (k3s_token_duration[:-1] | int) * (60 if k3s_token_duration[-1] == 'h' else 1) <= (k3s_token_duration_max_hours | int) * 60
+    fail_msg: "k3s_token_duration={{ k3s_token_duration }} must look like 1h or 90m and be at most {{ k3s_token_duration_max_hours }}h."
+
 # Ad hoc sessions (k3s-connect.sh) each get their own owner, so a second one never
 # revokes or closes the first; deploys share one owner since they never run in parallel.
 - name: Record the token owner

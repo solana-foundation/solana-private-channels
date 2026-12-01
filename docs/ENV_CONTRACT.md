@@ -53,7 +53,7 @@ world-readable file:
 - Secrets in files: the nine Postgres passwords (and the DB URLs built from them),
   `JWT_SIGNING_KEY`, `JWT_PUBLIC_KEY`, `JWT_PUBLIC_KEY_PREVIOUS`, Grafana's admin password, both webhooks, the
   signer secrets (`*_PRIVATE_KEY`, `*_VAULT_TOKEN`, `*_TURNKEY_API_PRIVATE_KEY`,
-  `*_PRIVY_APP_SECRET`), `INDEXER_YELLOWSTONE_TOKEN`, and off localnet the provider RPC
+  `*_PRIVY_APP_SECRET`), `INDEXER_YELLOWSTONE_TOKEN`, `ESCROW_CONFIDENTIAL_KEYS`, and off localnet the provider RPC
   URLs (`COMMON_RPC_URL`, `COMMON_SOURCE_RPC_URL`, `COMMON_FALLBACK_RPC_URL`,
   `INDEXER_BACKFILL_RPC_URL`) and `GATEWAY_WHITELIST_RPC_URL`.
 
@@ -130,7 +130,8 @@ Single-quote it in an env file so compose reads the JSON literally.
 `scripts/check-required-env.sh` refuses a set value that is not that JSON shape (the
 message never shows the value), and the deploy asserts the same of
 `escrow_confidential_keys` (`secrets.yml`, or `ESCROW_CONFIDENTIAL_KEYS` in Doppler),
-which `templates/env.j2` renders quoted, or blank when unset. Generate it with
+which the deploy writes to a secret file for indexer-solana and both operators;
+`templates/env.j2` keeps the key blank. Generate it with
 `confidential_keygen` (see [confidential_transfers.md](runbooks/confidential_transfers.md#setup-ceremony)).
 
 `ESCROW_CONFIDENTIAL_PUBKEY` is optional and not secret: the instance's ElGamal pubkey,
@@ -157,8 +158,8 @@ required `permanent_delegate`.
 The read node gets the same admin keys, delegate and compliance owner as the write node,
 because it serves `simulateTransaction`.
 
-`PRIVATE_CHANNEL_MAX_FLOAT_FUNDED_CREATIONS_PER_BLOCK` (default 8, at least 4) is read by the
-write node only. Compose and `templates/env.j2` default it to 8 (the Ansible var is
+`PRIVATE_CHANNEL_MAX_FLOAT_FUNDED_CREATIONS_PER_BLOCK` (default 8, at least 4) takes effect
+on write and aio nodes; every mode refuses a value below 4. Compose and `templates/env.j2` default it to 8 (the Ansible var is
 `max_float_funded_creations_per_block`), and the Helm chart renders it on the write node from
 `config.maxFloatFundedCreationsPerBlock`.
 

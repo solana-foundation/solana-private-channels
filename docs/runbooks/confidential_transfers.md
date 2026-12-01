@@ -64,13 +64,15 @@ Once per instance:
 
 Once per mint:
 
-1. `block_mint` the mint's deposits, so no deposit lands while the switch flips.
+1. `allow_mint` the mint if it is not allowed yet (`configure_confidential` and `block_mint`
+   refuse a mint with no AllowedMint account), then `block_mint` its deposits, so no deposit
+   lands while the switch flips.
 2. `configure_confidential <rpc> <escrow-admin> <instance> <mint> <verified copy>`.
    It refuses a mint whose escrow account is already configured under another key.
 3. Confirm `indexer-solana` logged at INFO the line `configure_confidential` printed:
    `escrow account configured under the instance key mint=<mint> elgamal_pubkey=<pubkey>`
    (followed by the configure `signature`), and
-   `private_channel_confidential_mint_poisoned{mint="<mint>"}` is 0. A foreign key
+   `private_channel_confidential_mint_poisoned{mint="<mint>"}` has no series (or is 0). A foreign key
    poisons the mint at index time; stop here and [escalate](_escalation.md) (Tier 1).
 4. On the instance's first confidential mint, while deposits are still blocked so
    nothing depends on the keys yet:
@@ -191,6 +193,8 @@ Every label has three possible ends:
 
 A parked row is not terminal, so it holds bitmap rotation for the instance; see
 [Park age](#confidential-park-age) and [Generation near full](#bitmap-generation-near-full).
+Both alerts count only `confidential` rows, so a `public_balance_low` park holds rotation
+without firing either.
 
 ### confidential_mint_not_configured
 
@@ -212,10 +216,10 @@ held and nothing is minted for its undecrypted deposits.
    ```sql
    SELECT id, signature, slot, created_at
      FROM transactions
-    WHERE mint = :mint AND confidential_undecrypted
+    WHERE mint = :'mint' AND confidential_undecrypted
     ORDER BY slot;
    ```
-   Then compare the escrow account's key (`solana account <escrow-ata>`, or the
+   Then compare the escrow account's key (`spl-token display <escrow-ata> --program-2022`, or the
    configure transaction) with the instance key.
    - **Account under the instance key**, rows present: the key loaded when they
      were indexed was wrong or missing. Continue with step 2.
@@ -235,18 +239,20 @@ held and nothing is minted for its undecrypted deposits.
    a resync. Do not restart them yet: the escrow indexer refuses to boot while the mint
    is poisoned.
 3. Load the right key (`ESCROW_CONFIDENTIAL_KEYS`, the instance key) and run
-   `indexer confidential-recover --mint <mint>` with it. It first checks
+   `indexer -c <escrow indexer config> confidential-recover --mint <mint>` with it. It first checks
    the mint's escrow account is configured under the loaded key and refuses
    otherwise; then it re-decrypts every flagged row from its raw bytes in one
    database transaction and clears the flags; it exits non-zero if any row still
    does not decrypt. Rerunning is safe.
 4. Start the indexers and operators again with the right key loaded. The recovered
-   deposits are minted on the channel, the gauge drops to 0 and reconciliation counts
-   the mint again. Clear the outage halt flag if the poisoned mint raised one.
+   deposits are minted on the channel, the mint's poisoned gauge is gone after the restart
+   (the `confidential-mint-poisoned` alert resolves) and reconciliation counts the mint
+   again. Clear the outage halt flag if the poisoned mint raised one.
 5. Re-arm the parked withdrawals.
 
-**Resync.** An escrow resync decrypts with the instance key only, so it requires
-every configured escrow account to be under that key. A poisoned mint is rebuilt
+**Resync.** An escrow resync decrypts with the instance key only. It refuses when the
+key is missing or matches none of the configured escrow accounts; a mint configured
+under another key is rebuilt poisoned, its deposits stored undecrypted. A poisoned mint is rebuilt
 poisoned: its undecrypted deposits come back flagged with amount 0 and are never
 minted, and since no channel mint pays them the consumed-set check accepts them.
 The mint stays held after the resync exactly as before it. See
@@ -273,7 +279,8 @@ The escrow's verified available balance is below the amount even after applying
 pending. Public funds of the mint may cover it.
 
 1. Move public funds into the confidential balance with a rebalance request:
-   `indexer rebalance --mint <mint> --to-confidential <amount> --id <id>`. Pick a new id
+   `indexer -c <escrow indexer config> rebalance --mint <mint> --to-confidential <amount> --id <id> --rpc-url <solana-rpc>`
+   (with `ESCROW_CONFIDENTIAL_KEYS` and `DATABASE_URL` set). Pick a new id
    for each move you mean, and keep it when you rerun the same move: a second request
    with an id already used is refused, whatever happened to the first, so a rerun never
    moves the amount twice. The sender executes it, journaled like a release, and refuses
@@ -281,8 +288,10 @@ pending. Public funds of the mint may cover it.
    also records the available balance it was made against (`expected_available`) and is
    refused if that changed before it ran, for example after a release or an apply on a
    busy mint; check the balance and request again with a new id. A request left `sent`
-   becomes `completed` once its transaction finalizes, and `failed` only after its
-   blockhash expired and the signature is absent from history; until then it stays `sent`.
+   becomes `completed` once its transaction finalizes successfully, and `failed` once it
+   finalizes with an error or its blockhash expired and the signature is absent from
+   history; until then it stays `sent`. A request the sender refuses before sending ends
+   `refused`.
 2. Re-arm the row. Or release publicly if the public balance covers it.
 
 On a confidential-only mint the public balance is always 0, so neither step works: all
@@ -318,7 +327,7 @@ its last valid block height at confirmed commitment and none landed; until then 
    and the reconciliation alerts for the mint; if either fires, or the public balance fell
    without a release or rebalance to explain it, do not rebalance or re-arm, and
    [escalate](_escalation.md).
-2. `indexer rebalance --mint <mint> --to-public <amount> --id <id>`.
+2. `indexer -c <escrow indexer config> rebalance --mint <mint> --to-public <amount> --id <id> --rpc-url <solana-rpc>`.
 3. Re-arm the row.
 
 On a confidential-only mint (`mints.confidential_only`) the `--to-public` move fails on
@@ -369,7 +378,7 @@ Token-2022 refused the release with 17 (account frozen) or 24 (not approved). Th
 escrow refuses a frozen or unapproved destination itself before calling Token-2022, so
 these can only be about the escrow's own token account for the mint. Nothing moved.
 
-1. Check the escrow account: `solana account <escrow-ata>` (state and the confidential
+1. Check the escrow account: `spl-token display <escrow-ata> --program-2022` (state and the confidential
    extension's `approved`). A freeze or an unapproved account is the issuer's action.
 2. Ask the issuer to thaw it, or to approve it with the mint's confidential authority.
    Background applies and repairs on a frozen escrow account are held until it is
@@ -492,15 +501,16 @@ through its label above.
 
 ### Bitmap generation near full
 
-The bitmap generation is close to full while an unresolved row holds rotation. Every
+The bitmap generation is close to full while a confidential row is parked in
+`manual_review`, holding rotation. Every
 withdrawal past the boundary waits. Resolve the oldest `manual_review` row first; see
 [An unresolved row holds the bitmap rotation](withdrawal_manual_review.md#an-unresolved-row-holds-the-bitmap-rotation).
 
 ### Confidential release waiting
 
-A confidential row has waited (`wait_started_at` set) for a verified available
-balance for a long time. It is back in `pending` with a growing `not_before`, so
-other rows keep flowing. Usually a stale AES copy the repair has not fixed yet; see
+Confidential releases of the mint were sent back to `pending` more than 10 times in
+30 minutes because the sender could not verify the available balance (`wait_started_at` set,
+a growing `not_before`), so other rows keep flowing. Usually a stale AES copy the repair has not fixed yet; see
 [AES repair deferred](#aes-repair-deferred). If the copy is fine, check the RPC the
 operator reads from is not behind.
 

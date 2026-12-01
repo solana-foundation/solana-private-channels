@@ -1,4 +1,6 @@
 #!/bin/sh
+# Runs under busybox ash (postgres:16-alpine), which supports local.
+# shellcheck disable=SC3043
 set -eu
 
 # pg-backup.sh — periodic pg_basebackup with retention pruning + WAL cleanup
@@ -149,7 +151,9 @@ prune_old_wal() {
 
 # Wait for Postgres to become ready
 echo "[$(date -Iseconds)] Waiting for ${PGHOST} to become ready ..."
-until pg_isready -h "${PGHOST}" -U "${PGUSER}" -q 2>/dev/null; do
+# -d postgres: the default db is the login name, which does not exist, and the
+# server logs a FATAL for every probe.
+until pg_isready -h "${PGHOST}" -U "${PGUSER}" -d postgres -q 2>/dev/null; do
   sleep 5
 done
 echo "[$(date -Iseconds)] ${PGHOST} is ready"

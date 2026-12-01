@@ -10,8 +10,9 @@ Triggered by webhook payload `status=manual_review` for a withdrawal row.
   was a build-side deterministic failure (Path A.halting below), the
   operator's `halt_withdrawal_pipeline` ran and bulk-flipped every
   active withdrawal at or above the poison row's nonce to
-  `manual_review`. Multiple webhooks for the same timestamp burst
-  confirm a halt occurred.
+  `manual_review`. Several `withdrawal pipeline halted after poison-pill`
+  webhooks in one burst confirm a halt; rows flipped by the DB sweep send
+  no webhook, so a single alert does not rule one out.
 
 ## Triage - dispatch by `error_message`
 
@@ -96,9 +97,9 @@ have prefixes.
 
 | `error_message` contains | Path | Halts pipeline? | Source |
 |---|---|---|---|
-| `invalid_pubkey`, `invalid_builder`, `program_error` | A.halting | yes | `processor.rs` quarantine |
+| `Invalid pubkey '`, `Invalid instruction builder:`, `Program error:` (labels `invalid_pubkey`, `invalid_builder`, `program_error` appear only in the WARN log and the quarantine metric) | A.halting | yes | `processor.rs` quarantine |
 | `withdrawal pipeline halted after poison-pill` | A.halting (collateral row) | yes | halt sweep, channel drain |
-| (empty `error_message`, status flipped without a quarantine update) | A.halting (collateral row) | yes | `quarantine_active_withdrawals` |
+| (no webhook: row found only by the Path A.halting Step 2 query) | A.halting (collateral row) | yes | `quarantine_active_withdrawals` |
 | `mint paused:` | A.non-halting | no | pre-flight |
 | `insufficient escrow balance:` | A.non-halting | no | pre-flight |
 | `unsupported withdrawal mint:` | A.non-halting | no | allowlist gate |
@@ -119,6 +120,7 @@ have prefixes.
 | `no signatures to verify` | C - ambiguous (RPC may have broadcast) | no | `sender/transaction.rs` |
 | `withdrawal row missing nonce` | F - corrupt withdrawal row | no | recovery worker quarantine |
 | `with no recorded broadcast signature` | C - proven landed, journal empty (Step 2 resolves it) | no | recovery worker quarantine |
+| `the release landed under an unrecorded one` | C - proven landed, every recorded signature dead (Step 2 resolves it; never re-arm) | no | recovery worker quarantine |
 | `release still unproven after` | C - ambiguous (proof unavailable past the escalation window) | no | recovery worker quarantine |
 | `release still unproven after` together with `release signature lookup failed:` | C - ambiguous (database unreadable past the escalation window; check Postgres first) | no | recovery worker quarantine |
 | `malformed stored release signature` | C - ambiguous (journal corrupt, so a signature was recorded) | no | recovery worker quarantine, sender boot |
@@ -126,7 +128,7 @@ have prefixes.
 | `no escrow instance configured to verify the release against` | C - ambiguous (operator has no escrow instance configured) | no | recovery worker quarantine |
 | `could not verify release landed (` | C - ambiguous (RPC unreachable during recovery) | no | recovery worker quarantine |
 | `recovery requeues without progress` | G - requeue cap exhausted (release never landed) | no | recovery worker quarantine |
-| `confidential_mint_not_configured`, `confidential_mint_poisoned`, `destination_not_ready`, `confidential_balance_low`, `public_balance_low`, `confidential_stale_proof`, `confidential_transient_failure`, `confidential_tx_too_large`, `confidential_escrow_account_not_ready`, `confidential_compute_exceeded`, or `hook_unresolvable` on a row with `confidential = true` (also in the row's `confidential_park_label`) | [Confidential park labels](confidential_transfers.md#park-labels) | no | confidential pre-flights, sender (journal-gated) |
+| `confidential_mint_not_configured`, `confidential_mint_poisoned`, `destination_not_ready`, `confidential_balance_low`, `public_balance_low`, `confidential_stale_proof`, `confidential_transient_failure`, `confidential_tx_too_large`, `confidential_escrow_account_not_ready`, `confidential_compute_exceeded`, or `hook_unresolvable` on a row with `confidential = true`, or `public_balance_low` (`escrow public balance ... below release`) on a public row of a confidential-configured mint (also in the row's `confidential_park_label`) | [Confidential park labels](confidential_transfers.md#park-labels) | no | confidential pre-flights, sender (journal-gated) |
 
 ## An unresolved row holds the bitmap rotation
 
@@ -187,10 +189,10 @@ every active withdrawal is collateral.
     LIMIT 20;
    ```
    The first row is the poison-pill (paired with the original webhook).
-   Subsequent rows are collateral from the halt sweep - those came in as
-   webhooks too, but with no quarantine `error_message` (the sweep doesn't
-   send a `TransactionStatusUpdate` per row; status is flipped in bulk via
-   `quarantine_active_withdrawals`).
+   Subsequent rows are collateral. Rows drained from the fetcher channel
+   arrive as webhooks with `withdrawal pipeline halted after poison-pill`.
+   Rows flipped by the DB sweep (`quarantine_active_withdrawals`) send no
+   webhook and appear only in this query.
 3. **Decide the trigger row's fate.**
    - Bad data, unrecoverable (e.g. malformed mint pubkey, NULL nonce):
      ```sql
@@ -233,8 +235,8 @@ every active withdrawal is collateral.
 
 ## Path A.non-halting - row-specific bail (allowlist gate, paused mint, escrow drain)
 
-One of two checks bailed on this row. `processor.rs::check_withdrawal_mint_supported`
-runs first and emits `unsupported withdrawal mint:`;
+One of two checks bailed on this row. `processor.rs::read_withdrawal_allowed_mint`
+runs first and emits `unsupported withdrawal mint:` or `withdrawals blocked for mint:`;
 `processor.rs::check_withdrawal_preflights` runs after it and emits
 `mint paused:`, `insufficient escrow balance:`, and
 `withdrawal mint absent on target chain:`. Either way the processor parked
@@ -262,13 +264,15 @@ would reopen the free retry loop it exists to close.
      the row's amount. A permanent delegate may have drained the ATA. If
      the deficit is permanent, refund out-of-band; do not re-arm. On a
      confidential-configured mint the message also says the custody is below the
-     liabilities or the confidential custody is held; do not rebalance to public,
-     since the delegate could drain that too.
+     liabilities; do not rebalance to public, since the delegate could drain that
+     too. Held or unproven custody parks as `public_balance_low` instead (see
+     [public_balance_low](confidential_transfers.md#public_balance_low)).
    - `unsupported withdrawal mint:` - the escrow has no `AllowedMint` account for
      this mint, which is the same account `release_funds` requires, so the release
      could not have landed. Two causes, and they need opposite responses. Confirm
-     which with `solana account $(allowed-mint-pda <instance> <mint>) --url
-     <target-rpc>`, then:
+     which with `solana account <allowed-mint-pda> --url <target-rpc>`, where
+     `<allowed-mint-pda>` is the escrow program PDA of seeds `allowed_mint`,
+     `<instance>`, `<mint>`, then:
      - **Never allowlisted.** No escrowed funds back the row. Do not re-arm; mark
        `failed`. The user's channel tokens were burned to create the row, so decide
        and record whether to restore them by an admin mint on the channel.
@@ -286,8 +290,9 @@ would reopen the free retry loop it exists to close.
      pooled escrow ATA, so no release for that mint can settle. The escrow still
      holds the funds and the row is intact. Nothing on our side can thaw it: contact
      the authority holder, and re-arm the row once
-     `solana account $(escrow-ata <instance> <mint>) --url <target-rpc>` shows the
-     account no longer frozen. Because the ATA is pooled per mint, expect every
+     `solana account <escrow-ata> --url <target-rpc>` shows the account no longer
+     frozen. Get `<escrow-ata>` from `spl-token address --owner <instance> --token
+     <mint> --verbose` (add `--program-2022` for a Token-2022 mint). Because the ATA is pooled per mint, expect every
      withdrawal for that mint to park here, not just this one. Only the pooled
      ATA is checked: a freeze on one user's own ATA fails on-chain instead and
      reminds their channel balance, so it lands in
@@ -306,9 +311,9 @@ would reopen the free retry loop it exists to close.
      intact, so nothing is lost. Re-open the gate (`BlockMint` with
      `block_withdrawals: false`, or `AllowMint`, which re-opens both), then re-arm the
      row. Blocking withdrawals is deliberate, so confirm with whoever set it before
-     re-opening. No operator restart is needed either way: the gate is mirrored onto
-     the `mints` row and read on every withdrawal, so a block and a re-open both take
-     effect once the indexer has processed that slot. [Escalate](_escalation.md) (Tier 2).
+     re-opening. No operator restart is needed either way: the gate is read from the
+     on-chain `AllowedMint` account on every withdrawal (at or past the escrow indexer's
+     checkpoint), so a block and a re-open both take effect on the next attempt. [Escalate](_escalation.md) (Tier 2).
    - `transfer-hook validation account invalid for mint` - the mint's
      `ExtraAccountMetaList` does not parse or cannot resolve. The escrow still
      holds the funds and the row is intact. Two causes:
@@ -478,9 +483,9 @@ committing the row to manual review. Sub-triggers below; same recovery.
 > `NOT_LANDED` decision in Step 3 below, now automated with the same proof.
 > Such rows never reach manual review, so a signatureless row that does
 > arrive here means a read it depends on stayed broken for 10 minutes of
-> sweeps: either the on-chain proof (`... release verification still
-> uncertain after ...`) or the signature journal itself (`release signature
-> journal still unreadable after ...`). The second points at the database
+> sweeps: either the on-chain proof (`release still unproven after ...`) or
+> the signature journal itself (`release still unproven after ... (release
+> signature lookup failed: ...)`). The second points at the database
 > rather than the chain, so check Postgres health before triaging the row.
 > Verify on-chain and act on the verdict; never blindly re-arm a row whose
 > release may already be on-chain.
@@ -571,8 +576,8 @@ committing the row to manual review. Sub-triggers below; same recovery.
    for RPC visibility to recover. Do not act.
 
 > **If the quarantined release actually landed** (verdict `LANDED`, but
-> the row was quarantined with `released on-chain with no recorded
-> broadcast signature` and never written `Completed`), the consumed
+> the row was quarantined with `with no recorded broadcast signature`
+> and never written `Completed`), the consumed
 > nonce is missing from the DB. The boot pre-flight normally reconciles
 > this from the durable release signature; only if it cannot will the
 > operator refuse to start. See

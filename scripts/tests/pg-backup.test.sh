@@ -162,6 +162,20 @@ test_pruned_new_backup_is_not_logged_complete() {
   ! grep -q "Backup complete" "$d/out" || fail "clock-back: must not claim success when this cycle's backup is gone"
 }
 
+# The probe names an existing db, or Postgres logs a FATAL per probe.
+test_probe_names_existing_db() {
+  local d
+  d="$(new_case probe_db)"
+  cat >"$d/bin/pg_isready" <<STUB
+#!/bin/sh
+echo "pg_isready \$*" >>"$d/calls"
+exit 0
+STUB
+  chmod +x "$d/bin/pg_isready"
+  run_script "$d"
+  grep -q "^pg_isready .*-d postgres" "$d/calls" || fail "probe: pg_isready must pass -d postgres"
+}
+
 # The deploy mounts the password as a file; it must reach the pg_* tools as PGPASSWORD.
 test_password_file() {
   local d
@@ -193,4 +207,5 @@ test_missing_complete_backup_skips_wal_pruning
 test_prunes_older_backups_and_keeps_this_cycles
 test_pruned_new_backup_is_not_logged_complete
 test_password_file
+test_probe_names_existing_db
 echo "pg-backup tests passed"

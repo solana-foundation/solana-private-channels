@@ -578,6 +578,28 @@ async fn run_backfill_only(
     }
 }
 
+/// Scheme, host and port only: provider URLs carry their API key in the path or query.
+fn redact_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(u) => {
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let tail = if u.path().trim_matches('/').is_empty() && u.query().is_none() {
+                ""
+            } else {
+                "/<redacted>"
+            };
+            format!(
+                "{}://{}{}{}",
+                u.scheme(),
+                u.host_str().unwrap_or(""),
+                port,
+                tail
+            )
+        }
+        Err(_) => "<unparseable>".to_string(),
+    }
+}
+
 pub async fn run(
     common_config: PrivateChannelIndexerConfig,
     indexer_config: IndexerConfig,
@@ -587,7 +609,7 @@ pub async fn run(
     info!("Program: {:?}", common_config.program_type);
     info!("Datasource: {:?}", indexer_config.datasource_type);
     info!("Storage: {:?}", common_config.storage_type);
-    info!("RPC URL: {}", common_config.rpc_url);
+    info!("RPC URL: {}", redact_url(&common_config.rpc_url));
     info!("Backfill enabled: {}", indexer_config.backfill.enabled);
 
     // Checked here rather than in the binary so every entry point is covered, including
@@ -1423,6 +1445,20 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_url_keeps_only_scheme_host_and_port() {
+        assert_eq!(
+            redact_url("https://rpc.example.com/abc-key"),
+            "https://rpc.example.com/<redacted>"
+        );
+        assert_eq!(
+            redact_url("https://rpc.example.com/?api-key=abc"),
+            "https://rpc.example.com/<redacted>"
+        );
+        assert_eq!(redact_url("http://validator:8899"), "http://validator:8899");
+        assert_eq!(redact_url("not a url"), "<unparseable>");
+    }
 
     /// Embedders that call run() directly get the same placeholder refusal as the binary.
     #[tokio::test]

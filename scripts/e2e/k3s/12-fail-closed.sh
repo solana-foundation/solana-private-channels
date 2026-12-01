@@ -14,7 +14,7 @@ ok "no-wrapper image refused before helm upgrade (revision $before unchanged)"
 img="$(hk -n $NS get deploy gateway -o jsonpath='{.spec.template.spec.containers[0].image}')"
 hk -n $NS delete pod pc-e2e-nojwt --ignore-not-found >/dev/null
 hk -n $NS run pc-e2e-nojwt --image="$img" --restart=Never --labels=app.kubernetes.io/name=pc-e2e-nojwt \
-  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":1000},"automountServiceAccountToken":false}}' \
+  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":1000},"automountServiceAccountToken":false,"enableServiceLinks":false}}' \
   --env=GATEWAY_REQUIRE_JWT=1 --env=JWT_PUBLIC_KEY= --env=GATEWAY_WRITE_URL=http://write-node:8900 --env=GATEWAY_READ_URL=http://read-node:8901 \
   -- /usr/local/bin/gateway >>"$LOG" 2>&1
 wait_for 120 bash -c "$(declare -f hk); E2E_HOST='$E2E_HOST'; hk -n $NS get pod pc-e2e-nojwt -o jsonpath='{.status.phase}' | grep -qx Failed" \

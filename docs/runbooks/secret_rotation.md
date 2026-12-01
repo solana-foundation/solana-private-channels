@@ -13,7 +13,9 @@ have their own runbook: [`key_rotation.md`](key_rotation.md).
   0755 service dirs and 0444 files. Each container mounts only its own dir at
   `/run/secrets`. The rendered `.env` keeps the keys but no values.
 - Each service carries a `secrets-rev` label derived from its secret values. A changed
-  secret changes the label, and the deploy recreates exactly the services that read it.
+  secret changes the label, and the deploy recreates the services that need a restart to
+  use it. Postgres passwords and the Grafana admin password are applied live instead (see
+  [Postgres](#postgres) and [Grafana](#grafana-admin)).
 - So every rotation is: change the value at the source, then redeploy.
 
 ```bash
@@ -40,7 +42,8 @@ scripts/rotate-secret.sh <key> [--backend file|doppler --project P --config C]
   `--value-stdin`. The value is read from stdin, and refused if empty or containing a
   newline.
 - **File backend** (default): edits `private-channel-deploy/secrets.yml` in place, or
-  `--secrets-file PATH`. Only the target line changes, the value is written as a
+  `--secrets-file PATH`. Only the target line changes (a JWT stage also sets
+  `jwt_public_key` and `jwt_public_key_previous`), the value is written as a
   single-quoted YAML scalar, and the file stays 0600. A key that is not in the file yet
   is appended.
 - **Doppler backend**: `--backend doppler --project P --config C`, both required. It runs
@@ -91,8 +94,11 @@ read -rs NEW && printf '%s' "$NEW" | scripts/rotate-secret.sh ghcr_token --value
 | `admin_vault_token`, `operator_vault_token` | supplied | operators | See [Signer secrets](#signer-secrets) |
 | `admin_turnkey_api_private_key`, `operator_turnkey_api_private_key` | supplied | operators | |
 | `admin_privy_app_secret`, `operator_privy_app_secret` | supplied | operators | |
+| `escrow_confidential_keys` (`ESCROW_CONFIDENTIAL_KEYS`) | supplied, not in the script | indexer-solana, both operators | Never rotate once an escrow account is configured: deposits would become unreadable. See [confidential_transfers.md](confidential_transfers.md) |
 
 `ghcr_user` is not rotated by the script: change it by hand together with the token.
+`backup_s3_access_key_id` and `backup_s3_secret_access_key` (k3s backups only) are not
+rotated by the script either: change them by hand.
 Doppler `ADMIN_KEYPAIR` and `OPERATOR_KEYPAIR` are signing keys, see
 [`key_rotation.md`](key_rotation.md).
 
@@ -112,9 +118,9 @@ the containers' trusted local socket, so the old password is never needed:
 - the indexer superuser (`postgres_indexer_password`) and the Grafana login on the
   indexer cluster.
 
-After the full `up`, when the replica is running, the deploy rewrites its
-`primary_conninfo` with the new replicator password (keeping user, host, port and other
-fields) and reloads it, so streaming reconnects with the new password. The services that
+Before and after the full `up`, when the replica accepts connections, the deploy writes the
+new replicator password to a 0600 passfile in the replica's PGDATA (`primary_conninfo`
+points at it) and restarts the walreceiver, so streaming reconnects with the new password. The services that
 read a rotated password, `pg-backup-*` included, are recreated by their `secrets-rev`
 label.
 
@@ -127,8 +133,37 @@ docker exec private-channel-postgres-primary psql -U <postgres_user> -d <postgre
 
 The first should print `streaming`, the second at least `1`.
 
-A raw compose stack (`make docker-*`) does none of this; use `scripts/migrate-stack.sh`
-there for the service logins.
+On a raw compose stack, `make docker-up` and its variants apply the service logins, the
+indexer and Grafana logins and the Grafana admin through `scripts/migrate-stack.sh`, but
+not the superuser or replicator password and not the replica's passfile.
+
+`rotate-secret.sh` edits only `secrets.yml` or Doppler. On raw compose, put the new value
+in `.env` under the upper-case name (a scratch file through `--secrets-file` generates it;
+a JWT stage sets `JWT_SIGNING_KEY`, `JWT_PUBLIC_KEY` and `JWT_PUBLIC_KEY_PREVIOUS`, and
+`--finish` blanks the last) and run `make docker-up`. For the replicator, also apply it by hand, or `pg-backup-primary`
+fails with `password authentication failed for user "replicator"` and the replica breaks
+at its next reconnect, since `primary_conninfo` still holds the old password. The value
+goes through the environment, never a command line. Restart the replica rather than
+`pg_reload_conf()`: a reload logs the new `primary_conninfo`, password included.
+
+```bash
+NEW="$(. scripts/env-resolve.sh && resolve_var POSTGRES_REPLICATION_PASSWORD .env)"
+printf '%s\n' '\set pw `printenv PW`' "ALTER ROLE <replication_user> PASSWORD :'pw';" \
+  | PW="$NEW" docker exec -i -e PW private-channel-postgres-primary psql -U <postgres_user> -d postgres
+# conninfo syntax: quote the password and escape its \ and ' so spaces survive.
+PW="$NEW" docker exec -i -e PW private-channel-postgres-replica psql -U <postgres_user> -d postgres <<'SQL'
+\set pw `printenv PW`
+SELECT format('user=<replication_user> password=''%s'' host=postgres-primary port=5432',
+  replace(replace(:'pw', '\', '\\'), '''', '\''')) AS ci \gset
+ALTER SYSTEM SET primary_conninfo = :'ci';
+SQL
+unset NEW
+docker restart private-channel-postgres-replica private-channel-pg-backup-primary
+```
+
+Then run the two checks above, and check `pg-backup-primary` logs `Backup complete`. The
+superuser (`POSTGRES_PASSWORD`) takes the same `ALTER ROLE <postgres_user>` on the primary;
+the replica reads it only to reach the primary at start.
 
 ## JWT
 
@@ -190,7 +225,8 @@ phase resets the stored password on every deploy. Log in as `admin` with the new
 1. Create a new classic PAT with exactly `read:packages`, ideally on an org-scoped bot
    account. Fine-grained `github_pat_` tokens and any other scope set are refused.
 2. `read -rs NEW && printf '%s' "$NEW" | scripts/rotate-secret.sh ghcr_token --value-stdin; unset NEW`
-3. Redeploy. Preflight checks the scopes with GitHub, and the pull uses the token from a
+3. Redeploy. Preflight checks the scopes with GitHub (it only warns when GitHub does not
+   answer 200 or 401), and the pull uses the token from a
    throwaway docker config, so the new token takes effect on this deploy.
 4. Revoke the old PAT on GitHub.
 
@@ -224,7 +260,8 @@ cd private-channel-deploy && ansible-playbook deploy.yml -l <group>
 
 - A value in `secrets.yml` overrides the same key in `vars/<env>.yml`. A non-empty Doppler
   value does too; an empty one keeps the vars value.
-- On localnet the RPC URLs point at the bundled validator and are not secret files.
+- On localnet `rpc_url` and `fallback_rpc_url` point at the bundled validator and are not
+  secret files; `gateway_whitelist_rpc_url` still is, when set.
 - Issue the new provider key before rotating and revoke the old one after the deploy,
   so the indexer and operators never run without a working endpoint.
 
