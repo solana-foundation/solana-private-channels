@@ -38,7 +38,10 @@ use solana_commitment_config::CommitmentConfig;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signature, Signer};
 use solana_sdk::transaction::Transaction;
-use solana_system_interface::{instruction::create_account, program::ID as SYSTEM_PROGRAM_ID};
+use solana_system_interface::{
+    instruction::{create_account, transfer},
+    program::ID as SYSTEM_PROGRAM_ID,
+};
 use solana_transaction_status::UiTransactionEncoding;
 use spl_associated_token_account::{
     get_associated_token_address_with_program_id,
@@ -199,6 +202,23 @@ async fn allow_mint_2022(
     );
     client.send_and_confirm_transaction(&tx).await?;
     Ok(())
+}
+
+/// The validator plays the channel here, and the operator releases only a burn the channel
+/// holds, so a seeded withdrawal names a transaction that landed.
+async fn land_stand_in_burn(
+    client: &RpcClient,
+    payer: &Keypair,
+) -> Result<Signature, Box<dyn std::error::Error>> {
+    let blockhash = client.get_latest_blockhash().await?;
+    // Above the rent-exempt minimum, so the new account is accepted.
+    let transaction = Transaction::new_signed_with_payer(
+        &[transfer(&payer.pubkey(), &Pubkey::new_unique(), 1_000_000)],
+        Some(&payer.pubkey()),
+        &[payer],
+        blockhash,
+    );
+    Ok(client.send_and_confirm_transaction(&transaction).await?)
 }
 
 fn make_withdrawal_transaction(
@@ -427,7 +447,7 @@ async fn test_withdrawal_of_transfer_hook_mint_releases() -> Result<(), Box<dyn 
         init_extra_account_meta_list(&env.client, &admin, &env.mint_pubkey).await?;
     println!("Initialized ExtraAccountMetaList at {validation_pda}");
 
-    let withdrawal_sig = Signature::new_unique().to_string();
+    let withdrawal_sig = land_stand_in_burn(&env.client, &admin).await?.to_string();
     env.storage
         .insert_db_transaction(&make_withdrawal_transaction(
             withdrawal_sig.clone(),
@@ -492,8 +512,9 @@ async fn test_withdrawal_of_base_only_hook_mint_releases() -> Result<(), Box<dyn
     println!("=== Transfer-hook Mint: Base-only Hook Withdrawal Releases ===");
 
     let env = setup_hook_mint_env("transfer_hook_base_only").await?;
+    let admin = Keypair::try_from(&TEST_ADMIN_KEYPAIR[..])?;
 
-    let withdrawal_sig = Signature::new_unique().to_string();
+    let withdrawal_sig = land_stand_in_burn(&env.client, &admin).await?.to_string();
     env.storage
         .insert_db_transaction(&make_withdrawal_transaction(
             withdrawal_sig.clone(),

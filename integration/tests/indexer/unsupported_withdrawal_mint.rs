@@ -57,6 +57,7 @@ use {
         signature::{Keypair, Signature, Signer},
         transaction::Transaction,
     },
+    solana_system_interface::instruction::transfer,
     std::{sync::Arc, time::Duration},
     test_utils::mint_helper::TEST_WITHDRAW_FEE,
     test_utils::operator_helper::{same_host_fallback_url, OperatorHandle},
@@ -302,6 +303,11 @@ async fn unsupported_withdrawal_mint_is_parked_without_stopping_the_operator(
         .await?
         .expect("row must still exist");
     assert_eq!(row.status, "manual_review");
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("unsupported_mint"),
+        "parked on the allowlist gate"
+    );
 
     operator_handle.shutdown().await;
     Ok(())
@@ -444,6 +450,23 @@ async fn set_mint_gates(
     Ok(())
 }
 
+/// The validator plays the channel here, and the operator releases only a burn the channel
+/// holds, so a seeded withdrawal names a transaction that landed.
+async fn land_stand_in_burn(
+    client: &RpcClient,
+    payer: &Keypair,
+) -> Result<Signature, Box<dyn std::error::Error>> {
+    let blockhash = client.get_latest_blockhash().await?;
+    // Above the rent-exempt minimum, so the new account is accepted.
+    let transaction = Transaction::new_signed_with_payer(
+        &[transfer(&payer.pubkey(), &Pubkey::new_unique(), 1_000_000)],
+        Some(&payer.pubkey()),
+        &[payer],
+        blockhash,
+    );
+    Ok(client.send_and_confirm_transaction(&transaction).await?)
+}
+
 fn make_withdrawal(
     signature: String,
     mint: Pubkey,
@@ -521,6 +544,14 @@ async fn withdrawal_blocked_mint_is_parked() -> Result<(), Box<dyn std::error::E
     wait_for_status(&env.pool, &signature, "manual_review", 60)
         .await
         .expect("a withdrawal-blocked mint must park the row");
+    let row = db::get_transaction(&env.pool, &signature)
+        .await?
+        .expect("row must still exist");
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("withdrawals_blocked"),
+        "parked on the withdrawal gate"
+    );
 
     assert_eq!(
         get_token_balance(&env.client, &env.recipient, &env.mint).await?,
@@ -548,7 +579,7 @@ async fn deposit_blocked_mint_still_releases() -> Result<(), Box<dyn std::error:
 
     set_mint_gates(&env.client, &admin, env.instance, env.mint, true, false).await?;
 
-    let signature = Signature::new_unique().to_string();
+    let signature = land_stand_in_burn(&env.client, &admin).await?.to_string();
     env.storage
         .insert_db_transaction(&make_withdrawal(
             signature.clone(),

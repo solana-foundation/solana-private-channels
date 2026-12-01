@@ -294,6 +294,11 @@ async fn test_withdrawal_routed_to_manual_review_when_permanent_delegate_drained
         row.status, "manual_review",
         "drained escrow should route the withdrawal to manual_review",
     );
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("escrow_drained"),
+        "parked on the drained-escrow pre-flight"
+    );
 
     let recipient_balance =
         get_token_2022_balance(&client, &recipient.pubkey(), &mint_pubkey).await?;
@@ -467,6 +472,11 @@ async fn test_withdrawal_routed_to_manual_review_when_escrow_ata_is_empty(
     assert_eq!(
         row.status, "manual_review",
         "an empty escrow ATA should route the withdrawal to manual_review, not loop the operator",
+    );
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("escrow_drained"),
+        "parked on the drained-escrow pre-flight"
     );
 
     let recipient_balance =

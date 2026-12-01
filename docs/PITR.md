@@ -95,15 +95,17 @@ So:
   channel up to the withdraw indexer's last flushed checkpoint, normally a few seconds
   behind the channel and longer if that indexer was lagging. A primary target newer than
   that checkpoint passes every check, and anything the channel did between the checkpoint
-  and the target is then lost without a refusal. After a `truncate`, the operators'
-  consumed walk does not catch such a restore either, one more reason it is forbidden.
-  Always restore the indexer DB too.
+  and the target is then lost without a refusal. The withdraw operator parks withdrawals
+  not yet released whose burn the restore erased (`burn_not_on_channel`), once the
+  replica is wiped. After a `truncate`, the operators' consumed walk does not catch such
+  a restore either, one more reason it is forbidden. Always restore the indexer DB too.
 - **Indexer targets must lie inside the channel's retained history.** After
   `private-channel-admin truncate`, the channel no longer serves history below its floor
   (`getFirstAvailableBlock`). The operators find forgotten mints only in the history the
-  channel still serves, and they cannot tell a target below the floor from a quiet mint, so
-  this is not checked: read the floor's block time before choosing an indexer target, and
-  never restore the indexer to before it.
+  channel still serves, so they refuse to start when the restored withdraw checkpoint is
+  more than one slot below the floor (`consumed set unavailable: ...`). Read the floor's
+  block time and choose an indexer target well after it: a target just after it is refused
+  too if the withdraw indexer was lagging then.
 
 Every restore, of either database, stops all of `write-node`, `read-node`, `streamer`,
 both indexers and both operators first, and starts them again only in the order in Step 6.
@@ -344,11 +346,10 @@ so Prometheus rarely sees it; watch for the crash loop and the log line.
 10 minutes: the RPC failed, the tip stayed below the fence slot, the node does not serve
 the fence block yet (a lagging replica), or the fence block was pruned by `truncate` (the
 message says which). Fix the node or wait; the next restart checks again. A pruned fence
-block can only happen if the withdraw indexer was stopped or lagging for longer than the
-retention window. Confirm that no primary restore happened since the indexer last ran,
-then set `fence_slot` and `fence_blockhash` to NULL on the `withdraw` row of
-`indexer_state`; the next checkpoint flush writes a new fence. This is the only case where
-clearing the fence by hand is right.
+block means the indexer DB was restored to before a `truncate`, which is forbidden (see
+above): restore it again to a target well after the floor's block time. `truncate` refuses
+to cut past the fence block, so it cannot cause this unless it ran with
+`--skip-withdraw-indexer-check`, which only deployments without a withdraw indexer may use.
 
 A fence that is null (first boot after upgrade, or right after a withdraw resync) is not
 checked; the first checkpoint flush writes it.
@@ -363,7 +364,11 @@ the chain has. See
 channel history could not be read, or it ends before the newest mint the DB knows, or it
 holds a memo in the retired scheme. History that ends early is accepted when `truncate`
 pruned it (a warning is logged); a channel serving its whole history that lacks the known
-mint was rewound. Otherwise fix the RPC. Every mint a walk finds is kept in
+mint was rewound. A withdraw checkpoint below the channel's first available block means
+the indexer DB is older than the history the channel keeps: restore it to a target well
+after the floor's block time. If no restore happened, a `truncate` cut right up to the
+checkpoint over slots with no block: let the withdraw indexer run until its checkpoint
+passes the floor, then restart the operator. Otherwise fix the RPC. Every mint a walk finds is kept in
 `consumed_channel_mints`, so a restart in the middle of a recovery still knows the older
 forgotten mints; never clear that table by hand.
 

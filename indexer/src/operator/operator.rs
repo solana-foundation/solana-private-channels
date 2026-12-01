@@ -1,6 +1,7 @@
 use crate::channel_fence::{verify_channel_fence, FenceVerdict, FenceWait};
 use crate::config::OperatorConfig;
 use crate::error::OperatorError;
+use crate::indexer::checkpoint::program_key;
 use crate::metrics;
 use crate::operator::solvency_fence::SolvencyFence;
 use crate::operator::{
@@ -771,7 +772,30 @@ async fn build_consumed_claims(
         crate::config::ProgramType::Escrow => crate::storage::TransactionType::Deposit,
         crate::config::ProgramType::Withdraw => crate::storage::TransactionType::Withdrawal,
     };
-    // With no mints yet the wait moves to the first lazy walk, so boot reads no channel RPC.
+    // The walk sees only the history the channel still serves. Truncate never cuts past the
+    // withdraw checkpoint + 1, so a floor above that means the indexer DB was restored to
+    // before a truncate and may have forgotten a mint the channel no longer shows.
+    let withdraw_checkpoint = storage
+        .get_committed_checkpoint(&program_key(crate::config::ProgramType::Withdraw))
+        .await?;
+    if let Some(checkpoint) = withdraw_checkpoint {
+        let floor = channel_rpc.get_first_available_block().await.map_err(|e| {
+            OperatorError::ConsumedSet {
+                reason: format!("channel first available block unreadable: {e}"),
+            }
+        })?;
+        if floor > checkpoint.saturating_add(1) {
+            return Err(OperatorError::ConsumedSet {
+                reason: format!(
+                    "the withdraw indexer checkpoint {checkpoint} is below the channel's first \
+                     available block {floor}: the indexer DB is older than the history the \
+                     channel keeps, so a mint it forgot may be pruned. Restore it to a target \
+                     well after the floor's block time"
+                ),
+            });
+        }
+    }
+    // With no mints yet the address index wait moves to the first lazy walk.
     let index_ready = !storage.get_mint_addresses().await?.is_empty();
     if index_ready {
         sender::ensure_address_index(channel_rpc)
@@ -1044,6 +1068,8 @@ fn critical_exit(program_type_label: &str, task_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mockito::{Matcher, Server};
+    use serde_json::json;
 
     /// The escrow operator has no checkpoint of its own with block hashes, so it reads the
     /// withdraw row's fence: a mismatch there refuses its boot.
@@ -1097,6 +1123,60 @@ mod tests {
         verify_fence_for_operator(&fresh, &rpc, crate::config::ProgramType::Escrow)
             .await
             .expect("a null fence skips the check");
+    }
+
+    /// The consumed walk sees only the history the channel still serves, so an indexer DB
+    /// whose withdraw checkpoint is below the channel's floor must not boot an operator.
+    /// Truncate never cuts past checkpoint + 1, which pins the boundary on both sides. With
+    /// no withdraw checkpoint there is nothing to compare, and the channel is not read.
+    #[tokio::test]
+    async fn boot_refuses_an_indexer_db_older_than_the_channel_floor() {
+        let floor: u64 = 5_000;
+        let mut server = Server::new_async().await;
+        let floor_reads = server
+            .mock("POST", "/")
+            .match_body(Matcher::PartialJson(
+                json!({ "method": "getFirstAvailableBlock" }),
+            ))
+            .with_body(json!({ "jsonrpc": "2.0", "id": 1, "result": floor }).to_string())
+            .expect(3)
+            .create();
+        let rpc = Arc::new(RpcClientWithRetry::with_retry_config(
+            server.url(),
+            RetryConfig {
+                max_attempts: 1,
+                base_delay: std::time::Duration::from_millis(1),
+                max_delay: std::time::Duration::from_millis(1),
+            },
+            CommitmentConfig::confirmed(),
+        ));
+        // (case, withdraw checkpoint, refused)
+        let cases = [
+            ("no withdraw checkpoint", None, false),
+            ("cut right after the checkpoint", Some(floor - 1), false),
+            ("checkpoint past the floor", Some(floor + 1_000), false),
+            ("a cut block above the checkpoint", Some(floor - 2), true),
+        ];
+        for (case, checkpoint, refused) in cases {
+            let mock = MockStorage::new();
+            if let Some(slot) = checkpoint {
+                mock.set_checkpoint("withdraw", slot);
+            }
+            let storage = Arc::new(Storage::Mock(mock));
+            let result =
+                build_consumed_claims(&storage, &rpc, crate::config::ProgramType::Withdraw).await;
+            if refused {
+                assert!(
+                    matches!(&result, Err(OperatorError::ConsumedSet { reason })
+                        if reason.contains("is below the channel's first available block")),
+                    "{case}: {:?}",
+                    result.err()
+                );
+            } else {
+                result.expect(case);
+            }
+        }
+        floor_reads.assert();
     }
 
     /// Every worker must be stopped outright, not asked to finish, and be stopped by the

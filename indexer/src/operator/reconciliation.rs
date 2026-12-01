@@ -606,9 +606,9 @@ async fn check_invariants(
     let (supply, anchor, supply_missing) = load_halt_inputs(channel_rpc, &mints).await;
     // Read last, so every transfer custody or supply already shows has its row. An envelope
     // failure holds the breach counters and skips the tick, so a glitch cannot reset a breach.
-    let (deposits_after, withdrawals_after) = envelope_bounds(&custody.slots, anchor);
+    let (custody_slot, supply_anchor) = envelope_bounds(&custody.slots, anchor);
     let (envelope, adjustment) =
-        match fetch_in_flight_envelope(storage, deposits_after, withdrawals_after).await {
+        match fetch_in_flight_envelope(storage, custody_slot, supply_anchor).await {
             Ok(envelope) => envelope,
             Err(e) => {
                 warn!("Skipping halt evaluation this tick (counters held): {}", e);
@@ -1013,15 +1013,15 @@ async fn fetch_ledger_at(
     Ok((all_mints, liabilities))
 }
 
-/// Query the per-mint in-flight envelope (unsettled deposits) and the adjustment for rows above
+/// Query the per-mint in-flight envelope (unsettled deposits) and the adjustment for rows past
 /// the given bounds, both as u64.
 async fn fetch_in_flight_envelope(
     storage: &Arc<Storage>,
-    deposits_after: Option<u64>,
-    withdrawals_after: Option<u64>,
+    custody_slot: Option<u64>,
+    supply_anchor: Option<u64>,
 ) -> Result<(HashMap<Pubkey, u64>, HashMap<Pubkey, u64>), OperatorError> {
     let rows = storage
-        .get_in_flight_amounts_by_mint(deposits_after, withdrawals_after)
+        .get_in_flight_amounts_by_mint(custody_slot, supply_anchor)
         .await
         .map_err(OperatorError::Storage)?;
     let mut envelope = HashMap::new();
@@ -1034,9 +1034,10 @@ async fn fetch_in_flight_envelope(
     Ok((envelope, adjustment))
 }
 
-/// Slots above which a settled transfer may be missing from a snapshot: deposits from custody,
-/// read no lower than its lowest slot, and withdrawals from supply, which the replica serves
-/// at or past the anchor. A missing bound skips that arm instead of counting all history.
+/// The tick's lowest custody slot and the supply anchor. A deposit above the custody slot may
+/// be missing from custody; a withdrawal above the anchor may be missing from supply, which
+/// the replica serves at or past it, and counts only if its release landed by the custody
+/// slot. A missing bound skips its arm instead of counting all history.
 fn envelope_bounds(
     custody_slots: &HashMap<Pubkey, u64>,
     anchor: Option<u64>,
@@ -1817,7 +1818,9 @@ pub async fn send_orphan_deposit_alert(
 mod tests {
     use super::*;
     use crate::storage::common::amount::TokenAmount;
-    use crate::storage::common::models::MintDbBalance;
+    use crate::storage::common::models::{
+        DbObservedRelease, MintDbBalance, TransactionStatus, TransactionType,
+    };
     use crate::storage::common::storage::{mock::MockStorage, Storage};
     use solana_sdk::pubkey::Pubkey;
 
@@ -4160,6 +4163,30 @@ mod tests {
         row.amount = TokenAmount(amount);
     }
 
+    /// Give `mint`'s withdrawal row a nonce and record its release as seen landing at `slot`.
+    fn release_withdrawal(mock: &MockStorage, mint: Pubkey, slot: i64) {
+        let nonce = 7;
+        {
+            let mut txs = mock.pending_transactions.lock().unwrap();
+            let row = txs
+                .iter_mut()
+                .find(|t| {
+                    t.mint == mint.to_string() && t.transaction_type == TransactionType::Withdrawal
+                })
+                .unwrap();
+            row.withdrawal_nonce = Some(nonce);
+        }
+        mock.observed_releases.lock().unwrap().insert(
+            nonce,
+            DbObservedRelease {
+                withdrawal_nonce: nonce,
+                signature: format!("release_{nonce}"),
+                slot,
+                amount: None,
+            },
+        );
+    }
+
     /// Runs `ticks` ticks at zero tolerance and returns whether the halt flag is set.
     async fn halts_within(env: &TickEnv, ticks: usize) -> bool {
         let mut counters = BreachCounters::default();
@@ -4198,6 +4225,7 @@ mod tests {
             CHANNEL_TIP as i64 + 1,
             100,
         );
+        release_withdrawal(&env.mock, mint, 1);
         assert!(!halts_within(&env, 3).await);
         assert_eq!(
             *env.mock.last_envelope_bounds.lock().unwrap(),
@@ -6230,6 +6258,48 @@ mod tests {
             200,
         );
         assert!(!halts_within(&control, HALT_CONFIRM_TICKS as usize).await);
+    }
+
+    /// A withdrawal burned after the supply anchor explains supply above custody only when its
+    /// release left custody by the custody read. A fresh row, or one released after that read,
+    /// is still in custody, so it must not mask the breach.
+    #[tokio::test]
+    async fn an_unreleased_withdrawal_above_the_anchor_does_not_mask_a_breach() {
+        let custody_slot = 1;
+        // (case, status, slot its release was seen at)
+        let cases = [
+            ("pending, no release", TransactionStatus::Pending, None),
+            (
+                "released after the custody read",
+                TransactionStatus::Completed,
+                Some(custody_slot + 1),
+            ),
+        ];
+        for (case, status, release_slot) in cases {
+            let mint = Pubkey::new_unique();
+            let env = tick_env(mint, 1_000, 1_200).await;
+            seed_checkpoint(&env.mock, custody_slot as u64);
+            seed_row(
+                &env.mock,
+                mint,
+                TransactionType::Withdrawal,
+                status,
+                CHANNEL_TIP as i64 + 1,
+                200,
+            );
+            if let Some(release_slot) = release_slot {
+                release_withdrawal(&env.mock, mint, release_slot);
+            }
+            assert!(
+                halts_within(&env, HALT_CONFIRM_TICKS as usize).await,
+                "{case}"
+            );
+            assert_eq!(
+                *env.mock.last_envelope_bounds.lock().unwrap(),
+                Some((Some(custody_slot as u64), Some(CHANNEL_TIP))),
+                "{case}: the custody sweep answers at slot 1"
+            );
+        }
     }
 
     // ── unlisted mints ────────────────────────────────────────────────

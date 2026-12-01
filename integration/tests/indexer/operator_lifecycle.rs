@@ -56,6 +56,7 @@ use solana_commitment_config::CommitmentConfig;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signature, Signer};
 use solana_sdk::transaction::Transaction;
+use solana_system_interface::instruction::transfer;
 use spl_token_2022::extension::{
     permanent_delegate::PermanentDelegate, BaseStateWithExtensions, StateWithExtensions,
 };
@@ -334,6 +335,23 @@ async fn wait_for_finalized_account(
         *WAIT_TIMEOUT_SECS
     )
     .into())
+}
+
+/// The validator plays the channel here, and the operator releases only a burn the channel
+/// holds, so a seeded withdrawal names a transaction that landed.
+async fn land_stand_in_burn(
+    client: &RpcClient,
+    payer: &Keypair,
+) -> Result<Signature, Box<dyn std::error::Error>> {
+    let blockhash = client.get_latest_blockhash().await?;
+    // Above the rent-exempt minimum, so the new account is accepted.
+    let transaction = Transaction::new_signed_with_payer(
+        &[transfer(&payer.pubkey(), &Pubkey::new_unique(), 1_000_000)],
+        Some(&payer.pubkey()),
+        &[payer],
+        blockhash,
+    );
+    Ok(client.send_and_confirm_transaction(&transaction).await?)
 }
 
 fn make_withdrawal_transaction(
@@ -862,7 +880,7 @@ async fn test_withdrawal_operator_prevents_double_withdrawal(
     let user_pubkey = env.users[0].pubkey();
     let initial_balance = get_token_balance(&client, &user_pubkey, &env.mint).await?;
 
-    let withdrawal_sig = Signature::new_unique().to_string();
+    let withdrawal_sig = land_stand_in_burn(&client, &admin).await?.to_string();
     let withdrawal_tx = make_withdrawal_transaction(
         withdrawal_sig.clone(),
         env.mint.to_string(),
@@ -1115,6 +1133,14 @@ async fn test_failed_withdrawal_alerts_and_preflight_mint_defers_to_recovery(
         *WAIT_TIMEOUT_SECS,
     )
     .await?;
+    let row = db::get_transaction(&pool, &withdrawal_sig)
+        .await?
+        .expect("withdrawal row must still exist");
+    assert_eq!(
+        row.park_label.as_deref(),
+        Some("unsupported_mint"),
+        "parked on the allowlist gate"
+    );
 
     alert_mock.assert();
 
@@ -1830,7 +1856,7 @@ async fn test_second_release_of_same_nonce_moves_no_tokens(
     let user_pubkey = env.users[0].pubkey();
     let initial_balance = get_token_balance(&client, &user_pubkey, &env.mint).await?;
 
-    let withdrawal_sig = Signature::new_unique().to_string();
+    let withdrawal_sig = land_stand_in_burn(&client, &admin).await?.to_string();
     storage
         .insert_db_transaction(&make_withdrawal_transaction(
             withdrawal_sig.clone(),
@@ -1987,7 +2013,7 @@ async fn test_withdrawal_one_generation_early_succeeds_after_rotation(
     let initial_balance = get_token_balance(&client, &user_pubkey, &env.mint).await?;
 
     // The first nonce of generation 1: refused, requeued, valid after rotation.
-    let early_sig = Signature::new_unique().to_string();
+    let early_sig = land_stand_in_burn(&client, &admin).await?.to_string();
     storage
         .insert_db_transaction(&make_withdrawal_transaction(
             early_sig.clone(),

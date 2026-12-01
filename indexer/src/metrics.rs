@@ -177,7 +177,7 @@ gauge_vec!(
 gauge_vec!(
     OPERATOR_PUBLIC_WITHDRAWALS_WAITING,
     "private_channel_operator_public_withdrawals_waiting",
-    "Public withdrawals on a configured mint waiting in Pending for their custody to be provable",
+    "Public withdrawals waiting in Pending, for their custody to be provable (configured mints) or for the channel to confirm their burn",
     &["program_type"]
 );
 
@@ -230,8 +230,10 @@ pub const BAIL_REASON_DESTINATION_REFUSES_CREDITS: &str = "destination_refuses_c
 /// Deposit-side: no `mints` row, so the fee and minimum the channel's withdraw
 /// config needs are unknown.
 pub const BAIL_REASON_WITHDRAW_CONFIG_UNKNOWN: &str = "withdraw_config_unknown";
+/// The channel no longer holds the burn, or holds it as failed: paying would pay twice.
+pub const BAIL_REASON_BURN_NOT_ON_CHANNEL: &str = "burn_not_on_channel";
 
-pub const BAIL_REASONS: [&str; 10] = [
+pub const BAIL_REASONS: [&str; 11] = [
     BAIL_REASON_UNSUPPORTED_MINT,
     BAIL_REASON_WITHDRAWALS_BLOCKED,
     BAIL_REASON_TARGET_MINT_MISSING,
@@ -242,6 +244,7 @@ pub const BAIL_REASONS: [&str; 10] = [
     BAIL_REASON_MINT_PROFILE_MISMATCH,
     BAIL_REASON_DESTINATION_REFUSES_CREDITS,
     BAIL_REASON_WITHDRAW_CONFIG_UNKNOWN,
+    BAIL_REASON_BURN_NOT_ON_CHANNEL,
 ];
 
 // Confidential withdrawals: park labels, and the sender's applies and AES repairs.
@@ -309,6 +312,13 @@ counter_vec!(
     OPERATOR_CONFIDENTIAL_WAITS,
     "private_channel_operator_confidential_waits_total",
     "Confidential releases sent back to Pending because no balance candidate verified",
+    &["mint"]
+);
+
+counter_vec!(
+    OPERATOR_BURN_CHECK_WAITS,
+    "private_channel_operator_burn_check_waits_total",
+    "Withdrawals, public or confidential, sent back to Pending because the channel could not confirm their burn yet",
     &["mint"]
 );
 
@@ -731,6 +741,7 @@ pub fn init() {
         OPERATOR_CONFIDENTIAL_AES_REPAIR_DEFERRED,
         OPERATOR_CONFIDENTIAL_PENDING_UNVERIFIED,
         OPERATOR_CONFIDENTIAL_WAITS,
+        OPERATOR_BURN_CHECK_WAITS,
         OPERATOR_CONFIDENTIAL_OLDEST_PARK_SECONDS,
         OPERATOR_BITMAP_GENERATION_USED_RATIO,
         CONFIDENTIAL_MINT_POISONED,

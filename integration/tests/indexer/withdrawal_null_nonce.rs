@@ -283,6 +283,11 @@ async fn null_withdrawal_nonce_is_quarantined_to_manual_review(
     wait_for_status(&pool, &signature, "manual_review")
         .await
         .expect("NULL-nonce row must be quarantined to manual_review");
+    // A corrupt row is quarantined without a park label; any gate after the build would set one.
+    let row = db::get_transaction(&pool, &signature)
+        .await?
+        .expect("row must still exist");
+    assert_eq!(row.park_label, None, "quarantined by the build, not a gate");
 
     operator_handle.shutdown().await;
     Ok(())

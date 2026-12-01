@@ -1536,13 +1536,13 @@ groups:
               refId: C
 
       - uid: public-withdrawal-wait-age
-        title: "A public withdrawal has waited over 15 minutes for its custody check"
+        title: "A public withdrawal has waited over 15 minutes for its custody or burn check"
         condition: C
         for: 0s
         noDataState: OK
         execErrState: Error
         annotations:
-          summary: "Withdraw operator {{ $labels.job }}: the oldest public withdrawal on a configured mint has waited {{ $values.A }}s for its custody to be provable (a release of the mint not yet recorded, or a lagging confidential balance). At 30 minutes it parks public_balance_low. Runbook: docs/runbooks/confidential_transfers.md, section public_balance_low."
+          summary: "Withdraw operator {{ $labels.job }}: the oldest public withdrawal has waited {{ $values.A }}s, either for its custody to be provable on a configured mint (a release of the mint not yet recorded, or a lagging confidential balance), or for the channel to confirm its burn (log `not checked on the channel yet`). A custody wait parks public_balance_low at 30 minutes; a burn wait never parks, so check the channel read node. Runbook: docs/runbooks/confidential_transfers.md, section public_balance_low."
         labels:
           severity: warning
         data:
@@ -1567,6 +1567,40 @@ groups:
                 - evaluator:
                     type: gt
                     params: [900]
+              refId: C
+
+      - uid: burn-check-waiting
+        title: "Withdrawals keep waiting for the channel to confirm their burn"
+        condition: C
+        for: 30m
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "Withdraw operator {{ $labels.job }}: withdrawals of mint {{ $labels.mint }} have kept going back to Pending for 30 minutes because the channel could not confirm their burn (log `not checked on the channel yet`). Public and confidential withdrawals both count. These waits never park, so check the channel read node. Runbook: docs/runbooks/withdrawal_manual_review.md, section Path L."
+        labels:
+          severity: warning
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: sum by (job, mint) (increase(private_channel_operator_burn_check_waits_total[10m]))
+              instant: true
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
               refId: C
 
       - uid: bitmap-generation-near-full-with-parks

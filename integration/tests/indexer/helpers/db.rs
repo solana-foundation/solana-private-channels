@@ -16,6 +16,8 @@ pub struct DbTransaction {
     pub counterpart_signature: Option<String>,
     pub processed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub withdrawal_nonce: Option<i64>,
+    /// The label of the gate that parked the row, on public and confidential rows alike.
+    pub park_label: Option<String>,
 }
 
 type TransactionRow = (
@@ -30,6 +32,7 @@ type TransactionRow = (
     Option<String>,
     Option<chrono::DateTime<chrono::Utc>>,
     Option<i64>,
+    Option<String>,
 );
 
 fn row_to_db_transaction(row: TransactionRow) -> DbTransaction {
@@ -45,6 +48,7 @@ fn row_to_db_transaction(row: TransactionRow) -> DbTransaction {
         counterpart_signature: row.8,
         processed_at: row.9,
         withdrawal_nonce: row.10,
+        park_label: row.11,
     }
 }
 
@@ -197,7 +201,7 @@ pub async fn get_transaction(
     signature: &str,
 ) -> Result<Option<DbTransaction>, sqlx::Error> {
     let row: Option<TransactionRow> = sqlx::query_as(
-        "SELECT signature, slot, initiator, recipient, mint, amount, transaction_type::text, status::text, counterpart_signature, processed_at, withdrawal_nonce FROM transactions WHERE signature = $1",
+        "SELECT signature, slot, initiator, recipient, mint, amount, transaction_type::text, status::text, counterpart_signature, processed_at, withdrawal_nonce, confidential_park_label FROM transactions WHERE signature = $1",
     )
     .bind(signature)
     .fetch_optional(pool)
@@ -208,7 +212,7 @@ pub async fn get_transaction(
 
 pub async fn get_processed_transactions(pool: &PgPool) -> Result<Vec<DbTransaction>, sqlx::Error> {
     let rows: Vec<TransactionRow> = sqlx::query_as(
-        "SELECT signature, slot, initiator, recipient, mint, amount, transaction_type::text, status::text, counterpart_signature, processed_at, withdrawal_nonce FROM transactions WHERE status = 'completed'::transaction_status ORDER BY id",
+        "SELECT signature, slot, initiator, recipient, mint, amount, transaction_type::text, status::text, counterpart_signature, processed_at, withdrawal_nonce, confidential_park_label FROM transactions WHERE status = 'completed'::transaction_status ORDER BY id",
     )
     .fetch_all(pool)
     .await?;
