@@ -141,7 +141,21 @@ test_tools() {
   K3S_STUB_CRANE=missing refused crane_missing "crane is missing" "${tags[@]}"
 }
 
-for t in test_syntax test_host_checks test_tools; do
+test_connect_cap() {
+  # The ad hoc and down playbooks mint tokens without the k3s.yml preflight.
+  local p
+  for p in k3s-connect.yml down-k3s.yml; do
+    if playbook "$TMP/cap-$p.log" "$D/$p" "${base[@]}" -e k3s_token_duration=5h; then
+      fail "cap $p: passed with a 5h token"
+    elif ! grep -q 'k3s_token_duration=5h must look like' "$TMP/cap-$p.log"; then
+      fail "cap $p: refused for another reason"; tail -20 "$TMP/cap-$p.log" >&2
+    elif grep -q 'Record the token owner' "$TMP/cap-$p.log"; then
+      fail "cap $p: refused only after the token setup"
+    else echo "ok: cap $p refused a 5h token"; fi
+  done
+}
+
+for t in test_syntax test_host_checks test_tools test_connect_cap; do
   if [[ -z "${PC_TEST_ONLY:-}" || "$t" =~ $PC_TEST_ONLY ]]; then "$t"; fi
 done
 # With values_files, kubernetes.core.helm compares the release only to the files, so a

@@ -108,8 +108,9 @@ Resync stays blocked until engineering resolves the contradiction.
 ## Confidential mints
 
 A resync decrypts confidential deposits with the instance key
-(`ESCROW_CONFIDENTIAL_KEYS`) only, so it requires every escrow account to be
-configured under that key. A mint poisoned by a deposit the instance key cannot read
+(`ESCROW_CONFIDENTIAL_KEYS`) only, so it requires that key to match at least one
+configured escrow account; any account configured under another key is treated
+as poisoned. A mint poisoned by a deposit the instance key cannot read
 (a mint configured under a foreign key) is rebuilt poisoned: the row comes back with
 amount 0 and `confidential_undecrypted`, and is never minted. No channel mint pays it,
 so the consumed-set check accepts it and the resync completes; the mint stays held,
@@ -132,7 +133,7 @@ wipe, so the database is untouched.
 
 ```
 consumed-set unavailable, resync aborted before drop: channel address index is at
-slot <watermark>, behind block <target>, the newest when resync started waiting,
+slot <watermark>, behind block <target>, the newest when the wait started,
 so its history may miss serviced mints
 ```
 

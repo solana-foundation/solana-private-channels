@@ -18,7 +18,7 @@ ARG PNPM_VERSION
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
     && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
 
-# Install build dependencies and update to nightly
+# Install build dependencies (the toolchain is the stable one pinned in rust-toolchain.toml)
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y \

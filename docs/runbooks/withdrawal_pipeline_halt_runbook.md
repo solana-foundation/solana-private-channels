@@ -245,7 +245,8 @@ problem, not a bitmap problem.
 - The error log reads `Withdrawal nonces [<n>, ...] are consumed on-chain but no row's
   landed release signature explains them; refusing to start`, after one
   `Consumed nonce could not be explained at boot` line per nonce.
-- `private_channel_bitmap_unexplained_nonce_total` increases.
+- `private_channel_bitmap_unexplained_nonce_total` increases, but only inside the process that
+  exits a moment later, so Prometheus rarely scrapes it. Alert on the crash loop and the log.
 - Or: `The database's highest withdrawal nonce is in generation <g> but the chain is on
   generation <h>`. Same cause, for a bitmap that has rotated since the DB's target.
 - No row is written by this check.
@@ -303,7 +304,9 @@ UPDATE transactions
 
 1. Start both indexers (`indexer-solana` and `indexer-private-channel`) and let them catch
    up: the first records every release the chain made in `observed_releases`, the second
-   re-creates the withdrawal rows. Keep both operators stopped.
+   re-creates the withdrawal rows. Keep both operators stopped. Until step 4 is done the
+   escrow indexer restarts in a loop on its startup reconciliation (`shortfall` equal to the
+   unexplained releases); it records the releases first, so go on.
 2. For each named nonce:
 
    ```sql
@@ -362,12 +365,14 @@ These `UPDATE`s are bookkeeping only. They record releases the chain already mad
 
 ### Symptom
 
-- The withdraw indexer or an operator exits at boot with `channel fence mismatch: ...`,
-  followed by the proof: `channel block <slot> has hash <hash>, the indexer recorded <hash>`,
+- The withdraw indexer or an operator exits at boot with `Operator refusing to start: <proof>`
+  (`Indexer refusing to start: <proof>`) and an `Error:` line naming `ChannelFence`,
+  where the proof is one of: `channel block <slot> has hash <hash>, the indexer recorded <hash>`,
   `the channel skips fence slot <slot>: its block <later> follows block <parent>`, or
   `the channel has block <slot> between fence block <slot> and checkpoint <slot>, where the
   indexer found none`.
-- `private_channel_channel_fence_mismatch_total` increases.
+- `private_channel_channel_fence_mismatch_total` increases, but only inside the process that
+  exits a moment later, so Prometheus rarely scrapes it. Alert on the crash loop and the log.
 
 ### Why it refuses
 

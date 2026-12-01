@@ -22,7 +22,7 @@ are right.
 - **Scope:** the escrow operator needs the key only for reconciliation, the withdraw operator for
   applies and proofs.
   **Shipped:** `ESCROW_CONFIDENTIAL_KEYS` is loaded by the escrow indexer (run, resync,
-  reconcile, confidential-recover) and both operators. At boot the escrow indexer, both
+  reconcile, confidential-recover, rebalance) and both operators. At boot the escrow indexer, both
   operators and a resync compare it with every configured escrow account's key and refuse to
   start if any account is configured and the key is missing or matches none. A configure event under another key poisons that mint
   at index time. The secret is optional until an account is configured, and
@@ -45,7 +45,8 @@ are right.
   **Shipped:** `confidential`, `confidential_undecrypted`, `confidential_raw`, `not_before`
   and `wait_started_at` for confidential rows waiting on a verified balance, and
   `confidential_park_label`, plus the tables `rebalance_requests`, `confidential_sender_state`,
-  `confidential_operator_attempts` and `confidential_mint_state`.
+  `confidential_operator_attempts`, `confidential_mint_state` and `confidential_foreign_mints`
+  (foreign-key configures seen, read at boot).
 - **Scope:** the escrow indexer records observed releases with the decrypted amount.
   **Shipped:** the observed release is written even when the mint is poisoned or the amount does
   not decrypt (amount NULL), so the remint double-pay guard always sees it.
@@ -58,7 +59,7 @@ are right.
   apart. When they differ, a deposit raced an apply and the copy is known stale: the gap between
   the copy and the ciphertext is the raced deposits, which reconciliation decrypts in the same
   bounded search as pending and counts exactly. Only when that gap does not decrypt is the mint
-  *lagging* (held, alert only) until the withdraw sender repairs the copy. When the counters
+  *lagging* (held, and a dark tick while it lasts) until the withdraw sender repairs the copy. When the counters
   match, the copy is really wrong: a dark tick, three in a row halt. A pending high part beyond the
   bounded search is also lagging. Held mints are never counted as zero.
 - **Scope:** pending "stays small because the operator applies it regularly".
@@ -109,18 +110,20 @@ are right.
   holds a sent one in the sender.
 - **Scope:** "transfer-hook mints: supported, for deposits and releases".
   **Shipped with a limit:** Token-2022 calls the hook with `u64::MAX`; a hook that refuses it, or
-  whose extras cannot be resolved for it, parks `hook_unresolvable`, and the withdrawal settles
-  publicly. A release over 4,096 bytes or 64 accounts parks `confidential_tx_too_large`.
+  whose extras cannot be resolved for it, parks `hook_unresolvable`; the operator then releases
+  it publicly (remints on a confidential-only mint). A release over 4,096 bytes or 64 accounts parks `confidential_tx_too_large`.
 - **Scope:** the public-balance check on "confidential-capable" mints.
   **Shipped:** on confidential-*configured* mints (`public_balance_low`), only while public plus
-  verified confidential custody covers the mint's liabilities; otherwise, or when the
-  confidential part is held, the row parks `escrow_drained`. The public pre-flights
+  verified confidential custody covers the mint's liabilities. It parks `escrow_drained` only
+  when the counted custody (public alone under a foreign key) is proven below liabilities; a
+  held or unproven confidential part waits (`stale_aes`, `pending_too_large`, up to 30 min) or
+  parks `public_balance_low`. The public pre-flights
   `destination_refuses_credits` and `escrow_drained` skip confidential rows.
 
 ## Rebalancing
 
 - **Scope:** a human runs a rebalance CLI that signs `MoveToConfidential` and `MoveToPublic`.
-  **Shipped:** `indexer rebalance --mint M --to-public N | --to-confidential N --id ID` inserts a
+  **Shipped:** `indexer rebalance --mint M --to-public N | --to-confidential N --id ID --rpc-url URL` inserts a
   request row under the operator's id, unique in the table: a second request with the same id is
   refused whatever the first one's state, so a rerun moves the amount once. The withdraw sender
   executes it, journaled like a release. `--to-confidential` is refused only when the public

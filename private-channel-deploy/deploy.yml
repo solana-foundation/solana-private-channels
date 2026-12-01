@@ -678,9 +678,20 @@
           POSTGRES_GRAFANA_PASSWORD={{ postgres_grafana_password }}
           POSTGRES_INDEXER_PASSWORD={{ postgres_indexer_password }}
           GF_ADMIN_PASSWORD={{ grafana_admin_password }}
+          ESCROW_CONFIDENTIAL_KEYS={{ escrow_confidential_keys | default('') | trim }}
           __PC_END_ENV__
+      register: _env_check
+      failed_when: false
       changed_when: false
       no_log: true
+
+    # no_log hides the whole result, so show the check's FATAL lines, which name vars only.
+    - name: Refuse the render when the secrets check failed
+      when: _env_check is not skipped and _env_check.rc != 0
+      ansible.builtin.fail:
+        msg: >-
+          {{ _env_check.stderr_lines | default([]) | select('match', '^FATAL: ') | join(' ')
+             | default('check-required-env.sh exited ' ~ _env_check.rc ~ ' with no FATAL line', true) }}
 
     # The base compose file has bind mounts with relative `./` sources resolved
     # against the compose file's directory ({{ target_config_dir }}). When a

@@ -45,7 +45,8 @@ Y
   hk -n $NS wait --for=condition=complete job/pc-e2e-bench --timeout=900s >/dev/null 2>&1 || true
   hk -n $NS logs job/pc-e2e-bench >"$RUN/logs/$STEP-$label.log" 2>&1
   local tps p
-  tps="$(grep -iE 'tps|landed|dropped' "$RUN/logs/$STEP-$label.log" | tail -4 | tr '\n' ' ' | cut -c1-300)"
+  tps="$(sed 's/\x1b\[[0-9;]*m//g' "$RUN/logs/$STEP-$label.log" | grep 'Final summary' | tail -1 | sed 's/.*Final summary/Final summary/')"
+  [[ -n "$tps" ]] || die "bench $label printed no final summary (logs/$STEP-$label.log)"
   p="$(hk -n pc-monitoring exec prometheus-pc-kps-prometheus-0 -c prometheus -- wget -qO- "http://localhost:9090/api/v1/query?query=$(python3 -c 'import urllib.parse;print(urllib.parse.quote("histogram_quantile(0.5, sum by (le) (increase(private_channel_gateway_request_duration_seconds_bucket{method=\"sendTransaction\"}[2m]))) * 1000"))')" | jq -r '.data.result[0].value[1] // "n/a"')"
   say "bench $label: $tps; gateway sendTransaction p50 ms: $p"
   finding "Step 28 bench ($label, localnet test VM, not comparable with the devnet baseline 4737.8 TPS): $tps p50 ms $p"

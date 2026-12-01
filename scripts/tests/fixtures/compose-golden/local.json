@@ -723,6 +723,9 @@
         "private-channel-network": null
       },
       "restart": "unless-stopped",
+      "tmpfs": [
+        "/var/lib/postgresql/data"
+      ],
       "volumes": [
         {
           "type": "volume",
@@ -776,6 +779,9 @@
         "private-channel-network": null
       },
       "restart": "unless-stopped",
+      "tmpfs": [
+        "/var/lib/postgresql/data"
+      ],
       "volumes": [
         {
           "type": "volume",
@@ -1154,6 +1160,8 @@
         "PRIVATE_CHANNEL_JSON_LOGS": "false",
         "PRIVATE_CHANNEL_LOG_LEVEL": "info",
         "PRIVATE_CHANNEL_MAX_CONNECTIONS": "100000",
+        "PRIVATE_CHANNEL_METRICS": "false",
+        "PRIVATE_CHANNEL_METRICS_PORT": "9090",
         "PRIVATE_CHANNEL_MODE": "read",
         "PRIVATE_CHANNEL_PERMANENT_DELEGATE": "",
         "PRIVATE_CHANNEL_PG_MAX_CONNECTIONS": "32",

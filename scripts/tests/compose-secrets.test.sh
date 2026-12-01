@@ -99,16 +99,20 @@ PY
 }
 
 # Per backend, the withdraw operator gets exactly that backend's OPERATOR_* vars.
+# shellcheck disable=SC2034 # read via ${!keys}
 SIGNER_KEYS_memory="PRIVATE_KEY"
+# shellcheck disable=SC2034 # read via ${!keys}
 SIGNER_KEYS_vault="VAULT_ADDR VAULT_TOKEN VAULT_KEY_NAME VAULT_PUBKEY"
+# shellcheck disable=SC2034 # read via ${!keys}
 SIGNER_KEYS_turnkey="TURNKEY_API_PUBLIC_KEY TURNKEY_API_PRIVATE_KEY TURNKEY_ORGANIZATION_ID TURNKEY_PRIVATE_KEY_ID TURNKEY_PUBKEY"
+# shellcheck disable=SC2034 # read via ${!keys}
 SIGNER_KEYS_privy="PRIVY_APP_ID PRIVY_APP_SECRET PRIVY_WALLET_ID"
 for backend in memory vault turnkey privy; do
-  vars=(-e admin_signer=$backend -e operator_signer=$backend)
+  vars=(-e "admin_signer=$backend" -e "operator_signer=$backend")
   for role in admin operator; do
-    vars+=(-e ${role}_vault_addr=https://vault.invalid -e ${role}_vault_key_name=k -e ${role}_pubkey=$ADMIN_PUB
-      -e ${role}_turnkey_api_public_key=pk -e ${role}_turnkey_organization_id=org -e ${role}_turnkey_private_key_id=kid
-      -e ${role}_privy_app_id=app -e ${role}_privy_wallet_id=wal)
+    vars+=(-e "${role}_vault_addr=https://vault.invalid" -e "${role}_vault_key_name=k" -e "${role}_pubkey=$ADMIN_PUB"
+      -e "${role}_turnkey_api_public_key=pk" -e "${role}_turnkey_organization_id=org" -e "${role}_turnkey_private_key_id=kid"
+      -e "${role}_privy_app_id=app" -e "${role}_privy_wallet_id=wal")
   done
   render_setup "devnet-$backend" devnet "${vars[@]}" || continue
   check_setup "devnet-$backend"
@@ -118,7 +122,7 @@ for backend in memory vault turnkey privy; do
   got="$(jq -r '.services["operator-private-channel"].environment | to_entries[] | select(.value != "" and .value != null) | .key | select(test("^OPERATOR_(PRIVATE_KEY|VAULT_|TURNKEY_|PRIVY_)"))' \
     "$TMP/devnet-$backend/config.json" | sed 's/_FILE$//' | sort -u | tr '\n' ' ')"
   [[ "$want" == "$got" ]] || fail "devnet-$backend: withdraw operator OPERATOR_* '$got' != '$want'"
-  [[ "$(jq -r '.services["operator-private-channel"].environment.OPERATOR_SIGNER' "$TMP/devnet-$backend/config.json")" == $backend ]] \
+  [[ "$(jq -r '.services["operator-private-channel"].environment.OPERATOR_SIGNER' "$TMP/devnet-$backend/config.json")" == "$backend" ]] \
     || fail "devnet-$backend: OPERATOR_SIGNER is not $backend"
 done
 render_setup localnet localnet && check_setup localnet

@@ -49,7 +49,8 @@ containers on exit.
 Commands and results of a 60 s run per flow, for comparing a new run against.
 Measured on commit `effd1fb3` (2026-10-23) on one 16 vCPU / 62 GB VM running the
 whole stack, the bench and `solana-test-validator` (services on cores 0-11, bench
-on 12-15). Results on other commits or hardware will differ.
+on 12-15). The transfer row was re-measured on 2026-11-28 with three 60 s runs
+(4.2-4.4k TPS). Results on other commits or hardware will differ.
 
 ```bash
 ./bench-tps/scripts/run.sh                                            # transfer
@@ -59,12 +60,12 @@ on 12-15). Results on other commits or hardware will differ.
 
 | Flow | Result |
 |------|--------|
-| `transfer` | ~5.4k TPS |
+| `transfer` | ~4.3k TPS (a 30 s run at the same flags reaches ~5.4-5.8k) |
 | `deposit` | ~1.1k/s landed on Solana; ~200-270 mints/s end to end |
 | `withdraw` | ~640 burns/s; ~2.35 releases/s end to end |
 
-- Transfer drops to ~2.9k TPS on runs of 3 minutes or more, once the
-  address-index writer saturates.
+- Transfer falls as the run gets longer, once the address-index writer
+  saturates: ~4.3k TPS at 60 s and ~2.9k TPS on runs of 3 minutes or more.
 - Withdraw needs its flags: at the defaults (16 threads, no sleep) the node is
   overloaded and burns fall to ~360/s. Releases stay at ~2.35/s either way, one
   per Solana slot.

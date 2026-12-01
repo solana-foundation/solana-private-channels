@@ -143,6 +143,8 @@ kubectl -n pc-monitoring port-forward svc/pc-kps-grafana 3001:80        # http:/
 kubectl -n pc-monitoring port-forward svc/pc-kps-prometheus 9090:9090
 ```
 
+On k3s the filesystem panels of the containers dashboard stay empty: kubelet's cAdvisor on containerd exports no per-container `container_fs_*` series. Disk use is on the Host (node_exporter) dashboard.
+
 ## Troubleshooting
 
 | # | Symptom | Fix |

@@ -13,7 +13,7 @@
 #   6.  Build Solana programs (.so files) if missing or --rebuild was passed.
 #   7.  Build Docker service images if missing or --rebuild was passed.
 #   8.  Optionally wipe data volumes (--clean) to start from a clean state.
-#   9.  Fix WAL archive volume permissions that Docker creates as root.
+#   9.  (none) the postgres services chown their WAL archive volume at start.
 #   10. Start all Docker Compose services except the workers, which start in step 12
 #       once the escrow instance exists.
 #   11. Pin all private_channel containers to the service CPU set.
@@ -411,24 +411,6 @@ if [ "${CLEAN}" -eq 1 ]; then
     "${COMPOSE[@]}" down -v 2>/dev/null || true
     echo "Data volumes removed."
 fi
-
-# ---------------------------------------------------------------------------
-# Step 9 — Fix WAL archive volume permissions
-#
-# Docker creates named volumes owned by root.  The postgres containers run as
-# the "postgres" user (uid 70 on Alpine), which cannot write to a root-owned
-# directory.  We fix ownership by running a one-off alpine container that
-# mounts each volume and chowns it before the postgres containers start.
-#
-# If a volume does not yet exist (first run after --clean) the chown still
-# succeeds because Docker auto-creates the volume when the container starts.
-# ---------------------------------------------------------------------------
-for vol in postgres-indexer-wal-archive postgres-primary-wal-archive; do
-    docker run --rm -v "${vol}:/vol" postgres:16-alpine \
-        chown postgres:postgres /vol 2>/dev/null \
-        && echo "Fixed permissions on volume ${vol}" \
-        || echo "WARNING: could not fix permissions on ${vol} (may not exist yet)"
-done
 
 # ---------------------------------------------------------------------------
 # Step 10 — Start all services

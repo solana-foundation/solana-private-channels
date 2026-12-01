@@ -106,7 +106,7 @@ step3() {
   check "files are root 0444" test -z "$(find "$s" -mindepth 2 -type f \( ! -perm 0444 -o ! -user root \))"
   check "a non-root user cannot read a secret" bash -c "! sudo -u nobody cat '$s/auth/JWT_SIGNING_KEY' 2>/dev/null"
   check "the gateway has no JWT signing key" test ! -e "$s/gateway/JWT_SIGNING_KEY"
-  check "~/.docker/config.json unchanged" bash -c \
+  check '$HOME/.docker/config.json unchanged' bash -c \
     "[[ \"\$(sha256sum '$HOME/.docker/config.json' 2>/dev/null)\" == \"\$(cat '$E2E_WORK/docker-config.sha')\" ]]"
   check "no throwaway docker config left" test -z "$(find "${TMPDIR:-/tmp}" -maxdepth 2 -name '*.pc-docker' 2>/dev/null)"
 }

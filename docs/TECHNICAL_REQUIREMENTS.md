@@ -48,13 +48,13 @@ and ~30 MB RAM, and are not material to sizing.*
 
 Storage has two independent drivers.
 
-**1. Working state, token accounts.** ~170 bytes per token account (a Token-2022 ATA with `ImmutableOwner`); each mint is 202 bytes.
+**1. Working state, token accounts.** ~370 bytes of disk per token account: a 170-byte Token-2022 ATA with `ImmutableOwner`, plus the stored account fields, key and row overhead. Each mint is 202 bytes of account data.
 
 | Token accounts | Disk |
 |---|---|
-| 100k | 17 MB |
-| 1M | 170 MB |
-| 10M | 1.7 GB |
+| 100k | 37 MB |
+| 1M | 370 MB |
+| 10M | 3.7 GB |
 
 **2. Block + transaction history.** Linear in TPS × retention.
 

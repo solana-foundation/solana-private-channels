@@ -61,6 +61,10 @@ if [[ -f "$env_file" ]] && grep -q "^${key}=" "$env_file"; then
 else
   if [[ -f "$env_file" ]]; then
     cat -- "$env_file" > "$tmp_file"
+    # A file without a final newline would glue the new line onto its last value.
+    if [[ -s "$tmp_file" && -n "$(tail -c 1 -- "$tmp_file")" ]]; then
+      printf '\n' >> "$tmp_file"
+    fi
   fi
   printf '%s\n' "$line" >> "$tmp_file"
 fi

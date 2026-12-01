@@ -3,8 +3,8 @@
 This runbook covers the **runtime reconciliation halt** in the escrow operator.
 Unlike the alert-only behavior of the past, a **proven** insolvency now fails
 closed: it sets a durable DB flag that freezes **both** operators' fetchers
-(deposits and withdrawals), quarantines active withdrawals, forces the escrow
-operator's `/health` to 503, and posts a webhook.
+(deposits and withdrawals), quarantines active withdrawals, forces both
+operators' `/health` to 503, and posts a webhook.
 
 A halt is deliberate: it trades liveness for integrity. It only fires when one of
 two per-mint invariants (below) breaches for three consecutive finalized-read
@@ -109,8 +109,8 @@ tick instead of an old one. Custody reads send Solana's newest block as
 rather than failed. This needs the
 channel write node's clock and the operator's clock to agree to well within
 120 s (run NTP on both). Both checks use the same small bps cushion of
-custody; startup applies the same formula on top of `mismatch_threshold_raw`,
-defaulting to 0 so a boot tolerates nothing it is not configured to.
+custody; startup uses the larger of `mismatch_threshold_raw` and the same bps
+cushion, defaulting to 0 so a boot tolerates nothing it is not configured to.
 
 When either check breaches for three consecutive ticks, the operator **halts**:
 
@@ -121,13 +121,14 @@ When either check breaches for three consecutive ticks, the operator **halts**:
    is proven either way.
 3. Sets the durable `reconciliation_halt` flag (reason recorded). A failed write
    is retried every 5 s while this process runs. A restart drops the retry: the
-   operator writes the flag again only after re-confirming the shortfall over
-   three ticks (about 10 minutes at the default interval). Until it lands, the
-   withdraw operator keeps releasing: stop it by hand.
+   restarted escrow operator boots with its fence closed, re-confirms the breach
+   over three new ticks and writes the flag again. A restarted escrow indexer
+   refuses to boot on the shortfall. While the flag is unset the withdraw operator
+   keeps releasing: stop it by hand.
 4. Quarantines every active (`pending`/`processing`/`parked`) withdrawal to
    `manual_review`.
-5. Posts the halt webhook. This webhook is the only alert - there is no separate
-   sensitive alert layer; the alert fires together with the halt.
+5. Posts the halt webhook. The Grafana `solvency fence tripped` alert also fires
+   on the confirmed breach, together with the halt.
 
 ### Solvency fence (escrow operator)
 
@@ -143,12 +144,17 @@ while the fence is closed the check is probed again every 15 s between the
 configured ticks, so a healthy boot waits seconds (up to about 30 s per tick while
 the escrow indexer's checkpoint lags the custody slot) and one failed first tick
 costs a probe, not a whole interval. A probe can open the fence but counts for
-nothing else: it never advances a breach or dark streak, never halts and never
-pages, and it is skipped whenever one more tick could cross a threshold, so every
-halt and alert still comes from a tick on the configured cadence.
+nothing else: it never advances a breach or dark streak, never halts and pages no
+reconciliation alert (an orphan-deposit webhook can still post), and it is skipped
+whenever one more tick could cross a threshold, so every halt and reconciliation
+alert still comes from a tick on the configured cadence.
 A confirmed breach **trips** the fence before the flag write is attempted,
 so a failing write cannot leave this process minting; a tripped fence never
-reopens until the process restarts. A builder refused by the fence is counted as
+reopens until the process restarts. The third dark tick in a row (see
+Inputs-dark halt) **closes** an open fence before the outage flag write is
+attempted; a closed fence is the boot state again, so the next clean tick reopens
+it. While inputs are dark for three ticks no probe runs, so after the inputs
+return the fence waits for the next configured tick, at most one interval. A builder refused by the fence is counted as
 `private_channel_operator_transaction_errors_total{error_reason="solvency_fence_closed"}`
 and its row goes back to `pending` without using a requeue attempt. The fence is
 checked once more after the claim write, so a trip that lands mid-claim still
@@ -156,7 +162,9 @@ stops the send; that row keeps its persisted, never-broadcast signature in
 `processing` and recovery settles it. The state is
 exported as `private_channel_operator_solvency_fence_state` (0 closed, 1 open,
 2 tripped). A closed fence counts as progress for `/health` for the first three
-ticks only; after that, with deposits waiting, `/health` reports the stall. The
+ticks only; after that, with deposits waiting, `/health` reports the stall. While an
+outage flag write keeps failing `/health` stays green until the closed fence has
+outlived those three ticks with a backlog. The
 withdraw operator runs no reconciliation, so its fence is always open and the
 durable flag stays its only gate; while an insolvency write keeps failing it keeps
 releasing, so treat a confirmed-breach page with the flag still unset as urgent and
@@ -187,7 +195,9 @@ still backfilling for nine ticks (about 45 minutes at the default 5 minute
 interval). Restore the input first. Clearing
 the flag while the input is still unreadable halts again on the next tick. If the
 flag write itself fails, the operator retries it within the tick and again on
-later ticks until it lands. `/health` is only forced to 503 once the flag has
+later ticks until it lands. The escrow operator closes its solvency fence before
+the first write attempt, so a failing write cannot leave it minting; the withdraw
+operator reads only the flag, so it keeps releasing until the write lands. `/health` is only forced to 503 once the flag has
 landed, because that latch lasts until a restart; until then the webhook, the
 `input_dark_ticks` gauge and its alert are what page. An outage reason on
 `/health` is replaced by the insolvency reason if a breach later upgrades the
@@ -241,25 +251,30 @@ read as zero custody.
 | State | Metric | Counted as dark | What it means |
 |---|---|---|---|
 | counted | none | no | custody = public + pending + verified available |
-| stale_aes | `private_channel_reconciliation_confidential_lagging{reason="stale_aes"}` = 1 | no | AES copy stale after a deposit raced an apply and its gap to the ciphertext does not decrypt; the sender repairs it |
-| pending_too_large | `..._lagging{reason="pending_too_large"}` = 1 | no | unapplied pending is past the bounded search; the sender's next apply clears it |
-| poisoned | `..._lagging{reason="poisoned"}` = 1 | no | a confidential deposit could not be decrypted |
+| stale_aes | `private_channel_reconciliation_confidential_lagging{reason="stale_aes"}` = 1 | yes | AES copy stale after a deposit raced an apply and its gap to the ciphertext does not decrypt; the sender repairs it |
+| pending_too_large | `..._lagging{reason="pending_too_large"}` = 1 | yes | unapplied pending is past the bounded search; the sender's next apply clears it |
+| poisoned | `..._lagging{reason="poisoned"}` = 1 | yes | a confidential deposit could not be decrypted |
 | key_mismatch | `..._lagging{reason="key_mismatch"}` = 1 | no | the account's ElGamal key is not ours; still compared on its public balance |
 | mismatch | `private_channel_reconciliation_confidential_mismatch{mint}` = 1 | yes | AES copy does not open with matching counters, pending lo does not decrypt, the total overflows, or no key is loaded |
 
 Every held state also exports
 `private_channel_reconciliation_confidential_hold_age_seconds{mint,reason}`.
 
-A mismatch is an [inputs-dark](#inputs-dark-halt) tick with the reason
-`confidential custody not proven for ...`; three in a row halt as an outage. The
-held states are alert only, so a racing deposit or a failure contained to one mint
-never halts the others. While a mint is held its value is unchecked, so treat a
-hold-age alert as urgent. A `key_mismatch` mint is the exception: no confidential
-deposit is ever credited under a foreign key, so its custody is its public balance and
-it is compared, and can halt, like any mint. Startup and manual runs use the same rules: a
-held mint is left out of the comparison (a `key_mismatch` mint is compared on its public
-balance and not reported as held), a mismatch stops the run, and a manual
-`indexer reconcile` exits non-zero naming every held mint and its reason.
+A mismatch, `stale_aes`, `pending_too_large` and `poisoned` are each an
+[inputs-dark](#inputs-dark-halt) tick with the reason
+`confidential custody not proven for ...` naming the mint and its state; three in a
+row halt as an outage, and on the third the escrow operator's solvency fence closes.
+The mint's custody is unknown while it is held, so the fence cannot open on it. A
+racing deposit clears in seconds, well inside one tick, so ordinary lag never halts.
+A `key_mismatch` mint is the exception: no confidential deposit is ever credited under
+a foreign key, so its custody is its public balance and it is compared, and can halt,
+like any mint. Startup and manual runs leave a held mint out of the comparison (a
+`key_mismatch` mint is compared on its public balance and not reported as held) and
+stop on a mismatch. Startup also refuses to boot on a `poisoned` mint, after the
+comparison, with `ConfidentialCustodyHeld`; a `stale_aes` or `pending_too_large` mint
+only warns there, because clearing it can need the deposits the live indexer has yet
+to index. A manual `indexer reconcile` exits non-zero naming every held mint and its
+reason.
 
 Deposits that could not be decrypted (each poisons its mint):
 
@@ -274,16 +289,24 @@ How each state ends. None of them is resolved by reconciliation itself.
 
 - **stale_aes**: should clear within seconds once the sender's repair lands. If it
   lasts, check `operator-private-channel` (the withdraw operator, whose sender runs every
-  apply and repair) is running and not halted, and look for
-  `confidential_aes_repair_deferred{mint}`; any later apply, release or
-  `MoveToPublic` also rewrites the copy.
+  apply and repair) is running and not insolvency-halted, and look for
+  `private_channel_operator_confidential_aes_repair_deferred{mint}`; any later apply, release or
+  `MoveToPublic` also rewrites the copy. The sender keeps applying and repairing under
+  an outage halt, so a hold that raised one clears itself; then clear the flag as for
+  any outage. A hold that lasts three ticks means the sender cannot touch the mint:
+  its withdrawals are blocked (unblock it), or its escrow account is frozen (thaw it).
 - **pending_too_large**: the sender applies pending once it reaches 2^47 base
-  units. If it lasts, check `operator-private-channel` is running, not halted, and the
-  mint is not blocked.
-- **poisoned**: the key that encrypted these rows is not the loaded one. Set
-  `ESCROW_CONFIDENTIAL_KEYS` to the instance's keys, stop every indexer and operator on the database,
-  run `indexer confidential-recover --mint <mint>`, then restart. The mint is
-  counted again once no deposit is flagged `confidential_undecrypted`.
+  units, also under an outage halt. If it lasts, check `operator-private-channel` is
+  running and not insolvency-halted. A hold that lasts three ticks means the mint's
+  withdrawals are blocked (unblock it), its escrow account is frozen (thaw it), or the
+  escrow indexer has not yet indexed the deposits the sender needs to open the pending
+  balance (let it catch up). Once the hold clears, clear the outage flag.
+- **poisoned**: the key that encrypted these rows is not the loaded one. The mint
+  halts as an outage on the third tick, and the escrow indexer refuses to boot on it.
+  Set `ESCROW_CONFIDENTIAL_KEYS` to the instance's keys, stop every indexer and operator
+  on the database, run `indexer confidential-recover --mint <mint>`, then restart and
+  clear the halt flag. The mint is counted again once no deposit is flagged
+  `confidential_undecrypted`.
 - **key_mismatch**: the escrow account was configured with another key. Load the
   right key; if it is lost the confidential custody of this mint is stuck for good,
   so escalate. Its public side stays reconciled meanwhile. If confidential deposits of
@@ -320,7 +343,8 @@ supply above custody.
 
 - Deposits stop minting and withdrawals stop releasing across both operators.
   Remints of failed withdrawals continue.
-- The escrow operator's `/health` returns 503 with `"reason":"forced"`.
+- Both operators' `/health` return 503 with `"reason":"forced"` (the withdraw
+  operator's fetcher latches it on reading the flag).
 - Logs carry `RECONCILIATION HALT tripped; freezing both pipelines` with the
   reason: `short of supply by` (supply check) or `short of ledger liabilities`
   (liability check), plus the mint, gap, tolerance and tick count.
@@ -424,7 +448,7 @@ the halt reason:
    For a liability halt, custody below `deposits - released` means tokens left
    escrow without a recorded release. Only `ReleaseFunds` is indexed as an
    outflow, so check the escrow token accounts' history for other movements: a
-   permanent-delegate transfer (`mints.has_permanent_delegate`) or a Token-2022
+   permanent-delegate transfer (the mint's `AllowedMint` extensions name a permanent delegate) or a Token-2022
    fee effect is a real custody loss to the escrow even if the issuer calls it
    legitimate, and must be resolved before clearing. A liability gap that
    disappears once the escrow indexer catches up was lag, not a drain.
@@ -468,7 +492,8 @@ unfinished resync (see above):
 UPDATE reconciliation_halt SET halted = FALSE, halted_at = NOW() WHERE id = TRUE;
 ```
 
-The withdraw operator's fetcher resumes on its next poll (no restart required).
+The withdraw operator's fetcher resumes on its next poll, but its `/health`
+latch stays 503 until it restarts: restart it (or let the supervisor cycle it).
 The escrow operator resumes on its next poll if its fence is open, and on its
 next clean reconciliation tick if its fence is still closed (it booted under the
 halt, or saw dark inputs). If its fence tripped in process (it confirmed the breach

@@ -167,7 +167,7 @@ cargo run --bin confidential_keygen -- ./keypairs/escrow-confidential.json
 cargo run --bin confidential_verify -- <COPY> '<ESCROW_CONFIDENTIAL_PUBKEY=... line>'
 # Put a restored copy's content, single-quoted, in .env as ESCROW_CONFIDENTIAL_KEYS, and the
 # ESCROW_CONFIDENTIAL_PUBKEY=... line it prints as is, then restart indexer-solana
-# and both operators. Then, with the mint's deposits blocked:
+# and both operators. Then, with the mint allowed (allow_mint) and its deposits blocked:
 cargo run --bin configure_confidential -- \
   https://api.devnet.solana.com \
   ./keypairs/escrow-admin.json \

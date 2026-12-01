@@ -20,7 +20,7 @@ maps to a specific sender-side site:
 | `Mint initialization failed` | `sender/transaction.rs` | Log-only marker, **no webhook**: this message is only built on the defensive `MintNotInitialized`-without-`transaction_id` branch, and with no id there is no row to write a status to. A failing just-in-time `InitializeMint` no longer lands here at all: transient init failures (RPC outage, send error, unconfirmable init) re-arm the deposit to `pending` under the requeue cap instead, and only the recovery worker may escalate one. The *post-JIT* mint failure case (mint exists but unusable) is in [`deposit_manual_review.md`](deposit_manual_review.md) § Path D; the cap-exhausted case is § Path G. |
 | `Unexpected mint error` | `sender/transaction.rs` | `MintNotInitialized` confirmation result on a non-Mint tx (defensive; should never fire). |
 | `Confirmation failed - transaction status unknown, unsafe to retry` | `sender/transaction.rs` | RPC polling timed out for a non-idempotent send; mint may or may not have landed. |
-| free-form (often a program-error debug repr) | `sender/transaction.rs` | On-chain program error during confirmation (e.g. paused mint, bad mint authority — `OwnerMismatch` from SPL Token's `mint_to`) or RPC confirmation error. **The most common rotated-admin-key case lands here, not in `manual_review`** — `OwnerMismatch` is `Custom(3)`, which is not in the JIT-trigger classifier's allow-list. |
+| free-form (the runtime error, e.g. `InstructionError(4, Custom(17))`) | `sender/transaction.rs` | On-chain program error during confirmation or RPC confirmation error. The first number is the failing instruction of the mint transaction, the `Custom` code a Token-2022 error: `4` is `OwnerMismatch` (bad mint authority), `17` is `AccountFrozen` (the recipient's channel account is frozen; thaw it before re-driving the deposit). **The most common rotated-admin-key case lands here, not in `manual_review`**: `OwnerMismatch` is not in the JIT-trigger classifier's allow-list. |
 
 ## Recovery
 
@@ -109,7 +109,7 @@ structural mint problem (wrong authority, corrupt data).
 
 ## Not an alert - `deposit_ownership_lost` metric
 
-`OPERATOR_TRANSACTION_ERRORS{error_reason="deposit_ownership_lost"}` is
+`private_channel_operator_transaction_errors_total{error_reason="deposit_ownership_lost"}` is
 **informational, not an incident**. It counts a deposit mint whose sender
 lost ownership of its row before broadcast: while the built mint was queued,
 the recovery worker demoted the row (or a re-fetch re-locked it), so the
@@ -132,13 +132,13 @@ A claim the escrow operator's in-process solvency fence refuses (before its firs
 reconciliation tick, or after it confirmed a breach) is counted as
 `error_reason="solvency_fence_closed"` and is put back to `pending` the same way.
 
-`OPERATOR_TRANSACTION_ERRORS{error_reason="jit_missing_claim_lease"}` is a
+`private_channel_operator_transaction_errors_total{error_reason="jit_missing_claim_lease"}` is a
 defensive counter that should never fire: a JIT re-fire arrived without the
 ownership epoch its first claim stored. The re-fire is dropped without
 broadcast and the row stays Processing for recovery. A sustained rate is a
 code bug, not an operational condition.
 
-`OPERATOR_TRANSACTION_ERRORS{error_reason="mint_jit_transient"}` counts a
+`private_channel_operator_transaction_errors_total{error_reason="mint_jit_transient"}` counts a
 deposit whose just-in-time `InitializeMint` could not be completed on this
 attempt (channel RPC blip, mint metadata lookup failure, unconfirmable init).
 The deposit's own `mint_to` did reach the chain and failed there saying the mint
@@ -151,7 +151,7 @@ escrow operator: that means a deposit spent all three requeues without the mint
 landing and is now waiting on the recovery sweep to quarantine it, which
 surfaces as [`deposit_manual_review.md`](deposit_manual_review.md) § Path G.
 
-`OPERATOR_TRANSACTION_ERRORS{error_reason="mint_jit_requeue_raced"}` is
+`private_channel_operator_transaction_errors_total{error_reason="mint_jit_requeue_raced"}` is
 informational: the JIT requeue found the row no longer `processing`, so recovery
 or another writer already owns it. Nothing is written and no action is needed.
 

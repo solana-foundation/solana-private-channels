@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     fn make_sender_state_with_role(mock: MockStorage, role: ProgramType) -> SenderState {
-        sender_state_with_storage_and_role("http://localhost:8899", mock, role)
+        sender_state_with_storage_and_role("http://127.0.0.1:1", mock, role)
     }
 
     /// Build a minimal DbTransaction representing a PendingRemint row.
@@ -2131,7 +2131,7 @@ mod tests {
         PrivateChannelIndexerConfig {
             program_type: ProgramType::Escrow,
             storage_type: StorageType::Postgres,
-            rpc_url: "http://localhost:8899".to_string(),
+            rpc_url: "http://127.0.0.1:1".to_string(),
             fallback_rpc_url: None,
             source_rpc_url: None,
             postgres: PostgresConfig {

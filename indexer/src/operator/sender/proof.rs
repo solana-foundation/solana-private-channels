@@ -628,13 +628,13 @@ mod tests {
 
     #[tokio::test]
     async fn rotation_returns_none_when_no_pending() {
-        let mut state = sender_state("http://localhost:8899");
+        let mut state = sender_state("http://127.0.0.1:1");
         assert!(take_pending_rotation_if_ready(&mut state).await.is_none());
     }
 
     #[tokio::test]
     async fn rotation_returns_builder_when_no_inflight() {
-        let mut state = sender_state("http://localhost:8899");
+        let mut state = sender_state("http://127.0.0.1:1");
         state.pending_rotation = Some(rotation_builder());
 
         assert!(take_pending_rotation_if_ready(&mut state).await.is_some());
@@ -645,7 +645,7 @@ mod tests {
     /// is still in flight; that nonce would become replayable.
     #[tokio::test]
     async fn rotation_blocked_by_inflight_withdrawal() {
-        let mut state = sender_state("http://localhost:8899");
+        let mut state = sender_state("http://127.0.0.1:1");
         state.pending_rotation = Some(rotation_builder());
         state.in_flight_withdrawals.insert(0);
 
@@ -655,7 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotation_ready_after_inflight_cleared() {
-        let mut state = sender_state("http://localhost:8899");
+        let mut state = sender_state("http://127.0.0.1:1");
         state.pending_rotation = Some(rotation_builder());
         state.in_flight_withdrawals.insert(0);
         state.in_flight_withdrawals.remove(&0);
@@ -772,7 +772,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_gate_skips_the_chain_read_when_nothing_is_owed() {
-        let mut state = send_gate_state("http://localhost:8899", &[]);
+        let mut state = send_gate_state("http://127.0.0.1:1", &[]);
 
         assert!(take_pending_rotation_if_ready(&mut state).await.is_some());
     }
@@ -1575,7 +1575,7 @@ mod tests {
     /// otherwise a queued rotation never fires.
     #[test]
     fn cleanup_clears_inflight_and_caches() {
-        let mut state = sender_state("http://localhost:8899");
+        let mut state = sender_state("http://127.0.0.1:1");
         state.in_flight_withdrawals.insert(5);
         state.retry_counts.insert(5, 2);
         state.remint_cache.insert(5, make_test_remint_info(1, "t"));
@@ -1589,7 +1589,7 @@ mod tests {
 
     #[test]
     fn cleanup_with_none_nonce_is_noop() {
-        let mut state = sender_state("http://localhost:8899");
+        let mut state = sender_state("http://127.0.0.1:1");
         state.in_flight_withdrawals.insert(5);
 
         cleanup_failed_transaction(&mut state, None);
@@ -2014,7 +2014,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_release_funds_marks_nonce_in_flight() {
-        let mut state = sender_state("http://localhost:8899");
+        let mut state = sender_state("http://127.0.0.1:1");
         state.cached_generation = Some(0);
         let bwn = Box::new(ReleaseFundsBuilderWithNonce {
             builder: make_release_funds_builder(),
