@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.0] - 2026-12-02
+
+Devnet release: neither program is deployed on mainnet yet, so a mainnet deploy waits until both are.
 
 ### Breaking
 - The channel's only token program is Token-2022 (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`), the Mainnet `program@v11.1.0` build, embedded and hash-pinned. The legacy SPL Token program is removed from the channel. Mainnet is unchanged: the escrow still takes SPL Token and Token-2022 mints

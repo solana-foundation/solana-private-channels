@@ -9,7 +9,7 @@
 image_registry: ghcr.io/<owner>
 
 # image_tag — the docker tag to pull. Bump per deploy.
-image_tag: v0.1.0
+image_tag: v1.0.0
 
 # === Network the deployed stack talks to ===================================
 
