@@ -513,7 +513,7 @@
     "name": "privateChannelWithdrawProgram",
     "pdas": [],
     "publicKey": "J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi",
-    "version": "0.1.0"
+    "version": "1.0.0"
   },
   "standard": "codama",
   "version": "1.0.0"

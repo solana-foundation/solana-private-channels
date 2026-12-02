@@ -106,14 +106,14 @@ The deploy pulls images from GHCR. Build + push them once from the control node,
 2. **Set the Personal Access Token (PAT) in `secrets.yml`:**
    - `ghcr_user`: GitHub username
    - `ghcr_token`: the deploy (read-only) PAT from step 1.
-3. **Build and push from the control node.** Set `image_registry` and `image_tag` in [`vars/dev.yml`](./vars/dev.yml) (e.g. `image_registry: ghcr.io/<your-github-username-lowercase>`, `image_tag: v0.1.0`), then run the snippet below from inside the `private-channel-deploy/` directory.
+3. **Build and push from the control node.** Set `image_registry` and `image_tag` in [`vars/dev.yml`](./vars/dev.yml) (e.g. `image_registry: ghcr.io/<your-github-username-lowercase>`, `image_tag: v1.0.0`), then run the snippet below from inside the `private-channel-deploy/` directory.
 
    ```bash
    export GHCR_USER=<your-github-username>
    export GHCR_TOKEN=<your-push-pat-from-step-1>
    OWNER=$(echo "$GHCR_USER" | tr '[:upper:]' '[:lower:]')   # GHCR namespace must be lowercase
    echo "$OWNER"           # sanity-check it's all lowercase
-   TAG=v0.1.0              # must match image_tag in vars/dev.yml
+   TAG=v1.0.0              # must match image_tag in vars/dev.yml
 
    # Load pinned tool versions (SOLANA_VERSION, PNPM_VERSION, YELLOWSTONE_TAG, ...)
    # required as --build-arg by the Dockerfiles.

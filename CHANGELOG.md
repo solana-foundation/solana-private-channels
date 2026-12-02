@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.0] - 2026-12-02
+
+Devnet release: neither program is deployed on mainnet yet, so a mainnet deploy waits until both are.
 
 ### Breaking
 - The channel's only token program is Token-2022 (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`), the Mainnet `program@v11.1.0` build, embedded and hash-pinned. The legacy SPL Token program is removed from the channel. Mainnet is unchanged: the escrow still takes SPL Token and Token-2022 mints
@@ -60,6 +62,7 @@
 - The indexer logs its RPC URL as scheme, host and port only, and RPC transport errors (indexer, both operators) and webhook delivery errors (node) no longer include the URL, so a provider API key or webhook token never reaches a log
 
 ### Deploy, compose and scripts
+- New deploy target: single-host k3s (`ansible-playbook k3s.yml -l <env>`), from the same inventory, vars and secrets as the compose deploy, which is unchanged. Helm charts `charts/private-channel` (the app) and `charts/pc-db` (CloudNativePG ledger and indexer databases), plus `k3s-connect.yml`, `down-k3s.yml` and `teardown-k3s.yml`. The control node needs `helm`, `kubectl` and `crane` at exactly the versions pinned in `versions.env` (`private-channel-deploy/scripts/install-prereqs.sh --k3s` installs them). See [private-channel-deploy/K3S.md](private-channel-deploy/K3S.md) (#418)
 - New env vars: `PRIVATE_CHANNEL_PERMANENT_DELEGATE` (node, required), `PRIVATE_CHANNEL_COMPLIANCE_OWNER` (node, optional, must differ from the delegate) and `OPERATOR_PERMANENT_DELEGATE` (operators, required). Flags `--permanent-delegate` and `--compliance-owner`. Ansible vars `permanent_delegate` and `compliance_owner`
 - New `seize` command in `scripts/devnet`: moves a holder's channel balance into the compliance ATA in one transaction, thawing and re-freezing a frozen source
 - bench-tps creates its channel mints with `PRIVATE_CHANNEL_PERMANENT_DELEGATE`, which `run.sh` sets to its admin key
@@ -72,8 +75,9 @@
 - New scripts: `scripts/rotate-secret.sh` (file or Doppler, generated or `--value-stdin`, JWT stage and `--finish`), `scripts/doppler-import.sh`, and in `scripts/devnet` the `remove_operator` and `rotate_channel_admin` commands. Runbooks [docs/runbooks/secret_rotation.md](docs/runbooks/secret_rotation.md) and [docs/runbooks/key_rotation.md](docs/runbooks/key_rotation.md)
 - `private-channel-deploy/inventory.example.ini`, `vars/devnet.example.yml`, `vars/mainnet.example.yml`, `examples/doppler/secrets.template.json` and a "Choose your setup" matrix in its README
 - Ansible deploys render `PRIVATE_CHANNEL_METRICS=true`, so the node scrape targets and the float-funded creation alerts work; the read node now honours `PRIVATE_CHANNEL_METRICS` like the write node
-- `k3s-connect.yml` and `down-k3s.yml` refuse a `k3s_token_duration` above `k3s_token_duration_max_hours`, as `k3s.yml` already did
+- `k3s.yml`, `k3s-connect.yml` and `down-k3s.yml` refuse a `k3s_token_duration` above `k3s_token_duration_max_hours`
 - `install-prereqs.sh` fails when the running Docker daemon is older than the minimum (26)
+- `--transaction-expiration-ms` (`PRIVATE_CHANNEL_TRANSACTION_EXPIRATION_MS`) is still accepted, despite the 0.1.0 notes: when set it still overrides `--max-blockhashes` and logs a warning. Its removal moves to the next release; unset it and use `--max-blockhashes` now
 
 ### Docs and CI
 - ctutils bumped past RUSTSEC-2026-0385; it ships in core, indexer and auth (#406)

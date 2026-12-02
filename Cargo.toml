@@ -26,7 +26,7 @@ members = [
 
 resolver = "2"
 
-package.version = "0.1.0"
+package.version = "1.0.0"
 package.edition = "2021"
 
 [workspace.dependencies]
