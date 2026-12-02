@@ -46,7 +46,8 @@ hk -n $NS scale sts/indexer-private-channel --replicas=0 >>"$LOG"
 pf $NS svc/write-node 18910:8900
 pf $NS svc/read-node 18901:8901
 slot() { ctl "curl -s -H 'content-type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSlot\"}' http://127.0.0.1:18901" | jq -r .result; }
-s0="$(slot)"
+# A failed read must reach the die below, not exit silently under set -e.
+s0="$(slot)" || true
 [[ "$s0" =~ ^[0-9]+$ ]] || die "no channel slot from the read node: $s0"
 ctl "cp /work/repo/scripts/e2e/k3s/chan_tx.py /tmp/chan_tx.py"
 for _ in $(seq 1 15); do ctl "python3 /tmp/chan_tx.py http://127.0.0.1:18910 http://127.0.0.1:18901 burn $(key user) $MINT $(cpub user) 1" >>"$LOG" 2>&1 || true; sleep 2; done
