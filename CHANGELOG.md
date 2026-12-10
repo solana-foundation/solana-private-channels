@@ -4,9 +4,11 @@
 
 ### Deploy, compose and scripts
 - Post-quantum SSH: every deploy, compose and k3s, limits the host's sshd to hybrid key exchanges (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) in `/etc/ssh/sshd_config.d/01-pc-kex.conf`, after checking that the control node shares one. `scripts/k3s-migrate-from-compose.sh` asks for the same. The host, the control node and the compose host of a migration need OpenSSH 8.5 or later
+- Outgoing TLS offers the post-quantum hybrid key exchange (`X25519MLKEM768`): the app image moves to Debian 13 (`rust:trixie`, `debian:trixie-slim`, OpenSSL 3.5), and the gateway and the Yellowstone client use rustls's aws-lc-rs provider instead of ring. `scripts/k3s-truncate.sh` defaults `PG_IMAGE` to `postgres:16-trixie`. The validator image stays on bookworm (localnet only)
 
 ### Upgrade notes
 - Post-quantum SSH: clients without a hybrid key exchange lose SSH access to deployed hosts. See [UPGRADING.md](UPGRADING.md#post-quantum-ssh)
+- A custom `PG_IMAGE` for `scripts/k3s-truncate.sh` must be Debian 13 based: the `admin` CLI it runs is now built against Debian 13's glibc and OpenSSL
 
 ## [1.0.0] - 2026-12-02
 

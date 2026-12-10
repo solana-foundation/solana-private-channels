@@ -537,7 +537,7 @@ mod tests {
         // installed exactly once per process. This unit module is the only
         // place that spins up gRPC clients in this crate, so installing in
         // each test is fine — subsequent calls are no-ops.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     fn block_meta_update(slot: u64) -> SubscribeUpdate {

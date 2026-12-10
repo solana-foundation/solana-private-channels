@@ -487,7 +487,8 @@ impl DataSource for YellowstoneSource {
         tx: InstructionSender,
         cancellation_token: CancellationToken,
     ) -> Result<tokio::task::JoinHandle<()>, DataSourceError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // aws-lc-rs offers the post-quantum hybrid key exchange (X25519MLKEM768); ring does not.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let program_id = self.program_type.to_pubkey();
         let commitment_level = CommitmentLevel::from_str_name(&self.commitment.to_uppercase())
