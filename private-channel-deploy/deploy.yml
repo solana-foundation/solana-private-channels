@@ -1440,6 +1440,7 @@
         src: "{{ repo_root }}/monitoring/blackbox.yml"
         dest: "{{ monitoring_dir }}/blackbox/blackbox.yml"
         mode: "0644"
+      register: _blackbox_cfg
 
     # Whole-tree copies replace what used to be per-file render tasks. This
     # is the merge point: the same provisioning/ + dashboards/ trees ship
@@ -1472,6 +1473,13 @@
       ansible.builtin.shell: "{{ mon_compose_cmd }} up -d --wait"
       changed_when: true
       register: _mon_up
+
+    # The exporter reads its config only at start, and the copy replaces the file with a
+    # new inode its single-file mount does not see, so a change needs a restart.
+    - name: Restart blackbox-exporter on a config change
+      when: _blackbox_cfg.changed
+      ansible.builtin.shell: "{{ mon_compose_cmd }} restart blackbox-exporter"
+      changed_when: true
 
     # Grafana applies GF_SECURITY_ADMIN_PASSWORD only when it first creates the
     # admin user, so on an existing grafana volume a rotated

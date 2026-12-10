@@ -133,3 +133,8 @@
           Enforcing hybrid SSH key exchange on {{ inventory_hostname }} failed at
           "{{ ansible_failed_task.name }}", so the drop-in was removed:
           {{ ansible_failed_result.msg | default('') }} {{ ansible_failed_result.stderr | default('') }}
+
+  # Ansible's shared connection was opened before the reload, possibly with a classic key
+  # exchange, and would carry the rest of this run (secret files included). Reconnect.
+  - name: Reconnect with the hybrid key exchange
+    ansible.builtin.meta: reset_connection

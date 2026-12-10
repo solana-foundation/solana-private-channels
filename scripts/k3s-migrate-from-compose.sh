@@ -10,10 +10,11 @@ ns="${K8S_NAMESPACE:-private-channel}"
 read -r -a ssh_opts <<<"${COMPOSE_SSH_OPTS:-}"
 # Both database dumps cross this link: post-quantum hybrid key exchange only, set first so
 # COMPOSE_SSH_OPTS cannot override it. An end older than OpenSSH 8.5 fails instead of
-# falling back to classic.
+# falling back to classic. ControlPath=none: a live shared connection would skip the key
+# exchange, so every call opens its own.
 kex="$(ssh -Q kex | grep -xE 'mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\.com)?' | paste -sd, -)" || true
 [[ -n "$kex" ]] || { echo "local ssh knows no post-quantum hybrid key exchange; it needs OpenSSH 8.5 or later" >&2; exit 1; }
-ssh_opts=(-o "KexAlgorithms=$kex" "${ssh_opts[@]}")
+ssh_opts=(-o ControlPath=none -o "KexAlgorithms=$kex" "${ssh_opts[@]}")
 # The services that write; Postgres stays up for the dump.
 writers="write-node read-node gateway auth indexer-solana indexer-private-channel operator-solana operator-private-channel streamer"
 
