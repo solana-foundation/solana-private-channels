@@ -88,6 +88,8 @@ signer_backend_vars:
 # gets no file and no KEY_FILE, so the base compose default applies.
 # The rendered .env keeps these keys present but empty.
 _pc_remote_rpc: "{{ network | default('localnet') != 'localnet' }}"
+# gateway and auth serve TLS on their public ports once tls_cert is set (secret_asserts pairs it with tls_key).
+_pc_public_scheme: "{{ 'https' if (tls_cert | default('') | trim | length > 0) else 'http' }}"
 _pc_indexer_db_url: "postgres://{{ postgres_indexer_user }}:{{ postgres_indexer_password }}@postgres-indexer:5432/{{ postgres_indexer_db }}"
 # The one secret each signer backend needs, as the env key suffix and its deploy var.
 _pc_signer_secret:
@@ -119,6 +121,8 @@ secret_files:
   - { key: JWT_PUBLIC_KEY_PREVIOUS, value: "{{ jwt_public_key_previous | default('', true) if (gateway_enforce_jwt | default(true) | bool) else '' }}" }
   - { key: AUTH_DATABASE_URL, value: "postgres://private_channel_gateway:{{ postgres_gateway_password }}@postgres-primary:5432/{{ postgres_db }}" }
   - { key: GATEWAY_WHITELIST_RPC_URL, value: "{{ gateway_whitelist_rpc_url | default('') }}" }
+  - { key: TLS_CERT, value: "{{ tls_cert | default('') | trim }}" }
+  - { key: TLS_KEY, value: "{{ tls_key | default('') | trim }}" }
   auth-migrate:
   - { key: AUTH_DATABASE_URL, value: "postgres://private_channel_auth_owner:{{ postgres_auth_owner_password }}@postgres-primary:5432/{{ postgres_db }}" }
   auth:
@@ -126,6 +130,8 @@ secret_files:
   - { key: JWT_SIGNING_KEY, value: "{{ jwt_signing_key if (gateway_enforce_jwt | default(true) | bool) else '' }}" }
   - { key: JWT_PUBLIC_KEY, value: "{{ jwt_public_key if (gateway_enforce_jwt | default(true) | bool) else '' }}" }
   - { key: JWT_PUBLIC_KEY_PREVIOUS, value: "{{ jwt_public_key_previous | default('', true) if (gateway_enforce_jwt | default(true) | bool) else '' }}" }
+  - { key: TLS_CERT, value: "{{ tls_cert | default('') | trim }}" }
+  - { key: TLS_KEY, value: "{{ tls_key | default('') | trim }}" }
   indexer-solana:
   - { key: DATABASE_URL, value: "{{ _pc_indexer_db_url }}" }
   - { key: COMMON_RPC_URL, value: "{{ rpc_url if (_pc_remote_rpc | bool) else '' }}" }

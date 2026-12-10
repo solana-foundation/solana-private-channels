@@ -13,6 +13,9 @@ spec:
     metadata:
       labels:
         {{- include "pc.labels" (dict "root" . "name" "blackbox-exporter") | nindent 8 }}
+      annotations:
+        {{- /* The deploy's hash of monitoring/blackbox.yml: the exporter reads it only at start, so a change rolls the pod. */}}
+        config-rev: {{ .Values.blackbox.configRev | default "none" | quote }}
     spec:
       {{- include "pc.podSecurity" . | nindent 6 }}
       containers:

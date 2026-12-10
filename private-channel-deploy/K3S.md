@@ -35,6 +35,7 @@ Versions are pinned in [`versions.env`](../versions.env): `K3S_VERSION`, `HELM_V
 - `ansible >= 2.16`
 - `helm`, `kubectl` and `crane` on `PATH`, at exactly the pinned versions
 - the `kubernetes.core` collection and the Python `kubernetes` package
+- OpenSSH 8.9 or later, or 8.5 to 8.8 with `KexAlgorithms +sntrup761x25519-sha512@openssh.com` in `~/.ssh/config`
 
 [`scripts/install-prereqs.sh --k3s`](./scripts/install-prereqs.sh) installs all of these on Ubuntu or Debian (amd64 or arm64), each checked against its published checksum. It is idempotent:
 
@@ -49,6 +50,7 @@ cd private-channel-deploy
 - At least 20 GB free under `/var/lib/rancher` (`k3s_min_free_gb`)
 - On localnet, `kernel.io_uring_disabled=0` (the validator needs io_uring)
 - No k3s newer than `K3S_VERSION` (k3s cannot downgrade; bump `versions.env` instead)
+- OpenSSH 8.5 or later. Bootstrap limits its sshd to post-quantum hybrid key exchanges; see [Post-quantum SSH](../UPGRADING.md#post-quantum-ssh)
 
 k3s itself is installed by bootstrap from the pinned release, checksum verified.
 
@@ -81,7 +83,7 @@ cd private-channel-deploy
 ansible-playbook k3s.yml -l devnet
 ```
 
-- gateway 8899 and auth 8903 are LoadBalancer Services published on the host by k3s ServiceLB, plain HTTP as today. Nothing else has a host port.
+- gateway 8899 and auth 8903 are LoadBalancer Services published on the host by k3s ServiceLB, https once `tls_cert` is set ([TLS](./README.md#tls)), plain HTTP otherwise. Nothing else has a host port.
 - The escrow instance a deploy used is recorded in the `pc-deploy-state` ConfigMap, so a later run without `escrow_instance_id` keeps it.
 - If a compose stack still holds 8899 and 8903, the deploy phase refuses; stop compose first (or see [migration](#compose-to-k3s-migration-dump-and-restore)).
 
@@ -132,6 +134,8 @@ k3s_backup_encryption: AES256      # AWS S3 only; leave "" on R2
 and the secrets `backup_s3_access_key_id`, `backup_s3_secret_access_key` in `secrets.yml` (Doppler `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY`). Preflight refuses `k3s_backup_enabled` without all three.
 
 The Barman Cloud plugin archives WAL continuously and takes a base backup every 6h (`k3s_backup_schedule`). Retention is `30d` on mainnet, `7d` elsewhere (`k3s_backup_retention`). Restore: [PITR on k3s](../docs/PITR.md#pitr-on-k3s-cloudnativepg).
+
+The plugin's connection to the bucket may use classic, not post-quantum, key exchange: an accepted risk. Keep `k3s_backup_encryption` set.
 
 ## Monitoring
 

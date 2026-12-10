@@ -10,7 +10,7 @@ ARG SOLANA_VERSION
 ARG PNPM_VERSION
 
 # Stage 1: Builder
-FROM --platform=linux/amd64 rust:bookworm AS builder
+FROM --platform=linux/amd64 rust:trixie AS builder
 ARG SOLANA_VERSION
 ARG PNPM_VERSION
 
@@ -174,7 +174,9 @@ RUN --mount=type=cache,target=/usr/src/private_channel/target,sharing=locked \
     && cp target/release/auth-admin /out/auth-admin
 
 # Stage 2: Runtime
-FROM --platform=linux/amd64 debian:bookworm-slim
+# Debian 13: its OpenSSL 3.5 offers the post-quantum hybrid key exchange (X25519MLKEM768)
+# on every outgoing reqwest call.
+FROM --platform=linux/amd64 debian:trixie-slim
 
 # Disable the base image's apt auto-clean so the cache mount below persists downloaded .debs.
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -188,7 +190,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && apt-get upgrade -y && apt-get install -y \
     ca-certificates \
     curl \
-    libssl3
+    libssl3t64
 
 # Create a non-root user to run the application
 RUN useradd -m -u 1000 -s /bin/bash private_channel

@@ -1,0 +1,140 @@
+---
+# Post-quantum SSH: sshd accepts only hybrid key exchanges, so a client that cannot do one is
+# refused instead of silently falling back to classic. Covers Ansible, the k3s tunnel, the
+# compose migration and people's own sessions. Host and user keys stay Ed25519.
+# Imported with become: the host steps run as root, the control-node steps as the deploying user.
+- name: Enforce hybrid SSH key exchange
+  # A -c local run (compose e2e, deploy tests) would rewrite the control node's own sshd.
+  when: ansible_connection | default('ssh') != 'local'
+  vars:
+    _ssh_kex_file: /etc/ssh/sshd_config.d/01-pc-kex.conf
+    _ssh_kex_service: "{{ 'ssh' if ansible_facts.os_family == 'Debian' else 'sshd' }}"
+  block:
+  - name: Read the key exchanges the host's OpenSSH knows
+    ansible.builtin.command: ssh -Q kex
+    register: _ssh_kex_host
+    changed_when: false
+    check_mode: false
+
+  # sshd refuses a config that names an algorithm it does not know, so only known ones are listed.
+  - name: Record the host's hybrids and the login settings
+    ansible.builtin.set_fact:
+      _ssh_kex: "{{ ['mlkem768x25519-sha256', 'sntrup761x25519-sha512', 'sntrup761x25519-sha512@openssh.com'] | select('in', _ssh_kex_host.stdout_lines) | list }}"
+      # Same user, port, key, host-key checking and ssh args as the inventory connection.
+      _ssh_kex_args: >-
+        {{ (['-p', ansible_port | string] if ansible_port is defined else [])
+           + (['-i', ansible_ssh_private_key_file] if ansible_ssh_private_key_file is defined else [])
+           + ([] if (ansible_host_key_checking | default(lookup('ansible.builtin.config', 'HOST_KEY_CHECKING')) | bool)
+              else ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null'])
+           + (ansible_ssh_common_args | default('') | pc_shlex_split)
+           + (ansible_ssh_extra_args | default('') | pc_shlex_split) }}
+      _ssh_kex_target: "{{ (ansible_user ~ '@' if ansible_user is defined else '') ~ (ansible_host | default(inventory_hostname)) }}"
+
+  - name: Refuse a host whose OpenSSH knows no hybrid key exchange
+    ansible.builtin.assert:
+      that: _ssh_kex | length > 0
+      fail_msg: >-
+        OpenSSH on {{ inventory_hostname }} knows no post-quantum hybrid key exchange (ssh -Q kex);
+        it needs 8.5 or later. Upgrade it, then deploy again.
+      quiet: true
+
+  # Before sshd changes. -G prints the effective client config, so a KexAlgorithms line in
+  # ~/.ssh/config or in the inventory ssh args counts too.
+  - name: Read the key exchanges the control node offers this host
+    delegate_to: localhost
+    become: false
+    ansible.builtin.command:
+      argv: "{{ ['ssh', '-G'] + _ssh_kex_args + [_ssh_kex_target] }}"
+    register: _ssh_kex_ctl
+    changed_when: false
+    check_mode: false
+
+  - name: Refuse a control node that shares no hybrid with the host
+    vars:
+      _ctl_kex: "{{ _ssh_kex_ctl.stdout_lines | select('match', '^kexalgorithms ') | map('split', ' ') | map('last') | first | default('') | split(',') }}"
+    ansible.builtin.assert:
+      that: _ssh_kex | intersect(_ctl_kex) | length > 0
+      fail_msg: >-
+        ssh on the control node offers {{ inventory_hostname }} only {{ _ctl_kex | join(',') }}, none of
+        the hybrids the host knows ({{ _ssh_kex | join(',') }}). Use OpenSSH 8.9 or later; on 8.5 to 8.8
+        add `KexAlgorithms +sntrup761x25519-sha512@openssh.com` to ~/.ssh/config. Or remove a
+        KexAlgorithms override from ~/.ssh/config or the inventory ssh args.
+      quiet: true
+
+  # Any failure removes the drop-in: one left behind that sshd rejects would stop sshd from
+  # starting on the next restart or reboot. Ansible's open connection carries the rescue.
+  - name: Apply the drop-in and prove a fresh login works
+    block:
+    # sshd keeps the first value it reads, hence the 01 prefix.
+    - name: Write the sshd drop-in
+      ansible.builtin.copy:
+        dest: "{{ _ssh_kex_file }}"
+        mode: "0644"
+        content: |
+          # Rendered by Ansible (private-channel-deploy/tasks/ssh_kex.yml).
+          # Post-quantum hybrid key exchanges only: a classic client is refused.
+          KexAlgorithms {{ _ssh_kex | join(',') }}
+      register: _ssh_kex_written
+
+    - name: Validate the sshd config
+      ansible.builtin.command: sshd -t
+      changed_when: false
+
+    # Catches a missing Include line, or an earlier file that sets KexAlgorithms.
+    - name: Read the key exchanges sshd will offer
+      ansible.builtin.command: sshd -T
+      register: _ssh_kex_effective
+      changed_when: false
+
+    - name: Assert sshd will offer exactly the hybrids
+      vars:
+        _offered: "{{ _ssh_kex_effective.stdout_lines | select('match', '^kexalgorithms ') | map('split', ' ') | map('last') | first | default('') }}"
+      ansible.builtin.assert:
+        that: _offered == _ssh_kex | join(',')
+        fail_msg: >-
+          sshd on {{ inventory_hostname }} would offer {{ _offered }}, not {{ _ssh_kex | join(',') }}.
+          sshd_config must include /etc/ssh/sshd_config.d/*.conf before any KexAlgorithms line.
+        quiet: true
+
+    - name: Reload sshd
+      when: _ssh_kex_written.changed
+      ansible.builtin.systemd:
+        name: "{{ _ssh_kex_service }}"
+        state: reloaded
+
+    # A new connection: Ansible's open one would survive an sshd that refuses new logins.
+    # ControlPath and ConnectTimeout go first, since ssh keeps the first value of each option.
+    - name: Log in afresh from the control node
+      when: _ssh_kex_written.changed
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv: "{{ ['ssh', '-o', 'ControlPath=none', '-o', 'ConnectTimeout=15', '-o', 'BatchMode=yes'] + _ssh_kex_args + [_ssh_kex_target, 'true'] }}"
+      register: _ssh_kex_login
+      until: _ssh_kex_login.rc == 0
+      retries: 3
+      delay: 2
+      changed_when: false
+
+    rescue:
+    - name: Remove the drop-in
+      ansible.builtin.file:
+        path: "{{ _ssh_kex_file }}"
+        state: absent
+
+    - name: Reload sshd without it
+      ansible.builtin.systemd:
+        name: "{{ _ssh_kex_service }}"
+        state: reloaded
+
+    - name: Stop the deploy
+      ansible.builtin.fail:
+        msg: >-
+          Enforcing hybrid SSH key exchange on {{ inventory_hostname }} failed at
+          "{{ ansible_failed_task.name }}", so the drop-in was removed:
+          {{ ansible_failed_result.msg | default('') }} {{ ansible_failed_result.stderr | default('') }}
+
+  # Ansible's shared connection was opened before the reload, possibly with a classic key
+  # exchange, and would carry the rest of this run (secret files included). Reconnect.
+  - name: Reconnect with the hybrid key exchange
+    ansible.builtin.meta: reset_connection

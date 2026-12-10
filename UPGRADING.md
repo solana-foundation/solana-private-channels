@@ -207,6 +207,38 @@ them with its public key. `JWT_SECRET` and `JWT_SECRET_PREVIOUS` are no longer r
 Every issued token stops verifying, so users log in again. Internal services carry no
 token and are unaffected.
 
+## Post-quantum SSH
+
+Every deploy, compose and k3s, limits the host's sshd to post-quantum hybrid key
+exchanges. It writes `/etc/ssh/sshd_config.d/01-pc-kex.conf`, checks it, reloads sshd and
+logs in again from the control node. If any of that fails, it removes the file and stops.
+
+- The host needs OpenSSH 8.5 or later. The control node and every client need 8.9 or
+  later, or 8.5 to 8.8 with `KexAlgorithms +sntrup761x25519-sha512@openssh.com` in
+  `~/.ssh/config`, since those know the hybrid but do not offer it by default. Check with
+  `ssh -G <host> | grep kexalgorithms`. The deploy refuses a host or control node without a
+  shared hybrid before touching sshd.
+- Once it applies, these clients can no longer log in: OpenSSH on Debian 11 (8.4) and
+  Ubuntu 20.04 (8.2); OpenSSH on RHEL or Rocky 9 (8.7) and macOS 12 (8.6) until the line
+  above is added; and clients that are not OpenSSH, such as Paramiko (including Ansible's
+  `paramiko` connection), libssh2, PuTTY before 0.78 and some cloud browser SSH consoles.
+  They fail with `no matching key exchange method found`.
+- `scripts/k3s-migrate-from-compose.sh` asks for the same hybrids, so the compose host it
+  reads from needs OpenSSH 8.5 or later too.
+- Teardown keeps the file. To undo it, delete it and run `systemctl reload ssh`.
+
+## TLS on gateway and auth
+
+Opt-in. Nothing changes until `tls_cert` and `tls_key` are set; until then the deploy warns
+off localnet. Once they are set, the next deploy switches 8899 and 8903 to https, and
+clients still on `http://` get connection errors until they switch.
+
+1. Tell users and integrators the date, and that the URLs become `https://<domain>:8899`
+   and `https://<domain>:8903`.
+2. Set both secrets, see [TLS](private-channel-deploy/README.md#tls), and redeploy.
+
+To go back, empty both and redeploy.
+
 ## Rehearsal
 
 Before the first upgrade on a shared environment, rehearse on devnet: deploy N, run a

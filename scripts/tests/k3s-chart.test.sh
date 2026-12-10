@@ -112,11 +112,13 @@ REV_VARS="postgres_password postgres_replication_password postgres_runtime_passw
 postgres_auth_owner_password postgres_gateway_password postgres_monitoring_password postgres_grafana_password
 postgres_indexer_password jwt_signing_key jwt_public_key jwt_public_key_previous grafana_admin_password ghcr_token yellowstone_token
 escrow_confidential_keys notify_webhook alert_webhook_url rpc_url fallback_rpc_url gateway_whitelist_rpc_url
-pc_admin_private_key pc_operator_private_key"
+pc_admin_private_key pc_operator_private_key tls_cert tls_key"
 
 test_rev_table() {
   sentinel_secrets "$TMP/rev-base.yml"
   printf 'pc_admin_private_key: SNTLadminkey\npc_operator_private_key: SNTLoperatorkey\n' >>"$TMP/rev-base.yml"
+  # One line each, so the sed below can change them; the render does not check PEM shape.
+  printf 'tls_cert: SNTLtlscert\ntls_key: SNTLtlskey\n' >>"$TMP/rev-base.yml"
   local net v
   : >"$TMP/rev-table.yaml"
   for net in localnet devnet; do

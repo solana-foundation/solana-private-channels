@@ -94,6 +94,7 @@ read -rs NEW && printf '%s' "$NEW" | scripts/rotate-secret.sh ghcr_token --value
 | `admin_vault_token`, `operator_vault_token` | supplied | operators | See [Signer secrets](#signer-secrets) |
 | `admin_turnkey_api_private_key`, `operator_turnkey_api_private_key` | supplied | operators | |
 | `admin_privy_app_secret`, `operator_privy_app_secret` | supplied | operators | |
+| `tls_cert`, `tls_key` (`TLS_CERT`, `TLS_KEY`) | supplied, not in the script | gateway, auth | See [TLS certificate](#tls-certificate) |
 | `escrow_confidential_keys` (`ESCROW_CONFIDENTIAL_KEYS`) | supplied, not in the script | indexer-solana, both operators | Never rotate once an escrow account is configured: deposits would become unreadable. See [confidential_transfers.md](confidential_transfers.md) |
 
 `ghcr_user` is not rotated by the script: change it by hand together with the token.
@@ -219,6 +220,16 @@ cd private-channel-deploy && ansible-playbook deploy.yml -l <group>
 
 Grafana applies its admin password only when it creates the admin user, so the monitoring
 phase resets the stored password on every deploy. Log in as `admin` with the new value.
+
+## TLS certificate
+
+Renew before the `tls-cert-expiring` alert (14 days left), or after a key leak.
+
+1. Get the new chain and key: PEM, chain leaf first, key unencrypted.
+2. Replace `tls_cert` and `tls_key` together, by hand (YAML blocks in `secrets.yml`, or
+   Doppler `TLS_CERT` and `TLS_KEY`). The script does not handle them.
+3. Redeploy. Only gateway and auth restart; open connections drop once.
+4. Check: `openssl s_client -connect <domain>:8899 </dev/null | openssl x509 -noout -enddate`.
 
 ## GHCR PAT
 

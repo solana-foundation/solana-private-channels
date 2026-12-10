@@ -19,9 +19,12 @@
     register: _k3s_pf
     changed_when: false
 
+  # The gateway's public port speaks TLS once tls_cert is set; the certificate names the
+  # domain, not 127.0.0.1, so it is not verified here.
   - name: GET /health on each
     ansible.builtin.uri:
-      url: "http://127.0.0.1:{{ item.split()[1] }}/health"
+      url: "{{ _pc_public_scheme if item.split()[0] == 'gateway' else 'http' }}://127.0.0.1:{{ item.split()[1] }}/health"
+      validate_certs: false
       status_code: [ 200 ]
       timeout: 5
     register: _k3s_health
@@ -62,8 +65,10 @@
   when: gateway_enforce_jwt | default(true) | bool
   delegate_to: localhost
   run_once: true
+  # Addressed by inventory host, which the certificate need not name, so not verified.
   ansible.builtin.uri:
-    url: "http://{{ ansible_host | default(inventory_hostname) }}:{{ gateway_port }}"
+    url: "{{ _pc_public_scheme }}://{{ ansible_host | default(inventory_hostname) }}:{{ gateway_port }}"
+    validate_certs: false
     method: POST
     body_format: json
     body: { jsonrpc: "2.0", id: 1, method: getBlock, params: [ 1 ] }

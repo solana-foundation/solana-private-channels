@@ -37,7 +37,7 @@ then tag that same commit. The digest note below applies the same way.
 4. Any fix lands on `main` and gets `rc.2`, and so on.
 5. Cut `vX.Y.Z` from the same commit as the last green rc.
 
-The tag build rebuilds the image from floating `rust:bookworm` and `debian:bookworm-slim`
+The tag build rebuilds the image from floating `rust:trixie` and `debian:trixie-slim`
 bases, so the final tag's digest can differ from the rc (or `sha-<short>` image) that was
 tested. Compare the two digests and rerun the smoke subset if they differ.
 

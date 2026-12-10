@@ -31,6 +31,7 @@
   'imagePullSecret': 'pc-ghcr' if _registry_host == 'ghcr.io' else '',
   'workers': {'enabled': _workers_enabled | default(true) | bool},
   'auth': {'enabled': gateway_enforce_jwt | default(true) | bool, 'corsAllowedOrigin': 'https://' ~ domain if domain | default('') else '*'},
+  'tls': {'enabled': _pc_public_scheme == 'https'},
   'escrow': {
     'instanceId': (escrow_instance_id | default('', true) or escrow_instance_id_pda | default('')) | trim,
     'confidentialPubkey': escrow_confidential_pubkey | default('') | trim,

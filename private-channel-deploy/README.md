@@ -31,12 +31,14 @@ Run [`scripts/install-prereqs.sh`](./scripts/install-prereqs.sh) once **on both 
 - `ansible >= 2.16`
 - `docker >= 26` reachable as the running user
 - extra Ansible modules (`community.general`)
+- OpenSSH 8.9 or later, or 8.5 to 8.8 with `KexAlgorithms +sntrup761x25519-sha512@openssh.com` in `~/.ssh/config`
 
 **Target host** (the box being deployed to):
 
 - `docker >= 26` + Compose plugin
 - Writable `host_data_dir`
 - Passwordless `sudo` for the SSH user
+- OpenSSH 8.5 or later. Every deploy limits its sshd to post-quantum hybrid key exchanges; see [Post-quantum SSH](../UPGRADING.md#post-quantum-ssh)
 
 ## Initial environment setup
 
@@ -81,7 +83,7 @@ The deploy reads secrets from one of two backends, chosen automatically:
 
 Doppler setup (one time):
 
-1. Create a Doppler project and config, and add the `secrets.yml` keys as secrets. Doppler names are the UPPERCASE of the file keys: `POSTGRES_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `POSTGRES_RUNTIME_PASSWORD`, `POSTGRES_AUTH_RUNTIME_PASSWORD`, `POSTGRES_AUTH_OWNER_PASSWORD`, `POSTGRES_GATEWAY_PASSWORD`, `POSTGRES_MONITORING_PASSWORD`, `POSTGRES_GRAFANA_PASSWORD`, `POSTGRES_INDEXER_PASSWORD`, `JWT_SIGNING_KEY`, `JWT_PUBLIC_KEY`, `JWT_PUBLIC_KEY_PREVIOUS` (only during a rotation), `GRAFANA_ADMIN_PASSWORD`, `GHCR_USER`, `GHCR_TOKEN`, `YELLOWSTONE_TOKEN`, `RPC_URL`, `FALLBACK_RPC_URL`, `GATEWAY_WHITELIST_RPC_URL`, and per signer role the backend secret: `ADMIN_VAULT_TOKEN`, `OPERATOR_VAULT_TOKEN`, `ADMIN_TURNKEY_API_PRIVATE_KEY`, `OPERATOR_TURNKEY_API_PRIVATE_KEY`, `ADMIN_PRIVY_APP_SECRET`, `OPERATOR_PRIVY_APP_SECRET`. A memory signer may take its key from `ADMIN_KEYPAIR` or `OPERATOR_KEYPAIR` (the keypair JSON byte array, which wins over `<role>_keypair_path`; refused on mainnet). Three names differ from the file keys: `ALERT_WEBHOOK_URL` is `notify_webhook` (`NOTIFY_WEBHOOK` is also accepted), `GRAFANA_ALERT_WEBHOOK_URL` is `alert_webhook_url`, and `DEVNET_YELLOWSTONE_ENDPOINT` (optional) overrides `yellowstone_endpoint` from `vars/<env>.yml`. An empty `RPC_URL`, `FALLBACK_RPC_URL`, `GATEWAY_WHITELIST_RPC_URL` or `DEVNET_YELLOWSTONE_ENDPOINT` keeps the vars value. [`examples/doppler/secrets.template.json`](./examples/doppler/secrets.template.json) lists every key.
+1. Create a Doppler project and config, and add the `secrets.yml` keys as secrets. Doppler names are the UPPERCASE of the file keys: `POSTGRES_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `POSTGRES_RUNTIME_PASSWORD`, `POSTGRES_AUTH_RUNTIME_PASSWORD`, `POSTGRES_AUTH_OWNER_PASSWORD`, `POSTGRES_GATEWAY_PASSWORD`, `POSTGRES_MONITORING_PASSWORD`, `POSTGRES_GRAFANA_PASSWORD`, `POSTGRES_INDEXER_PASSWORD`, `JWT_SIGNING_KEY`, `JWT_PUBLIC_KEY`, `JWT_PUBLIC_KEY_PREVIOUS` (only during a rotation), `GRAFANA_ADMIN_PASSWORD`, `GHCR_USER`, `GHCR_TOKEN`, `YELLOWSTONE_TOKEN`, `RPC_URL`, `FALLBACK_RPC_URL`, `GATEWAY_WHITELIST_RPC_URL`, and per signer role the backend secret: `ADMIN_VAULT_TOKEN`, `OPERATOR_VAULT_TOKEN`, `ADMIN_TURNKEY_API_PRIVATE_KEY`, `OPERATOR_TURNKEY_API_PRIVATE_KEY`, `ADMIN_PRIVY_APP_SECRET`, `OPERATOR_PRIVY_APP_SECRET`, and optionally `TLS_CERT` and `TLS_KEY` (see [TLS](#tls)). A memory signer may take its key from `ADMIN_KEYPAIR` or `OPERATOR_KEYPAIR` (the keypair JSON byte array, which wins over `<role>_keypair_path`; refused on mainnet). Three names differ from the file keys: `ALERT_WEBHOOK_URL` is `notify_webhook` (`NOTIFY_WEBHOOK` is also accepted), `GRAFANA_ALERT_WEBHOOK_URL` is `alert_webhook_url`, and `DEVNET_YELLOWSTONE_ENDPOINT` (optional) overrides `yellowstone_endpoint` from `vars/<env>.yml`. An empty `RPC_URL`, `FALLBACK_RPC_URL`, `GATEWAY_WHITELIST_RPC_URL` or `DEVNET_YELLOWSTONE_ENDPOINT` keeps the vars value. [`examples/doppler/secrets.template.json`](./examples/doppler/secrets.template.json) lists every key.
 2. Import your existing file in one shot with [`scripts/doppler-import.sh`](../scripts/doppler-import.sh). It applies the names above, skips empty values, keeps the plaintext JSON in a 0700 temp dir it always deletes, never prints a value, and uploads with your own `doppler login` (it ignores `DOPPLER_TOKEN`). It needs `python3` with PyYAML.
    ```bash
    # from private-channel-deploy/; --create-config creates the config first.
@@ -135,6 +137,15 @@ The deploy pulls images from GHCR. Build + push them once from the control node,
    Image names must match what the compose stack expects: `<image_registry>/private-channel-app:<image_tag>` and `<image_registry>/private-channel-validator:<image_tag>`.
 
 GHCR docs: [ref](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+
+### TLS
+
+gateway (8899) and auth (8903) serve TLS once `tls_cert` and `tls_key` are set (Doppler `TLS_CERT`, `TLS_KEY`). With neither, they serve plain HTTP and log a warning at startup; off localnet the deploy warns too. One certificate covers both ports; clients switch to `https://` on the same ports, at a name the certificate carries (`domain`).
+
+- `tls_cert` is the full PEM chain, leaf first; `tls_key` its unencrypted PEM key. Prefer ECDSA P-256: every handshake signs once, and the per-IP caps limit open connections, not handshakes.
+- Both offer the post-quantum hybrid key exchange (X25519MLKEM768) and still accept classic TLS from older clients. The gateway's internal port stays plain.
+- To renew, replace both values and redeploy; only gateway and auth restart. The `tls-cert-expiring` alert fires 14 days before expiry.
+- Only the Ansible deploys (compose and k3s) turn it on; a raw `docker compose` stack stays on plain HTTP.
 
 ### Verifying image signatures
 

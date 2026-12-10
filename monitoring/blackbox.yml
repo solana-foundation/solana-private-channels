@@ -11,3 +11,7 @@ modules:
       method: GET
       fail_if_ssl: false
       fail_if_not_ssl: false
+      # Only the gateway's https target uses it: its certificate names the domain, not the
+      # service name. probe_ssl_earliest_cert_expiry is still exported for the expiry alert.
+      tls_config:
+        insecure_skip_verify: true

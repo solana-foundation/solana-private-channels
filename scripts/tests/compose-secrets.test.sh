@@ -8,7 +8,8 @@ set -euo pipefail
 #      for each of the 4 backends;
 #   4. raw compose (no override) still matches the config from before secret files,
 #      apart from the listed, intended changes;
-#   5. the replica command parses and carries no secret.
+#   5. the replica command parses and carries no secret;
+#   6. with a TLS certificate, gateway and auth read it from files and probe over https.
 # The .env and override are rendered from the real templates with sentinel secrets.
 # Needs ansible-playbook, docker compose and jq; skips without them, except in CI.
 # Run from the repo root: ./scripts/tests/compose-secrets.test.sh
@@ -127,6 +128,34 @@ for backend in memory vault turnkey privy; do
 done
 render_setup localnet localnet && check_setup localnet
 echo "ok: rendered compose (1, 2, 3, 5)"
+
+# TLS: with a certificate, gateway and auth read TLS_CERT and TLS_KEY from files and their
+# healthchecks speak https; without one (every setup above), neither.
+tls_vars="$(jq -cn '{tls_cert: "-----BEGIN CERTIFICATE-----\nSNTLtlscert\n-----END CERTIFICATE-----",
+  tls_key: "-----BEGIN PRIVATE KEY-----\nSNTLtlskey\n-----END PRIVATE KEY-----"}')"
+printf 'SNTLtlscert\nSNTLtlskey\n' >>"$TMP/sentinels.txt"
+if render_setup devnet-tls devnet -e "$tls_vars"; then
+  check_setup devnet-tls
+  for svc in gateway auth; do
+    for key in TLS_CERT TLS_KEY; do
+      if [[ "$(jq -r ".services.$svc.environment.${key}_FILE" "$TMP/devnet-tls/config.json")" != "/run/secrets/$key" ]]; then
+        fail "devnet-tls: $svc has no ${key}_FILE"
+      fi
+    done
+    if ! jq -r ".services.$svc.healthcheck.test[1]" "$TMP/devnet-tls/config.json" | grep -q 'https://localhost'; then
+      fail "devnet-tls: $svc healthcheck is not https"
+    fi
+  done
+fi
+for svc in gateway auth; do
+  if jq -e ".services.$svc.environment | has(\"TLS_CERT_FILE\") or has(\"TLS_KEY_FILE\")" "$TMP/localnet/config.json" >/dev/null; then
+    fail "localnet: $svc reads TLS files without a certificate"
+  fi
+  if jq -r ".services.$svc.healthcheck.test[1]" "$TMP/localnet/config.json" | grep -q 'https://'; then
+    fail "localnet: $svc healthcheck is https without a certificate"
+  fi
+done
+echo "ok: TLS files and healthchecks"
 
 # 4. Raw compose dual mode against the golden config from before secret files.
 # The intended changes are dropped from both sides and checked on their own.

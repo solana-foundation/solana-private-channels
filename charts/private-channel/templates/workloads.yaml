@@ -73,7 +73,8 @@ spec:
             periodSeconds: {{ $root.Values.probes.startupPeriodSeconds }}
             failureThreshold: {{ $root.Values.probes.startupFailureThreshold }}
           readinessProbe:
-            httpGet: { path: /health, port: {{ $a.port }} }
+            {{- /* gateway and auth speak TLS on this port when it is on; kubelet does not verify the certificate. */}}
+            httpGet: { path: /health, port: {{ $a.port }}{{ if and $root.Values.tls.enabled (has $name (list "gateway" "auth")) }}, scheme: HTTPS{{ end }} }
             periodSeconds: {{ $root.Values.probes.readinessPeriodSeconds }}
             timeoutSeconds: 3
           {{- /* Liveness never checks /health: an upstream outage must not restart the fleet. */}}

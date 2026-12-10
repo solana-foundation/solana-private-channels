@@ -278,6 +278,47 @@ groups:
               refId: C
 
   - orgId: 1
+    name: tls-alerts
+    folder: Solana Private Channels Alerts
+    interval: 1m
+    rules:
+      # The certificate gateway and auth share. Without TLS there is no series, so no data is OK.
+      - uid: tls-cert-expiring
+        title: "TLS certificate expires in under 14 days"
+        condition: C
+        for: 1h
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "The TLS certificate of {{ $labels.instance }} expires in {{ $values.A }} days. Renew it: replace tls_cert and tls_key, then redeploy (docs/runbooks/secret_rotation.md)."
+        labels:
+          severity: warning
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 60
+              to: 0
+            datasourceUid: prometheus
+            model:
+              # Days left on the earliest-expiring certificate in the chain the probe saw.
+              expr: (min by (instance) (probe_ssl_earliest_cert_expiry{job="blackbox-http"}) - time()) / 86400
+              instant: true
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [14]
+              refId: C
+
+  - orgId: 1
     name: feepayer-alerts
     folder: Solana Private Channels Alerts
     interval: 1m
