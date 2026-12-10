@@ -24,6 +24,11 @@ auth:
   enabled: true
   corsAllowedOrigin: "*"
 
+# TLS on the gateway and auth public ports, on when the deploy has tls_cert. The certificate
+# and key reach both as TLS_CERT and TLS_KEY in their Secrets; this only switches the probes.
+tls:
+  enabled: false
+
 # Localnet only and off by default, as in the compose deploy.
 streamer:
   enabled: false

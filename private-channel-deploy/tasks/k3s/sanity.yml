@@ -30,7 +30,7 @@
       RUNTIME: k8s
       KUBECONFIG: "{{ pc_kubeconfig }}"
       K8S_NAMESPACE: "{{ k3s_namespace }}"
-      GATEWAY_URL: "http://127.0.0.1:{{ _p.gateway }}"
+      GATEWAY_URL: "{{ _pc_public_scheme }}://127.0.0.1:{{ _p.gateway }}"
       WRITE_URL: "http://127.0.0.1:{{ _p['write-node'] }}"
       READ_URL: "http://127.0.0.1:{{ _p['read-node'] }}"
       PROMETHEUS_URL: "http://127.0.0.1:{{ _p['pc-kps-prometheus'] }}"

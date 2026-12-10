@@ -2,13 +2,16 @@
 
 ## [Unreleased]
 
-### Deploy, compose and scripts
+### Gateway and auth
+- Optional TLS on the gateway's public port and on auth, from `TLS_CERT` (PEM chain) and `TLS_KEY` (PEM key), offering the post-quantum hybrid key exchange (`X25519MLKEM768`). Both blank keeps plain HTTP with a startup warning; one without the other, a bad PEM or a mismatched key refuses to start. The per-IP connection slot is still taken at accept, and the handshake runs under the header timeout. Failed handshakes log at debug and count as `tls_handshake` (gateway `private_channel_gateway_rejected_total`, auth's shed report). The gateway's internal port stays plain
 - Post-quantum SSH: every deploy, compose and k3s, limits the host's sshd to hybrid key exchanges (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) in `/etc/ssh/sshd_config.d/01-pc-kex.conf`, after checking that the control node shares one. `scripts/k3s-migrate-from-compose.sh` asks for the same. The host, the control node and the compose host of a migration need OpenSSH 8.5 or later
 - Outgoing TLS offers the post-quantum hybrid key exchange (`X25519MLKEM768`): the app image moves to Debian 13 (`rust:trixie`, `debian:trixie-slim`, OpenSSL 3.5), and the gateway and the Yellowstone client use rustls's aws-lc-rs provider instead of ring. `scripts/k3s-truncate.sh` defaults `PG_IMAGE` to `postgres:16-trixie`. The validator image stays on bookworm (localnet only)
+- Ansible secrets `tls_cert` and `tls_key` (Doppler `TLS_CERT`, `TLS_KEY`) turn TLS on for gateway and auth in both deploys: probes, health, sanity and the blackbox switch to https, and the report shows it. Preflight refuses one without the other, a non-PEM value or an encrypted key, and warns off localnet when both are empty. New Grafana rule `tls-cert-expiring` (under 14 days). New k3s e2e step `16b-tls.sh`
 
 ### Upgrade notes
 - Post-quantum SSH: clients without a hybrid key exchange lose SSH access to deployed hosts. See [UPGRADING.md](UPGRADING.md#post-quantum-ssh)
 - A custom `PG_IMAGE` for `scripts/k3s-truncate.sh` must be Debian 13 based: the `admin` CLI it runs is now built against Debian 13's glibc and OpenSSL
+- TLS is opt-in, and setting the certificate switches 8899 and 8903 to https in one deploy. See [UPGRADING.md](UPGRADING.md#tls-on-gateway-and-auth)
 
 ## [1.0.0] - 2026-12-02
 

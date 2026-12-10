@@ -106,9 +106,10 @@ lt() { python3 -c "import sys; sys.exit(0 if float('$1') <  float('$2') else 1)"
 # ---------------------------------------------------------------------------
 banner 1 "service /health endpoints"
 
+# -k: with TLS on, the gateway URL is https on 127.0.0.1, which the certificate does not name.
 probe_http() {
   local name="$1" url="$2"
-  if curl -fsS -m 5 "$url" >/dev/null 2>&1; then ok "$name → 200 ($url)"; else no "$name → unreachable ($url)"; fi
+  if curl -fsSk -m 5 "$url" >/dev/null 2>&1; then ok "$name → 200 ($url)"; else no "$name → unreachable ($url)"; fi
 }
 
 probe_http "gateway"    "${GATEWAY_URL}/health"

@@ -34,6 +34,15 @@ pub struct Config {
     #[arg(long, env = "JWT_PUBLIC_KEY_PREVIOUS")]
     pub jwt_public_key_previous: Option<String>,
 
+    /// PEM certificate chain, leaf first, for TLS on AUTH_PORT. Set together with
+    /// TLS_KEY; both blank means plain HTTP.
+    #[arg(long, env = "TLS_CERT")]
+    pub tls_cert: Option<String>,
+
+    /// PEM private key of TLS_CERT.
+    #[arg(long, env = "TLS_KEY", hide_env_values = true)]
+    pub tls_key: Option<String>,
+
     /// Value for the Access-Control-Allow-Origin header.
     /// Set to the frontend origin in production (e.g. "https://app.private_channel.xyz").
     /// Defaults to "*" so local dev works without extra config, but should be

@@ -20,6 +20,7 @@
       namespace      : {{ k3s_namespace }}
       workers        : {{ _workers_enabled | default(true) }}
       reset_state    : {{ reset_state | default(false) }}
+      tls            : {{ 'on (gateway ' ~ gateway_port ~ ', auth ' ~ auth_port ~ ')' if _pc_public_scheme == 'https' else 'OFF: gateway and auth serve plain HTTP' }}
       started_at     : {{ deploy_start_ts }}
       elapsed        : {{ (ansible_date_time.epoch | int) - (deploy_start_epoch | int) }}s
       ============================================================

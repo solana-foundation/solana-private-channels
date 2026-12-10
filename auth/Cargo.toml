@@ -41,6 +41,9 @@ argon2 = { workspace = true }
 governor = { workspace = true }
 solana-sdk = { workspace = true }
 bs58 = { workspace = true }
+# TLS on the listener.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json"] }

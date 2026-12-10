@@ -2,7 +2,7 @@ use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use private_channel_auth::config::{Config, POOL_ACQUIRE_TIMEOUT};
 use private_channel_auth::{
@@ -12,7 +12,7 @@ use private_channel_auth::{
     pool_status::PoolStatus,
     serve::{serve, Limits},
     throttle::{self, AuthThrottle},
-    AppState,
+    tls, AppState,
 };
 
 /// How often the background task purges expired and used challenge rows.
@@ -33,6 +33,15 @@ async fn main() {
         config.jwt_public_key_previous(),
     )
     .unwrap_or_else(|e| panic!("invalid configuration: {e}"));
+    let tls = tls::acceptor(config.tls_cert.as_deref(), config.tls_key.as_deref())
+        .unwrap_or_else(|e| panic!("invalid configuration: {e}"));
+    if tls.is_none() {
+        warn!(
+            "TLS_CERT and TLS_KEY are blank: port {} serves plain HTTP, \
+             so passwords and tokens cross in clear text",
+            config.port
+        );
+    }
 
     info!("Starting private-channel-auth on port {}", config.port);
 
@@ -101,5 +110,7 @@ async fn main() {
         .await
         .expect("failed to bind");
 
-    serve(listener, app, limits).await.expect("server error");
+    serve(listener, app, limits, tls)
+        .await
+        .expect("server error");
 }

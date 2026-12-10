@@ -223,6 +223,18 @@ logs in again from the control node. If any of that fails, it removes the file a
   reads from needs OpenSSH 8.5 or later too.
 - Teardown keeps the file. To undo it, delete it and run `systemctl reload ssh`.
 
+## TLS on gateway and auth
+
+Opt-in. Nothing changes until `tls_cert` and `tls_key` are set; until then the deploy warns
+off localnet. Once they are set, the next deploy switches 8899 and 8903 to https, and
+clients still on `http://` get connection errors until they switch.
+
+1. Tell users and integrators the date, and that the URLs become `https://<domain>:8899`
+   and `https://<domain>:8903`.
+2. Set both secrets, see [TLS](private-channel-deploy/README.md#tls), and redeploy.
+
+To go back, empty both and redeploy.
+
 ## Rehearsal
 
 Before the first upgrade on a shared environment, rehearse on devnet: deploy N, run a

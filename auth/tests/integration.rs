@@ -108,7 +108,7 @@ async fn start_throttled_app(
         header_read_timeout: Duration::from_secs(60),
         ..Default::default()
     };
-    tokio::spawn(serve(listener, app, limits));
+    tokio::spawn(serve(listener, app, limits, None));
 
     addr
 }

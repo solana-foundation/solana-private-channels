@@ -1268,9 +1268,12 @@
         {{ _health_probes.keys() | list if (compose_services | trim) == ''
            else _health_probes.keys() | list | select('in', compose_services.split()) | list }}
     block:
+    # The gateway's public port speaks TLS once tls_cert is set; the certificate names the
+    # domain, not 127.0.0.1, so it is not verified here.
     - name: HTTP probe
       ansible.builtin.uri:
-        url: "http://127.0.0.1:{{ _health_probes[item] }}/health"
+        url: "{{ _pc_public_scheme if item == 'gateway' else 'http' }}://127.0.0.1:{{ _health_probes[item] }}/health"
+        validate_certs: false
         status_code: [ 200 ]
         timeout: 5
       register: _probe
@@ -1347,7 +1350,8 @@
       - gateway_enforce_jwt | default(true) | bool
       - "'gateway' in compose_services or compose_services | trim == ''"
       ansible.builtin.uri:
-        url: "http://127.0.0.1:{{ gateway_port }}"
+        url: "{{ _pc_public_scheme }}://127.0.0.1:{{ gateway_port }}"
+        validate_certs: false
         method: POST
         body_format: json
         body:
@@ -1572,7 +1576,7 @@
     ansible.builtin.script:
       cmd: "{{ playbook_dir }}/scripts/sanity.sh"
     environment:
-      GATEWAY_URL: "http://127.0.0.1:{{ gateway_port }}"
+      GATEWAY_URL: "{{ _pc_public_scheme }}://127.0.0.1:{{ gateway_port }}"
       WRITE_URL: "http://127.0.0.1:{{ write_port }}"
       READ_URL: "http://127.0.0.1:{{ read_port }}"
       POSTGRES_USER: "{{ postgres_user }}"
@@ -1622,6 +1626,7 @@
         host_data_dir  : {{ host_data_dir }}
         reset_state    : {{ reset_state | default(false) }}
         services       : {{ compose_services if (compose_services | trim) else '(all)' }}
+        tls            : {{ 'on (gateway ' ~ gateway_port ~ ', auth ' ~ auth_port ~ ')' if _pc_public_scheme == 'https' else 'OFF: gateway and auth serve plain HTTP' }}
         started_at     : {{ deploy_start_ts }}
         elapsed        : {{ (ansible_date_time.epoch | int) - (deploy_start_epoch | int) }}s
         ============================================================

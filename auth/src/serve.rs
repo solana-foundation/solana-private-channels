@@ -16,6 +16,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
 
@@ -129,13 +130,23 @@ impl Drop for IpConnGuard {
     }
 }
 
-/// Serves `app` on `listener` under `limits`.
+/// Serves `app` on `listener` under `limits`. With `tls`, every connection is a TLS
+/// one; the per-IP slot is still taken at accept, before the handshake.
 ///
 /// Replaces `axum::serve`, which accepts without bound and has no header
 /// timeout, so idle or header-trickling connections pile up before any route
 /// ever runs.
-pub async fn serve(listener: TcpListener, app: Router, limits: Limits) -> std::io::Result<()> {
-    info!("Auth listening on http://{}", listener.local_addr()?);
+pub async fn serve(
+    listener: TcpListener,
+    app: Router,
+    limits: Limits,
+    tls: Option<TlsAcceptor>,
+) -> std::io::Result<()> {
+    info!(
+        "Auth listening on {}://{}",
+        if tls.is_some() { "https" } else { "http" },
+        listener.local_addr()?
+    );
 
     // Cap total concurrent connections. A connection past the cap is dropped at
     // once rather than queued, so a flood can't pile up resources.
@@ -154,8 +165,9 @@ pub async fn serve(listener: TcpListener, app: Router, limits: Limits) -> std::i
     // is the platform's and not the connection's: the first one says everything
     // a repeat would, and repeating it is the amplification the report avoids.
     let mut keepalive_warned = false;
-    // Bumped from the connection tasks, so this one is shared.
+    // Bumped from the connection tasks, so these are shared.
     let closed_on_header_timeout = Arc::new(AtomicU64::new(0));
+    let failed_tls_handshakes = Arc::new(AtomicU64::new(0));
     let mut refusal_report = tokio::time::interval(REFUSAL_REPORT_INTERVAL);
 
     loop {
@@ -175,14 +187,20 @@ pub async fn serve(listener: TcpListener, app: Router, limits: Limits) -> std::i
                 }
             },
             _ = refusal_report.tick() => {
-                // Also covers the header timeout, so every path that sheds a
-                // connection is visible in one line at the default level.
+                // Also covers the header timeout and failed TLS handshakes, so every
+                // path that sheds a connection is visible in one line at the default level.
                 let header_timeouts = closed_on_header_timeout.swap(0, Ordering::Relaxed);
-                if refused_at_global_cap > 0 || refused_at_ip_cap > 0 || header_timeouts > 0 {
+                let tls_handshakes = failed_tls_handshakes.swap(0, Ordering::Relaxed);
+                if refused_at_global_cap > 0
+                    || refused_at_ip_cap > 0
+                    || header_timeouts > 0
+                    || tls_handshakes > 0
+                {
                     warn!(
                         global_cap = refused_at_global_cap,
                         per_ip_cap = refused_at_ip_cap,
                         header_timeout = header_timeouts,
+                        tls_handshake = tls_handshakes,
                         "shed connections"
                     );
                     refused_at_global_cap = 0;
@@ -232,9 +250,10 @@ pub async fn serve(listener: TcpListener, app: Router, limits: Limits) -> std::i
             }
         }
 
-        let io = TokioIo::new(stream);
         let app = app.clone();
         let header_timeouts = Arc::clone(&closed_on_header_timeout);
+        let tls_handshakes = Arc::clone(&failed_tls_handshakes);
+        let tls = tls.clone();
 
         tokio::spawn(async move {
             // Hold both slots for the connection's lifetime; released on drop.
@@ -258,15 +277,38 @@ pub async fn serve(listener: TcpListener, app: Router, limits: Limits) -> std::i
             //
             // The timer is required for header_read_timeout to take effect; it
             // closes clients that trickle their headers (slowloris).
-            let conn = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(limits.header_read_timeout)
-                .serve_connection(io, service);
+            let mut http = http1::Builder::new();
+            http.timer(TokioTimer::new())
+                .header_read_timeout(limits.header_read_timeout);
+            let served = match tls {
+                None => http.serve_connection(TokioIo::new(stream), service).await,
+                Some(tls) => {
+                    // The handshake gets the header timeout too, so a client that stalls
+                    // in it is closed like one that trickles its headers. Plain-HTTP
+                    // clients and scanners fail here: counted for the report, debug only.
+                    let handshake =
+                        tokio::time::timeout(limits.header_read_timeout, tls.accept(stream)).await;
+                    let stream = match handshake {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
+                            tls_handshakes.fetch_add(1, Ordering::Relaxed);
+                            debug!("TLS handshake with {peer_addr} failed: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            tls_handshakes.fetch_add(1, Ordering::Relaxed);
+                            debug!("TLS handshake with {peer_addr} timed out");
+                            return;
+                        }
+                    };
+                    http.serve_connection(TokioIo::new(stream), service).await
+                }
+            };
             // Debug, not error: these are client-caused (a hangup, or the header
             // timeout firing) and every slowloris connection we shed lands here.
             // A header timeout is counted so the shed still shows up at the
             // default level, in the periodic report.
-            if let Err(e) = conn.await {
+            if let Err(e) = served {
                 if e.is_timeout() {
                     header_timeouts.fetch_add(1, Ordering::Relaxed);
                 }
@@ -279,8 +321,12 @@ pub async fn serve(listener: TcpListener, app: Router, limits: Limits) -> std::i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls;
     use axum::http::StatusCode;
     use axum::routing::{get, post};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::NamedGroup;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -296,9 +342,143 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, app, limits));
+        tokio::spawn(serve(listener, app, limits, None));
 
         addr
+    }
+
+    /// Self-signed, not a CA, for localhost and 127.0.0.1, valid until 2126.
+    const TEST_TLS_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBmzCCAUKgAwIBAgIULNFgLp7DBci7gda0hLZbbQzV/4QwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxMDE3MDQxNFoYDzIxMjYxMTE2
+MTcwNDE0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQ3EYTEcIJrHGL09ADOxTf1R4G2f2BO4QkmBXbmQOPbu24XbdWVDmBH
+XwV51g/RJ4288JaTFsJE7JmsvrfRwhiBo3AwbjAaBgNVHREEEzARgglsb2NhbGhv
+c3SHBH8AAAEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAww
+CgYIKwYBBQUHAwEwHQYDVR0OBBYEFJsTQzEJx1X+Taq8DHwNfMar0PfNMAoGCCqG
+SM49BAMCA0cAMEQCICsnKYfJ384GC3Ll45C6kjFs/8GDmT1KgtYz5OQJ4dPZAiAd
+Ok/H1sDupi2FlvRoHEF5IL58hr/hwm3hBqJ0+pglKw==
+-----END CERTIFICATE-----
+";
+
+    /// The key of `TEST_TLS_CERT`.
+    const TEST_TLS_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFtDOYyIPImXgCGX
+8RO2dRjjFnv8KGnQ1JCpVcjTEdqhRANCAAQ3EYTEcIJrHGL09ADOxTf1R4G2f2BO
+4QkmBXbmQOPbu24XbdWVDmBHXwV51g/RJ4288JaTFsJE7JmsvrfRwhiB
+-----END PRIVATE KEY-----
+";
+
+    /// A key that does not belong to `TEST_TLS_CERT`.
+    const OTHER_TLS_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpNxy9Mj64eACzYkM
+7qTBi6j+hKMSsLJg/XLlyYEeomahRANCAASWZQgmhEX0rLvF9b6hdVVrrUXRNRvI
+URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
+-----END PRIVATE KEY-----
+";
+
+    /// `start_server`, serving TLS with the test certificate.
+    async fn start_tls_server(limits: Limits) -> SocketAddr {
+        let app = Router::new().route("/health", get(|| async { StatusCode::OK }));
+        let acceptor = tls::acceptor(Some(TEST_TLS_CERT), Some(TEST_TLS_KEY)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, app, limits, acceptor));
+        addr
+    }
+
+    /// A TLS client that offers only the post-quantum hybrid, so its handshake fails
+    /// against a server that does not offer X25519MLKEM768.
+    async fn connect_hybrid_only(
+        addr: SocketAddr,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(TEST_TLS_CERT.as_bytes()).unwrap())
+            .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await?;
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+    }
+
+    #[tokio::test]
+    async fn tls_listener_serves_a_hybrid_only_client() {
+        let addr = start_tls_server(Limits::default()).await;
+
+        let mut conn = connect_hybrid_only(addr)
+            .await
+            .expect("hybrid-only handshake failed");
+        let group = conn.get_ref().1.negotiated_key_exchange_group().unwrap();
+        assert_eq!(group.name(), NamedGroup::X25519MLKEM768);
+
+        conn.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let n = conn.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+    }
+
+    #[tokio::test]
+    async fn tls_per_ip_connection_cap_refuses_over_limit() {
+        let addr = start_tls_server(Limits {
+            max_connections_per_ip: NonZeroUsize::new(1).unwrap(),
+            ..Default::default()
+        })
+        .await;
+
+        // Reading the 200 back proves the first connection holds its slot.
+        let mut held = connect_hybrid_only(addr).await.unwrap();
+        held.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let n = held.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+
+        // The slot is taken at accept, before the handshake, so the second connection
+        // is dropped and never completes one.
+        let over = tokio::time::timeout(Duration::from_secs(2), connect_hybrid_only(addr))
+            .await
+            .expect("over-cap connection should resolve promptly, not hang");
+        assert!(
+            over.is_err(),
+            "a connection over the per-IP cap completed a TLS handshake"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_never_started_is_closed_at_the_header_timeout() {
+        let addr = start_tls_server(Limits {
+            header_read_timeout: Duration::from_millis(200),
+            ..Default::default()
+        })
+        .await;
+
+        // Connect and send nothing, not even a ClientHello.
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf)).await;
+        assert!(
+            closed.is_ok(),
+            "server should close a client that never starts the handshake, not hang"
+        );
+    }
+
+    #[test]
+    fn tls_key_that_does_not_match_the_cert_is_refused() {
+        let refused = tls::acceptor(Some(TEST_TLS_CERT), Some(OTHER_TLS_KEY))
+            .err()
+            .expect("a key that does not match the certificate must be refused");
+        assert!(refused.contains("not a usable pair"), "{refused}");
     }
 
     /// Holds one slot with a keep-alive connection, then asserts a second

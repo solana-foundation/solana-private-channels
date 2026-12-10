@@ -73,6 +73,11 @@ services:
     labels:
       secrets-rev: "{{ _secrets_rev[svc] | default('none') }}"
 {% endif %}
+{% if svc in ['gateway', 'auth'] and _pc_public_scheme == 'https' %}
+    # TLS on the public port. -k: the certificate names the domain, not localhost.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsSk https://localhost:{{ '${GATEWAY_PORT}' if svc == 'gateway' else '${AUTH_PORT}' }}/health || exit 1"]
+{% endif %}
 {% endif %}
 {% endfor %}
 

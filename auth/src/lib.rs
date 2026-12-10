@@ -8,6 +8,7 @@ pub mod pool_status;
 pub mod routes;
 pub mod serve;
 pub mod throttle;
+pub mod tls;
 pub mod validation;
 
 use axum::{

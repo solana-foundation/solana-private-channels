@@ -74,6 +74,25 @@ tests:
       - equal: { path: "spec.template.spec.containers[0].livenessProbe.tcpSocket.port", value: 9102 }
       - notExists: { path: "spec.template.spec.containers[0].livenessProbe.httpGet" }
       - exists: { path: "spec.template.spec.containers[0].startupProbe" }
+  - it: probes the gateway over HTTPS with TLS on
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: gateway }
+    asserts:
+      - equal: { path: "spec.template.spec.containers[0].readinessProbe.httpGet.scheme", value: HTTPS }
+  - it: probes auth over HTTPS with TLS on
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: auth }
+    asserts:
+      - equal: { path: "spec.template.spec.containers[0].readinessProbe.httpGet.scheme", value: HTTPS }
+  - it: keeps the other probes plain with TLS on
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: read-node }
+    asserts:
+      - notExists: { path: "spec.template.spec.containers[0].readinessProbe.httpGet.scheme" }
+  - it: probes the gateway plainly with TLS off
+    documentSelector: { path: metadata.name, value: gateway }
+    asserts:
+      - notExists: { path: "spec.template.spec.containers[0].readinessProbe.httpGet.scheme" }
   - it: pins the digest when one is given
     set: { image.digest: "sha256:abc" }
     documentSelector: { path: metadata.name, value: gateway }

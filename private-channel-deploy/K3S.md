@@ -83,7 +83,7 @@ cd private-channel-deploy
 ansible-playbook k3s.yml -l devnet
 ```
 
-- gateway 8899 and auth 8903 are LoadBalancer Services published on the host by k3s ServiceLB, plain HTTP as today. Nothing else has a host port.
+- gateway 8899 and auth 8903 are LoadBalancer Services published on the host by k3s ServiceLB, https once `tls_cert` is set ([TLS](./README.md#tls)), plain HTTP otherwise. Nothing else has a host port.
 - The escrow instance a deploy used is recorded in the `pc-deploy-state` ConfigMap, so a later run without `escrow_instance_id` keeps it.
 - If a compose stack still holds 8899 and 8903, the deploy phase refuses; stop compose first (or see [migration](#compose-to-k3s-migration-dump-and-restore)).
 
@@ -134,6 +134,8 @@ k3s_backup_encryption: AES256      # AWS S3 only; leave "" on R2
 and the secrets `backup_s3_access_key_id`, `backup_s3_secret_access_key` in `secrets.yml` (Doppler `BACKUP_S3_ACCESS_KEY_ID`, `BACKUP_S3_SECRET_ACCESS_KEY`). Preflight refuses `k3s_backup_enabled` without all three.
 
 The Barman Cloud plugin archives WAL continuously and takes a base backup every 6h (`k3s_backup_schedule`). Retention is `30d` on mainnet, `7d` elsewhere (`k3s_backup_retention`). Restore: [PITR on k3s](../docs/PITR.md#pitr-on-k3s-cloudnativepg).
+
+The plugin's connection to the bucket may use classic, not post-quantum, key exchange: an accepted risk. Keep `k3s_backup_encryption` set.
 
 ## Monitoring
 

@@ -55,7 +55,9 @@ world-readable file:
   signer secrets (`*_PRIVATE_KEY`, `*_VAULT_TOKEN`, `*_TURNKEY_API_PRIVATE_KEY`,
   `*_PRIVY_APP_SECRET`), `INDEXER_YELLOWSTONE_TOKEN`, `ESCROW_CONFIDENTIAL_KEYS`, and off localnet the provider RPC
   URLs (`COMMON_RPC_URL`, `COMMON_SOURCE_RPC_URL`, `COMMON_FALLBACK_RPC_URL`,
-  `INDEXER_BACKFILL_RPC_URL`) and `GATEWAY_WHITELIST_RPC_URL`.
+  `INDEXER_BACKFILL_RPC_URL`) and `GATEWAY_WHITELIST_RPC_URL`, and when set `TLS_CERT` and
+  `TLS_KEY` (gateway and auth). Only the Ansible deploys set the TLS pair; raw compose
+  stays on plain HTTP.
 
 To read what a container sees, use `sudo` on the host, not `.env`:
 `sudo cat {{ host_data_dir }}/secrets/<service>/<KEY>`.

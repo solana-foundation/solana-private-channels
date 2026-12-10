@@ -30,7 +30,7 @@ scrape_configs:
       module: [http_2xx]
     static_configs:
       - targets:
-          - http://gateway:{{ gateway_port }}/health
+          - {{ _pc_public_scheme | default('http') }}://gateway:{{ gateway_port }}/health
           - http://write-node:{{ write_port }}/health
           - http://read-node:{{ read_port }}/health
           - http://indexer-solana:9100/health
@@ -42,6 +42,14 @@ scrape_configs:
         target_label: __param_target
       - source_labels: [__param_target]
         target_label: instance
+{% if _pc_public_scheme | default('http') == 'https' %}
+      # The gateway is probed over https once TLS is on. Its instance label keeps the
+      # http form, so turning TLS on does not look like a vanished series (monitored-series-vanished).
+      - source_labels: [instance]
+        regex: https://(.+)
+        target_label: instance
+        replacement: http://${1}
+{% endif %}
       - target_label: __address__
         replacement: blackbox-exporter:9115
 
