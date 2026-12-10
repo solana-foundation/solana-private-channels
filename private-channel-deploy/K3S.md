@@ -35,7 +35,7 @@ Versions are pinned in [`versions.env`](../versions.env): `K3S_VERSION`, `HELM_V
 - `ansible >= 2.16`
 - `helm`, `kubectl` and `crane` on `PATH`, at exactly the pinned versions
 - the `kubernetes.core` collection and the Python `kubernetes` package
-- OpenSSH 8.5 or later
+- OpenSSH 8.9 or later, or 8.5 to 8.8 with `KexAlgorithms +sntrup761x25519-sha512@openssh.com` in `~/.ssh/config`
 
 [`scripts/install-prereqs.sh --k3s`](./scripts/install-prereqs.sh) installs all of these on Ubuntu or Debian (amd64 or arm64), each checked against its published checksum. It is idempotent:
 

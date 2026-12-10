@@ -31,7 +31,7 @@ Run [`scripts/install-prereqs.sh`](./scripts/install-prereqs.sh) once **on both 
 - `ansible >= 2.16`
 - `docker >= 26` reachable as the running user
 - extra Ansible modules (`community.general`)
-- OpenSSH 8.5 or later
+- OpenSSH 8.9 or later, or 8.5 to 8.8 with `KexAlgorithms +sntrup761x25519-sha512@openssh.com` in `~/.ssh/config`
 
 **Target host** (the box being deployed to):
 
@@ -140,7 +140,7 @@ GHCR docs: [ref](https://docs.github.com/en/packages/working-with-a-github-packa
 
 ### TLS
 
-gateway (8899) and auth (8903) serve TLS once `tls_cert` and `tls_key` are set (Doppler `TLS_CERT`, `TLS_KEY`). With neither, they serve plain HTTP, and off localnet the deploy and both services warn. One certificate covers both ports; clients switch to `https://` on the same ports, at a name the certificate carries (`domain`).
+gateway (8899) and auth (8903) serve TLS once `tls_cert` and `tls_key` are set (Doppler `TLS_CERT`, `TLS_KEY`). With neither, they serve plain HTTP and log a warning at startup; off localnet the deploy warns too. One certificate covers both ports; clients switch to `https://` on the same ports, at a name the certificate carries (`domain`).
 
 - `tls_cert` is the full PEM chain, leaf first; `tls_key` its unencrypted PEM key. Prefer ECDSA P-256: every handshake signs once, and the per-IP caps limit open connections, not handshakes.
 - Both offer the post-quantum hybrid key exchange (X25519MLKEM768) and still accept classic TLS from older clients. The gateway's internal port stays plain.

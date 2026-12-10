@@ -26,8 +26,8 @@
            + (['-i', ansible_ssh_private_key_file] if ansible_ssh_private_key_file is defined else [])
            + ([] if (ansible_host_key_checking | default(lookup('ansible.builtin.config', 'HOST_KEY_CHECKING')) | bool)
               else ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null'])
-           + ((ansible_ssh_common_args | default('')) | split | list)
-           + ((ansible_ssh_extra_args | default('')) | split | list) }}
+           + (ansible_ssh_common_args | default('') | pc_shlex_split)
+           + (ansible_ssh_extra_args | default('') | pc_shlex_split) }}
       _ssh_kex_target: "{{ (ansible_user ~ '@' if ansible_user is defined else '') ~ (ansible_host | default(inventory_hostname)) }}"
 
   - name: Refuse a host whose OpenSSH knows no hybrid key exchange
@@ -56,7 +56,8 @@
       that: _ssh_kex | intersect(_ctl_kex) | length > 0
       fail_msg: >-
         ssh on the control node offers {{ inventory_hostname }} only {{ _ctl_kex | join(',') }}, none of
-        the hybrids the host knows ({{ _ssh_kex | join(',') }}). Use OpenSSH 8.5 or later, or remove the
+        the hybrids the host knows ({{ _ssh_kex | join(',') }}). Use OpenSSH 8.9 or later; on 8.5 to 8.8
+        add `KexAlgorithms +sntrup761x25519-sha512@openssh.com` to ~/.ssh/config. Or remove a
         KexAlgorithms override from ~/.ssh/config or the inventory ssh args.
       quiet: true
 

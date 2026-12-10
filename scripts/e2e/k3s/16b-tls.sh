@@ -14,6 +14,8 @@ code() { ctl "curl -s -m 5 -o /dev/null -w '%{http_code}' $*" || true; }
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=$E2E_HOST_IP" \
   -addext "subjectAltName=IP:$E2E_HOST_IP" -keyout "$RUN/tls.key" -out "$RUN/tls.crt" 2>>"$LOG" || die "openssl failed"
 { echo "tls_cert: |"; sed 's/^/  /' "$RUN/tls.crt"; echo "tls_key: |"; sed 's/^/  /' "$RUN/tls.key"; } >"$extra"
+# A step that fails midway must not leave TLS on for every later step's deploy.
+trap 'rm -f "$extra"' EXIT
 ctl "cat > /tmp/tls.crt" <"$RUN/tls.crt"
 deploy on
 ok "deploy with TLS passed its health and sanity phases over https"
@@ -40,7 +42,9 @@ ok "blackbox exports the certificate expiry"
 
 rm -f "$extra"
 deploy off
-c="$(code "http://$E2E_HOST_IP:8899/health")"
-[[ "$c" == 200 ]] || die "plain HTTP did not come back on 8899 ($c)"
-ok "back on plain HTTP"
+for port in 8899 8903; do
+  c="$(code "http://$E2E_HOST_IP:$port/health")"
+  [[ "$c" == 200 ]] || die "plain HTTP did not come back on $port ($c)"
+done
+ok "back on plain HTTP on 8899 and 8903"
 pass

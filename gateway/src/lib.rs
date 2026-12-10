@@ -3788,12 +3788,19 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
         .await;
 
         // Connect and send nothing, not even a ClientHello.
+        let started = Instant::now();
         let mut conn = TcpStream::connect(addr).await.unwrap();
         let mut buf = [0u8; 64];
         let closed = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf)).await;
         assert!(
             closed.is_ok(),
             "server should close a client that never starts the handshake, not hang"
+        );
+        // Not before the timeout: a zero or wrong one would close at once.
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "closed after {:?}, before the 200ms header timeout",
+            started.elapsed()
         );
     }
 
