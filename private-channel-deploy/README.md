@@ -31,12 +31,14 @@ Run [`scripts/install-prereqs.sh`](./scripts/install-prereqs.sh) once **on both 
 - `ansible >= 2.16`
 - `docker >= 26` reachable as the running user
 - extra Ansible modules (`community.general`)
+- OpenSSH 8.5 or later
 
 **Target host** (the box being deployed to):
 
 - `docker >= 26` + Compose plugin
 - Writable `host_data_dir`
 - Passwordless `sudo` for the SSH user
+- OpenSSH 8.5 or later. Every deploy limits its sshd to post-quantum hybrid key exchanges; see [Post-quantum SSH](../UPGRADING.md#post-quantum-ssh)
 
 ## Initial environment setup
 

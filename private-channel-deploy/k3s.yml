@@ -82,6 +82,9 @@
     tags: [ bootstrap ]
     become: true
     block:
+    - name: Enforce hybrid SSH key exchange on the host
+      ansible.builtin.import_tasks: tasks/ssh_kex.yml
+
     - name: Run the k3s bootstrap
       ansible.builtin.import_tasks: tasks/k3s/bootstrap.yml
 

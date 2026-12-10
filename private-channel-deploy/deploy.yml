@@ -363,6 +363,14 @@
         content: "bootstrapped {{ ansible_date_time.iso8601 }}\n"
         mode: "0644"
 
+  # Every run, outside the marker block, so hosts bootstrapped before it get it too.
+  - name: Enforce hybrid SSH key exchange on the host
+    tags: [ bootstrap ]
+    become: true
+    block:
+    - name: Run the SSH key exchange task
+      ansible.builtin.import_tasks: tasks/ssh_kex.yml
+
   # =========================================================================
   # PHASE 2.5: RESET_STATE — wipe data volumes in lockstep with the validator.
   #

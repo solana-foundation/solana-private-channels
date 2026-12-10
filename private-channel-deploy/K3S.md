@@ -35,6 +35,7 @@ Versions are pinned in [`versions.env`](../versions.env): `K3S_VERSION`, `HELM_V
 - `ansible >= 2.16`
 - `helm`, `kubectl` and `crane` on `PATH`, at exactly the pinned versions
 - the `kubernetes.core` collection and the Python `kubernetes` package
+- OpenSSH 8.5 or later
 
 [`scripts/install-prereqs.sh --k3s`](./scripts/install-prereqs.sh) installs all of these on Ubuntu or Debian (amd64 or arm64), each checked against its published checksum. It is idempotent:
 
@@ -49,6 +50,7 @@ cd private-channel-deploy
 - At least 20 GB free under `/var/lib/rancher` (`k3s_min_free_gb`)
 - On localnet, `kernel.io_uring_disabled=0` (the validator needs io_uring)
 - No k3s newer than `K3S_VERSION` (k3s cannot downgrade; bump `versions.env` instead)
+- OpenSSH 8.5 or later. Bootstrap limits its sshd to post-quantum hybrid key exchanges; see [Post-quantum SSH](../UPGRADING.md#post-quantum-ssh)
 
 k3s itself is installed by bootstrap from the pinned release, checksum verified.
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Deploy, compose and scripts
+- Post-quantum SSH: every deploy, compose and k3s, limits the host's sshd to hybrid key exchanges (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) in `/etc/ssh/sshd_config.d/01-pc-kex.conf`, after checking that the control node shares one. `scripts/k3s-migrate-from-compose.sh` asks for the same. The host, the control node and the compose host of a migration need OpenSSH 8.5 or later
+
+### Upgrade notes
+- Post-quantum SSH: clients without a hybrid key exchange lose SSH access to deployed hosts. See [UPGRADING.md](UPGRADING.md#post-quantum-ssh)
+
 ## [1.0.0] - 2026-12-02
 
 Devnet release: neither program is deployed on mainnet yet, so a mainnet deploy waits until both are.
