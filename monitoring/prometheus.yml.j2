@@ -45,8 +45,9 @@ scrape_configs:
 {% if _pc_public_scheme | default('http') == 'https' %}
       # ACME's 6-day certificates (shortlived) renew at half their life, so their expiry alert
       # waits for fewer days left than a long-lived certificate's (alert-rules.yml, tls-alerts).
+      # k3s rewrites the target to gateway.<namespace>, hence [.:].
       - source_labels: [__param_target]
-        regex: https://gateway:.*
+        regex: https://gateway[.:].*
         target_label: tls_profile
         replacement: {{ 'shortlived' if (_pc_tls_mode | default('off') == 'acme' and _pc_acme_profile | default('') == 'shortlived') else 'long' }}
       # The gateway is probed over https once TLS is on. Its instance label keeps the

@@ -38,7 +38,7 @@ counter_vec!(
 counter_vec!(
     GATEWAY_TLS_HANDSHAKES_TOTAL,
     "private_channel_gateway_tls_handshakes_total",
-    "Completed TLS handshakes on the public port, by key exchange group",
+    "Completed TLS handshakes on the public port, by key exchange group. Includes our own probes, which are all X25519MLKEM768",
     &["group"]
 );
 

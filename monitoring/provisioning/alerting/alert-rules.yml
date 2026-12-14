@@ -302,7 +302,7 @@ groups:
             datasourceUid: prometheus
             model:
               # Days left on the earliest-expiring certificate in the chain the probe saw.
-              expr: (min by (instance) (probe_ssl_earliest_cert_expiry{job="blackbox-http", tls_profile!="shortlived"}) - time()) / 86400
+              expr: (min by (instance) (probe_ssl_earliest_cert_expiry{job="blackbox-http", tls_profile="long"}) - time()) / 86400
               instant: true
               refId: A
           - refId: C

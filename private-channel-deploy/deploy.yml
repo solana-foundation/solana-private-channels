@@ -661,8 +661,11 @@
         path: "{{ _pc_tls_dir }}/live/tls.crt"
       register: _acme_live
 
+    # Check mode gets no certificate, so there is nothing to find.
     - name: Refuse to start gateway and auth without the ACME pair
-      when: _pc_tls_mode == 'acme'
+      when:
+      - _pc_tls_mode == 'acme'
+      - not ansible_check_mode
       ansible.builtin.assert:
         that: _acme_live.stat.exists
         fail_msg: >-
@@ -1627,6 +1630,25 @@
       until: _graf_health.status == 200
       retries: 30
       delay: 2
+
+    # Grafana reads provisioned alert rules only at start, and up -d keeps a running container,
+    # so changed rules (the copy above) would wait for a restart. Reloading is safe to repeat.
+    - name: Reload Grafana's provisioned alert rules
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ monitoring_grafana_port }}/api/admin/provisioning/alerting/reload"
+        method: POST
+        user: admin
+        password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        status_code: [ 200 ]
+
+    - name: Verify the current alert rules are loaded
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ monitoring_grafana_port }}/api/v1/provisioning/alert-rules/tls-cert-renewal-failing"
+        user: admin
+        password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        status_code: [ 200 ]
 
     # Confirm blackbox is reporting at least one successful probe — proves
     # both the scrape config and the target list are wired correctly.

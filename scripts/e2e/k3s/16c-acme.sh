@@ -64,14 +64,12 @@ ok "deploy with tls_acme_name got an IP certificate through lego and serves it o
 [[ -z "$(onhost "ss -Htln 'sport = :80'")" ]] || die "something listens on port 80 between checks"
 ok "lego runs as pc-acme, and port 80 has no listener between checks"
 
-# Force a renewal through the unit itself. lego takes --renew-force and --no-random-sleep from these
-# variables; a renewal that does not happen fails the wait below.
+# Force a renewal through the unit itself, the way the deploy does after an issuer change:
+# /etc/pc-acme/once.env adds --renew-force --no-random-sleep to one run.
 before_serial="$(served 8899 | grep serial)"
 before_pods="$(pods)"
 [[ -n "$before_pods" ]] || die "no gateway or auth pods found"
-onhost "mkdir -p /etc/systemd/system/pc-acme.service.d \
-  && printf '[Service]\nEnvironment=LEGO_RENEW_FORCE=true LEGO_NO_RANDOM_SLEEP=true\n' >/etc/systemd/system/pc-acme.service.d/e2e-force.conf \
-  && systemctl daemon-reload; systemctl start pc-acme.service; rc=\$?; rm -f /etc/systemd/system/pc-acme.service.d/e2e-force.conf; systemctl daemon-reload; exit \$rc" \
+onhost "printf 'PC_ACME_FLAGS=--renew-force --no-random-sleep\n' >/etc/pc-acme/once.env; systemctl start pc-acme.service; rc=\$?; rm -f /etc/pc-acme/once.env; exit \$rc" \
   >>"$LOG" 2>&1 || die "the forced renewal failed (journalctl -u pc-acme.service on the host)"
 renewed() { for port in 8899 8903; do s="$(served "$port" | grep serial)"; [[ -n "$s" && "$s" != "$before_serial" ]] || return 1; done; }
 wait_for 240 renewed || die "8899 and 8903 still serve the old ACME certificate"
@@ -84,5 +82,6 @@ for port in 8899 8903; do
   [[ "$c" == 200 ]] || die "plain HTTP did not come back on $port ($c)"
 done
 [[ -z "$(onhost "systemctl list-unit-files 'pc-acme*' --no-legend")" ]] || die "the ACME units are still installed"
-ok "back on plain HTTP, ACME units removed"
+onhost "test ! -e /var/lib/pc-acme && ! id pc-acme" >/dev/null 2>&1 || die "the ACME keys or the pc-acme user are still there"
+ok "back on plain HTTP; ACME units, keys and user removed"
 pass

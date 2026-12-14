@@ -12,7 +12,7 @@ Each has a deploy switch, off by default (`private-channel-deploy/vars/common.ym
 
 | Item | Added | State | Unblocked by | Revisit |
 |---|---|---|---|---|
-| Inbound TLS on gateway (8899) and auth (8903) | 2026-12-14 | Prefer X25519MLKEM768, accept classic and TLS 1.2. Switch `tls_inbound_hybrid_only` | The classic share is small enough: `private_channel_gateway_tls_handshakes_total{group}` and auth's "TLS handshakes by key exchange group" log line | 2027-03-14 |
+| Inbound TLS on gateway (8899) and auth (8903) | 2026-12-14 | Prefer X25519MLKEM768, accept classic and TLS 1.2. Switch `tls_inbound_hybrid_only` | Classic handshakes near zero for 30 days: `private_channel_gateway_tls_handshakes_total{group!="X25519MLKEM768"}` and the same groups in auth's "TLS handshakes by key exchange group" log line. Judge by that count, not by the share: our own probes (kubelet or the compose healthcheck, and the blackbox) add about 2 hybrid handshakes every 10 s per service, which hides classic clients in a share | 2027-03-14 |
 | Outgoing TLS from rustls (gateway whitelist RPC client, Yellowstone) | 2026-12-14 | Prefer the hybrid, accept classic. Switch `tls_outgoing_rustls_hybrid_only` | The whitelist RPC and Yellowstone providers in use accept the hybrid (check below) | 2027-03-14 |
 | Outgoing TLS from OpenSSL (signers, Solana RPC, webhooks, curl) | 2026-12-14 | Prefer the hybrid, accept classic. Switch `tls_outgoing_openssl_hybrid_only` | Every peer in use accepts the hybrid. Slack and PagerDuty do not (2026-12-14) | 2027-03-14 |
 
@@ -52,12 +52,10 @@ Alchemy (solana-mainnet.g.alchemy.com), Helius (mainnet.helius-rpc.com), Turnkey
 
 ## How to check a peer
 
-From the app image (OpenSSL 3.5), offering only the hybrid; a completed handshake means the peer
+From a Debian 13 container (OpenSSL 3.5, as in the app image, which has no `openssl` binary:
+`apt-get install openssl`), offering only the hybrid; a completed handshake means the peer
 accepts it:
 
 ```bash
 echo | openssl s_client -connect <host>:443 -servername <host> -groups X25519MLKEM768 -brief
 ```
-
-The app image has no `openssl` binary; run it from any Debian 13 container
-(`apt-get install openssl`).
