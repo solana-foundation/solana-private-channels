@@ -12,7 +12,7 @@ use private_channel_auth::{
     pool_status::PoolStatus,
     serve::{serve, Limits},
     throttle::{self, AuthThrottle},
-    tls, AppState,
+    AppState,
 };
 
 /// How often the background task purges expired and used challenge rows.
@@ -33,11 +33,15 @@ async fn main() {
         config.jwt_public_key_previous(),
     )
     .unwrap_or_else(|e| panic!("invalid configuration: {e}"));
-    let tls = tls::acceptor(config.tls_cert.as_deref(), config.tls_key.as_deref())
-        .unwrap_or_else(|e| panic!("invalid configuration: {e}"));
+    let tls = private_channel_tls::acceptor(
+        config.tls_cert_file.as_deref(),
+        config.tls_key_file.as_deref(),
+        private_channel_tls::RELOAD_INTERVAL,
+    )
+    .unwrap_or_else(|e| panic!("invalid configuration: {e}"));
     if tls.is_none() {
         warn!(
-            "TLS_CERT and TLS_KEY are blank: port {} serves plain HTTP, \
+            "TLS_CERT_FILE and TLS_KEY_FILE are blank: port {} serves plain HTTP, \
              so passwords and tokens cross in clear text",
             config.port
         );

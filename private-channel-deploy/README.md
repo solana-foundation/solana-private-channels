@@ -144,7 +144,7 @@ gateway (8899) and auth (8903) serve TLS once `tls_cert` and `tls_key` are set (
 
 - `tls_cert` is the full PEM chain, leaf first; `tls_key` its unencrypted PEM key. Prefer ECDSA P-256: every handshake signs once, and the per-IP caps limit open connections, not handshakes.
 - Both offer the post-quantum hybrid key exchange (X25519MLKEM768) and still accept classic TLS from older clients. The gateway's internal port stays plain.
-- To renew, replace both values and redeploy; only gateway and auth restart. The `tls-cert-expiring` alert fires 14 days before expiry.
+- To renew, replace both values and redeploy. Nothing restarts: gateway and auth re-read the files and serve the new pair within about a minute (a few on k3s). The `tls-cert-expiring` alert fires 14 days before expiry.
 - Only the Ansible deploys (compose and k3s) turn it on; a raw `docker compose` stack stays on plain HTTP.
 
 ### Verifying image signatures

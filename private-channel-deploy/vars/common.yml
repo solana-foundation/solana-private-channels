@@ -166,11 +166,14 @@ secret_files:
 # listed uses all of its secrets. Postgres uses its passwords only at initdb (the deploy
 # applies changes by ALTER ROLE and the replica passfile), and the replica re-reads its
 # files from the live mount on each start. Grafana's admin password is reset by grafana-cli.
+# gateway and auth re-read their TLS files while running, so a renewal restarts neither.
 secrets_rev_keys:
   postgres-primary: []
   postgres-indexer: []
   postgres-replica: []
   mon-grafana: [ POSTGRES_GRAFANA_PASSWORD, ALERT_WEBHOOK_URL ]
+  gateway: "{{ secret_files.gateway | map(attribute='key') | reject('in', ['TLS_CERT', 'TLS_KEY']) | list }}"
+  auth: "{{ secret_files.auth | map(attribute='key') | reject('in', ['TLS_CERT', 'TLS_KEY']) | list }}"
 _pc_operator_solana_secrets:
   - { key: DATABASE_URL, value: "{{ _pc_indexer_db_url }}" }
   - { key: COMMON_SOURCE_RPC_URL, value: "{{ rpc_url if (_pc_remote_rpc | bool) else '' }}" }

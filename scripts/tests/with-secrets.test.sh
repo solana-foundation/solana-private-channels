@@ -62,12 +62,13 @@ fi
 mkdir -p "$TMP/outside"
 printf 'out\n' >"$TMP/outside/O"
 out="$(ws O_FILE="$TMP/outside/O" P_FILE="$ROOT/../secrets/A" GF_X__FILE="$ROOT/A" \
-  ADMIN_KEYPAIR_FILE=/tmp/x lower_FILE="$ROOT/A" "$TMP/with-secrets" env | sort)"
+  ADMIN_KEYPAIR_FILE=/tmp/x lower_FILE="$ROOT/A" TLS_CERT_FILE="$ROOT/A" TLS_KEY_FILE="$ROOT/A" \
+  "$TMP/with-secrets" env | sort)"
 for want in "O_FILE=$TMP/outside/O" "P_FILE=$ROOT/../secrets/A" "GF_X__FILE=$ROOT/A" \
-  "ADMIN_KEYPAIR_FILE=/tmp/x" "lower_FILE=$ROOT/A"; do
+  "ADMIN_KEYPAIR_FILE=/tmp/x" "lower_FILE=$ROOT/A" "TLS_CERT_FILE=$ROOT/A" "TLS_KEY_FILE=$ROOT/A"; do
   grep -qxF "$want" <<<"$out" || fail "ignored var changed: $want"
 done
-for unwanted in O= P= GF_X_= GF_X= ADMIN_KEYPAIR= lower=; do
+for unwanted in O= P= GF_X_= GF_X= ADMIN_KEYPAIR= lower= TLS_CERT= TLS_KEY=; do
   grep -q "^$unwanted" <<<"$out" && fail "a var outside the contract was exported: $unwanted"
 done
 

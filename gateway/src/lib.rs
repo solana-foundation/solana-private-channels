@@ -1,7 +1,6 @@
 pub mod auth;
 pub mod db;
 pub mod metrics;
-pub mod tls;
 pub mod whitelist;
 
 use crate::auth::{
@@ -160,14 +159,15 @@ pub struct Args {
     #[arg(long, default_value = "*", env = "GATEWAY_CORS_ALLOWED_ORIGIN")]
     pub cors_allowed_origin: String,
 
-    /// PEM certificate chain, leaf first, for TLS on the public port. Set together with
-    /// TLS_KEY; both blank means plain HTTP. The internal port always stays plain.
-    #[arg(long, env = "TLS_CERT")]
-    pub tls_cert: Option<String>,
+    /// Path of the PEM certificate chain, leaf first, for TLS on the public port. Set together
+    /// with TLS_KEY_FILE; both blank means plain HTTP. Re-read while running, so a renewal
+    /// needs no restart. The internal port always stays plain.
+    #[arg(long, env = "TLS_CERT_FILE")]
+    pub tls_cert_file: Option<String>,
 
-    /// PEM private key of TLS_CERT.
-    #[arg(long, env = "TLS_KEY", hide_env_values = true)]
-    pub tls_key: Option<String>,
+    /// Path of the PEM private key of TLS_CERT_FILE.
+    #[arg(long, env = "TLS_KEY_FILE")]
+    pub tls_key_file: Option<String>,
 
     /// Base58 Ed25519 public key that verifies tokens issued by the auth service, the
     /// same value as auth's JWT_PUBLIC_KEY. If absent, auth enforcement is disabled
@@ -2439,7 +2439,9 @@ pub async fn serve(
                     let stream = match tokio::time::timeout(header_timeout, tls.accept(io)).await {
                         Ok(Ok(stream)) => {
                             metrics::GATEWAY_TLS_HANDSHAKES_TOTAL
-                                .with_label_values(&[tls::key_exchange_group(stream.get_ref().1)])
+                                .with_label_values(&[private_channel_tls::key_exchange_group(
+                                    stream.get_ref().1,
+                                )])
                                 .inc();
                             stream
                         }
@@ -2517,12 +2519,16 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
     check_limits(&limits)?;
 
-    let tls = tls::acceptor(args.tls_cert.as_deref(), args.tls_key.as_deref())?;
+    let tls = private_channel_tls::acceptor(
+        args.tls_cert_file.as_deref(),
+        args.tls_key_file.as_deref(),
+        private_channel_tls::RELOAD_INTERVAL,
+    )?;
     if tls.is_some() {
         info!("  TLS: on the public port");
     } else {
         warn!(
-            "TLS_CERT and TLS_KEY are blank: the public port serves plain HTTP, \
+            "TLS_CERT_FILE and TLS_KEY_FILE are blank: the public port serves plain HTTP, \
              so tokens, reads and transactions cross in clear text"
         );
     }
@@ -2634,6 +2640,7 @@ mod tests {
         transaction::{Transaction, VersionedTransaction},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -3685,13 +3692,20 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFtDOYyIPImXgCGX
 -----END PRIVATE KEY-----
 ";
 
-    /// A key that does not belong to `TEST_TLS_CERT`.
-    const OTHER_TLS_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpNxy9Mj64eACzYkM
-7qTBi6j+hKMSsLJg/XLlyYEeomahRANCAASWZQgmhEX0rLvF9b6hdVVrrUXRNRvI
-URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
------END PRIVATE KEY-----
-";
+    /// The test pair's files, written once per test process; no test changes them.
+    fn test_tls_files() -> &'static (String, String) {
+        static FILES: OnceLock<(String, String)> = OnceLock::new();
+        FILES.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("pc-gateway-tls-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("tls.crt"), TEST_TLS_CERT).unwrap();
+            std::fs::write(dir.join("tls.key"), TEST_TLS_KEY).unwrap();
+            (
+                dir.join("tls.crt").display().to_string(),
+                dir.join("tls.key").display().to_string(),
+            )
+        })
+    }
 
     /// A gateway whose public listener serves TLS with the test certificate.
     async fn start_tls_gateway(limits: Limits) -> SocketAddr {
@@ -3709,7 +3723,13 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
             )
             .with_limits(limits),
         );
-        let acceptor = tls::acceptor(Some(TEST_TLS_CERT), Some(TEST_TLS_KEY)).unwrap();
+        let (cert_file, key_file) = test_tls_files();
+        let acceptor = private_channel_tls::acceptor(
+            Some(cert_file),
+            Some(key_file),
+            private_channel_tls::RELOAD_INTERVAL,
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -3844,23 +3864,6 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
             "closed after {:?}, before the 200ms header timeout",
             started.elapsed()
         );
-    }
-
-    #[test]
-    fn tls_key_that_does_not_match_the_cert_is_refused() {
-        let refused = tls::acceptor(Some(TEST_TLS_CERT), Some(OTHER_TLS_KEY))
-            .err()
-            .expect("a key that does not match the certificate must be refused");
-        assert!(refused.contains("not a usable pair"), "{refused}");
-    }
-
-    #[test]
-    fn tls_acceptor_prefers_the_hybrid() {
-        let acceptor = tls::acceptor(Some(TEST_TLS_CERT), Some(TEST_TLS_KEY))
-            .unwrap()
-            .unwrap();
-        let first = acceptor.config().crypto_provider().kx_groups[0].name();
-        assert_eq!(first, NamedGroup::X25519MLKEM768);
     }
 
     #[test]

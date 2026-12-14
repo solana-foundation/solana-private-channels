@@ -15,7 +15,7 @@ OBS_SERVICES := cadvisor prometheus grafana
 .PHONY: unit-test integration-test all-test drills drill dvp-client-test
 .PHONY: ci-unit-test ci-integration-test ci-integration-test-prebuilt ci-integration-test-build-test-tree ci-integration-test-indexer
 .PHONY: unit-test-ci integration-test-ci integration-test-ci-prebuilt integration-test-ci-build-test-tree integration-test-ci-indexer integration-test-ci-no-build
-.PHONY: unit-coverage coverage-html all-coverage ci-unit-coverage ci-e2e-coverage confidential-unit-coverage devnet-scripts-test
+.PHONY: unit-coverage coverage-html all-coverage ci-unit-coverage ci-e2e-coverage confidential-unit-coverage devnet-scripts-test tls-unit-test
 .PHONY: yellowstone-prepare yellowstone-build-plugin yellowstone-clean ensure-geyser-plugin
 .PHONY: download-yellowstone-grpc build-geyser-plugin clean-geyser
 .PHONY: generate-operator-keypair build-localnet build-devnet deploy-devnet
@@ -341,6 +341,7 @@ ci-unit-coverage:
 	@$(MAKE) confidential-unit-coverage
 	@$(MAKE) dvp-client-test
 	@$(MAKE) devnet-scripts-test
+	@$(MAKE) tls-unit-test
 
 # The shared confidential crate has no per-dir Makefile; test it by crate.
 confidential-unit-coverage:
@@ -352,6 +353,11 @@ confidential-unit-coverage:
 devnet-scripts-test:
 	@echo "Running devnet-scripts unit tests..."
 	@cargo test -p devnet-scripts --lib
+
+# The TLS acceptor gateway and auth share (certificate reload, key exchange groups).
+tls-unit-test:
+	@echo "Running private-channel-tls unit tests..."
+	@cargo test -p private-channel-tls --lib
 
 ci-e2e-coverage:
 	@echo "Running E2E integration tests with coverage..."

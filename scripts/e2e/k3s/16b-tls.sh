@@ -2,7 +2,8 @@
 # Step 16b: TLS on gateway 8899 and auth 8903 from a self-signed certificate. The deploy's
 # health and sanity phases pass over https; off-host https answers and plain HTTP does not;
 # a client offering only X25519MLKEM768 (Debian 13 curl in the app image) completes the
-# handshake; the blackbox exports the certificate expiry. Ends back on plain HTTP.
+# handshake; the blackbox exports the certificate expiry; a renewed certificate is served
+# with no gateway or auth restart. Ends back on plain HTTP.
 . "$(dirname "$0")/lib.sh"
 progress "STEP $STEP ($E2E_PROFILE) TLS on the public ports"
 extra="$RUN/e2e-$E2E_PROFILE-secrets.extra.yml"
@@ -39,6 +40,20 @@ prom() { hk -n pc-monitoring exec prometheus-pc-kps-prometheus-0 -c prometheus -
 wait_for 180 bash -c "$(declare -f prom hk); E2E_HOST='$E2E_HOST'; prom probe_ssl_earliest_cert_expiry | grep -q '\"value\"'" \
   || die "the blackbox exports no probe_ssl_earliest_cert_expiry"
 ok "blackbox exports the certificate expiry"
+
+# The Secret volume updates in place and both services re-read their files.
+pods() { hk -n $NS get pods -l 'app.kubernetes.io/name in (gateway,auth)' -o jsonpath='{range .items[*]}{.metadata.uid} {.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort; }
+before="$(pods)"
+[[ -n "$before" ]] || die "no gateway or auth pods found"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=$E2E_HOST_IP" \
+  -addext "subjectAltName=IP:$E2E_HOST_IP" -keyout "$RUN/tls2.key" -out "$RUN/tls2.crt" 2>>"$LOG" || die "openssl failed"
+{ echo "tls_cert: |"; sed 's/^/  /' "$RUN/tls2.crt"; echo "tls_key: |"; sed 's/^/  /' "$RUN/tls2.key"; } >"$extra"
+ctl "cat > /tmp/tls2.crt" <"$RUN/tls2.crt"
+deploy renew
+renewed() { for port in 8899 8903; do [[ "$(code --cacert /tmp/tls2.crt "https://$E2E_HOST_IP:$port/health")" == 200 ]] || return 1; done; }
+wait_for 240 renewed || die "8899 and 8903 still serve the old certificate"
+[[ "$(pods)" == "$before" ]] || die "the renewal restarted gateway or auth"
+ok "a renewed certificate is served on 8899 and 8903 with no restart"
 
 rm -f "$extra"
 deploy off

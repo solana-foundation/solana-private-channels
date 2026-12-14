@@ -88,6 +88,7 @@ COPY integration/Cargo.toml ./integration/
 COPY test_utils/Cargo.toml ./test_utils/
 COPY scripts/devnet/Cargo.toml ./scripts/devnet/
 COPY metrics/Cargo.toml ./metrics/
+COPY tls/Cargo.toml ./tls/
 COPY confidential/Cargo.toml ./confidential/
 COPY bench-tps/Cargo.toml ./bench-tps/
 
@@ -100,7 +101,7 @@ RUN mkdir -p private-channel-escrow-program/program/src private-channel-escrow-p
     integration/src gateway/src indexer/src test_utils/src scripts/devnet/src \
     private-channel-escrow-program/clients/rust/src private-channel-withdraw-program/clients/rust/src \
     dvp-swap-program/clients/rust/src \
-    core/src metrics/src auth/src auth/src/bin bench-tps/src confidential/src
+    core/src metrics/src tls/src auth/src auth/src/bin bench-tps/src confidential/src
 RUN touch private-channel-escrow-program/program/src/lib.rs private-channel-escrow-program/tests/integration-tests/src/lib.rs \
     private-channel-escrow-program/tests/transfer-hook-fixture/src/lib.rs \
     private-channel-escrow-program/tests/cpi-forwarder-fixture/src/lib.rs \
@@ -110,7 +111,7 @@ RUN touch private-channel-escrow-program/program/src/lib.rs private-channel-escr
     test_utils/src/lib.rs scripts/devnet/src/lib.rs \
     private-channel-escrow-program/clients/rust/src/lib.rs private-channel-withdraw-program/clients/rust/src/lib.rs \
     dvp-swap-program/clients/rust/src/lib.rs \
-    core/src/lib.rs metrics/src/lib.rs auth/src/lib.rs confidential/src/lib.rs && \
+    core/src/lib.rs metrics/src/lib.rs tls/src/lib.rs auth/src/lib.rs confidential/src/lib.rs && \
     printf 'fn main() {}\n' > bench-tps/src/main.rs && \
     printf 'fn main() {}\n' > auth/src/main.rs && \
     printf 'fn main() {}\n' > auth/src/bin/admin.rs
@@ -143,6 +144,7 @@ COPY core ./core
 COPY gateway ./gateway
 COPY indexer ./indexer
 COPY metrics ./metrics
+COPY tls ./tls
 COPY confidential ./confidential
 COPY auth ./auth
 

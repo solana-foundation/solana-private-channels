@@ -714,6 +714,12 @@ EOF
   rev_case rev_superuser ""
   sed -i -E "s/^postgres_indexer_password: (.*)/postgres_indexer_password: \1new/" "$D/secrets.yml"
   rev_case rev_indexer_superuser "indexer-private-channel indexer-solana operator-private-channel operator-solana pg-backup-indexer "
+  # gateway and auth re-read their TLS files, so a renewal changes no label. Turning TLS on
+  # restarts them anyway, through their new TLS_*_FILE variables.
+  printf 'tls_cert: SNTLtlscert\ntls_key: SNTLtlskey\n' >>"$D/secrets.yml"
+  rev_case rev_tls_on ""
+  sed -i -E "s/^(tls_(cert|key)): (.*)/\1: \3new/" "$D/secrets.yml"
+  rev_case rev_tls_renewal ""
 
   # A standalone --tags deploy renders the tree, labels and override from the same tasks.
   playbook "$TMP/deploy-tasks.log" "$D/deploy.yml" --list-tasks --tags deploy "${args[@]}"

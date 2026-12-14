@@ -228,7 +228,9 @@ Renew before the `tls-cert-expiring` alert (14 days left), or after a key leak.
 1. Get the new chain and key: PEM, chain leaf first, key unencrypted.
 2. Replace `tls_cert` and `tls_key` together, by hand (YAML blocks in `secrets.yml`, or
    Doppler `TLS_CERT` and `TLS_KEY`). The script does not handle them.
-3. Redeploy. Only gateway and auth restart; open connections drop once.
+3. Redeploy. Nothing restarts: gateway and auth serve the new pair to new connections within
+   about a minute (a few on k3s). A pair that does not load is refused with a warning in
+   their logs, and the old one stays.
 4. Check: `openssl s_client -connect <domain>:8899 </dev/null | openssl x509 -noout -enddate`.
 
 ## GHCR PAT

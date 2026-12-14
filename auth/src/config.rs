@@ -34,14 +34,15 @@ pub struct Config {
     #[arg(long, env = "JWT_PUBLIC_KEY_PREVIOUS")]
     pub jwt_public_key_previous: Option<String>,
 
-    /// PEM certificate chain, leaf first, for TLS on AUTH_PORT. Set together with
-    /// TLS_KEY; both blank means plain HTTP.
-    #[arg(long, env = "TLS_CERT")]
-    pub tls_cert: Option<String>,
+    /// Path of the PEM certificate chain, leaf first, for TLS on AUTH_PORT. Set together with
+    /// TLS_KEY_FILE; both blank means plain HTTP. Re-read while running, so a renewal needs
+    /// no restart.
+    #[arg(long, env = "TLS_CERT_FILE")]
+    pub tls_cert_file: Option<String>,
 
-    /// PEM private key of TLS_CERT.
-    #[arg(long, env = "TLS_KEY", hide_env_values = true)]
-    pub tls_key: Option<String>,
+    /// Path of the PEM private key of TLS_CERT_FILE.
+    #[arg(long, env = "TLS_KEY_FILE")]
+    pub tls_key_file: Option<String>,
 
     /// Value for the Access-Control-Allow-Origin header.
     /// Set to the frontend origin in production (e.g. "https://app.private_channel.xyz").

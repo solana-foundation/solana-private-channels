@@ -20,8 +20,6 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
 
-use crate::tls;
-
 /// Pause after an accept error that isn't per-connection. Out of open sockets,
 /// accept fails instantly, and retrying with no pause spins the CPU.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -310,7 +308,7 @@ pub async fn serve(
                             *tls_groups
                                 .lock()
                                 .unwrap()
-                                .entry(tls::key_exchange_group(stream.get_ref().1))
+                                .entry(private_channel_tls::key_exchange_group(stream.get_ref().1))
                                 .or_default() += 1;
                             stream
                         }
@@ -345,13 +343,13 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls;
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, ServerName};
     use rustls::NamedGroup;
     use std::net::SocketAddr;
+    use std::sync::OnceLock;
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -394,18 +392,31 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFtDOYyIPImXgCGX
 -----END PRIVATE KEY-----
 ";
 
-    /// A key that does not belong to `TEST_TLS_CERT`.
-    const OTHER_TLS_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpNxy9Mj64eACzYkM
-7qTBi6j+hKMSsLJg/XLlyYEeomahRANCAASWZQgmhEX0rLvF9b6hdVVrrUXRNRvI
-URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
------END PRIVATE KEY-----
-";
+    /// The test pair's files, written once per test process; no test changes them.
+    fn test_tls_files() -> &'static (String, String) {
+        static FILES: OnceLock<(String, String)> = OnceLock::new();
+        FILES.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("pc-auth-tls-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("tls.crt"), TEST_TLS_CERT).unwrap();
+            std::fs::write(dir.join("tls.key"), TEST_TLS_KEY).unwrap();
+            (
+                dir.join("tls.crt").display().to_string(),
+                dir.join("tls.key").display().to_string(),
+            )
+        })
+    }
 
     /// `start_server`, serving TLS with the test certificate.
     async fn start_tls_server(limits: Limits) -> SocketAddr {
         let app = Router::new().route("/health", get(|| async { StatusCode::OK }));
-        let acceptor = tls::acceptor(Some(TEST_TLS_CERT), Some(TEST_TLS_KEY)).unwrap();
+        let (cert_file, key_file) = test_tls_files();
+        let acceptor = private_channel_tls::acceptor(
+            Some(cert_file),
+            Some(key_file),
+            private_channel_tls::RELOAD_INTERVAL,
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve(listener, app, limits, acceptor));
@@ -503,23 +514,6 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
             "closed after {:?}, before the 200ms header timeout",
             started.elapsed()
         );
-    }
-
-    #[test]
-    fn tls_key_that_does_not_match_the_cert_is_refused() {
-        let refused = tls::acceptor(Some(TEST_TLS_CERT), Some(OTHER_TLS_KEY))
-            .err()
-            .expect("a key that does not match the certificate must be refused");
-        assert!(refused.contains("not a usable pair"), "{refused}");
-    }
-
-    #[test]
-    fn tls_acceptor_prefers_the_hybrid() {
-        let acceptor = tls::acceptor(Some(TEST_TLS_CERT), Some(TEST_TLS_KEY))
-            .unwrap()
-            .unwrap();
-        let first = acceptor.config().crypto_provider().kx_groups[0].name();
-        assert_eq!(first, NamedGroup::X25519MLKEM768);
     }
 
     /// Holds one slot with a keep-alive connection, then asserts a second

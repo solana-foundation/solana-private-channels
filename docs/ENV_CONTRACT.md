@@ -46,7 +46,8 @@ world-readable file:
 - The app image's entrypoint, `/usr/local/bin/with-secrets`, exports `KEY` from the file
   named by `KEY_FILE` (only under `/run/secrets/`), unsets `KEY_FILE`, and execs the
   command. A missing or empty file stops the container, naming `KEY` but never the
-  value. The deploy refuses an app image without this entrypoint.
+  value. The deploy refuses an app image without this entrypoint. `TLS_CERT_FILE` and
+  `TLS_KEY_FILE` pass through as paths: gateway and auth re-read the files to pick up a renewal.
 - Postgres reads `POSTGRES_PASSWORD_FILE` natively, the init SQL and the replica command
   read `X_FILE` when set and `X` otherwise (so raw compose still works), Grafana uses
   `__FILE` and `$__file{}`, and the exporters `DATA_SOURCE_PASS_FILE`.

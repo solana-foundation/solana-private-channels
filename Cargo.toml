@@ -17,6 +17,7 @@ members = [
     "gateway",
     "indexer",
     "metrics",
+    "tls",
     "integration",
     "test_utils",
     "scripts/devnet",

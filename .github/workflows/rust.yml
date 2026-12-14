@@ -125,6 +125,7 @@ jobs:
               - 'private-channel-escrow-program/**'
               - 'private-channel-withdraw-program/**'
               - 'auth/**'
+              - 'tls/**'
             integration:
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -151,6 +152,7 @@ jobs:
               - 'scripts/devnet/**'
               - 'gateway/**'
               - 'auth/**'
+              - 'tls/**'
               # Re-vendoring the DvP client runs its tests via ci-unit-coverage.
               - 'dvp-swap-program/**'
             trident:
@@ -297,6 +299,7 @@ jobs:
             -p test_utils \
             -p devnet-scripts \
             -p auth \
+            -p private-channel-tls \
             -- --check
 
   clippy:
