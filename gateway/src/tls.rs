@@ -2,9 +2,25 @@
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::ServerConfig;
+use rustls::{NamedGroup, ServerConfig, ServerConnection};
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
+
+/// The key exchange group a completed handshake used, from a fixed set so the label cannot
+/// grow. `none` is a resumed TLS 1.2 session, which skips key exchange.
+pub fn key_exchange_group(conn: &ServerConnection) -> &'static str {
+    match conn
+        .negotiated_key_exchange_group()
+        .map(|group| group.name())
+    {
+        Some(NamedGroup::X25519MLKEM768) => "X25519MLKEM768",
+        Some(NamedGroup::X25519) => "X25519",
+        Some(NamedGroup::secp256r1) => "secp256r1",
+        Some(NamedGroup::secp384r1) => "secp384r1",
+        Some(_) => "other",
+        None => "none",
+    }
+}
 
 /// Builds the public listener's acceptor. Both values blank means plain HTTP (`None`). One
 /// without the other, a PEM that does not parse, or a key that does not match the certificate

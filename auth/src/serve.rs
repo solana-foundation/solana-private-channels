@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,12 +20,17 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
 
+use crate::tls;
+
 /// Pause after an accept error that isn't per-connection. Out of open sockets,
 /// accept fails instantly, and retrying with no pause spins the CPU.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// How often to report connections refused at the caps, if there were any.
 const REFUSAL_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How often to report completed TLS handshakes by key exchange group, if there were any.
+const TLS_GROUP_REPORT_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Tunable resource limits for the serve loop. Defaults match the gateway's.
 #[derive(Clone, Copy)]
@@ -168,10 +173,12 @@ pub async fn serve(
     // Bumped from the connection tasks, so these are shared.
     let closed_on_header_timeout = Arc::new(AtomicU64::new(0));
     let failed_tls_handshakes = Arc::new(AtomicU64::new(0));
+    let completed_tls_handshakes: Arc<Mutex<BTreeMap<&'static str, u64>>> = Arc::default();
     let mut refusal_report = tokio::time::interval(REFUSAL_REPORT_INTERVAL);
+    let mut tls_group_report = tokio::time::interval(TLS_GROUP_REPORT_INTERVAL);
 
     loop {
-        // Both branches are cancel-safe, which is what makes losing the race
+        // Every branch is cancel-safe, which is what makes losing the race
         // harmless: `accept` keeps no state across a cancelled poll, so no
         // connection is dropped. Anything added here has to hold that.
         let (stream, peer_addr) = tokio::select! {
@@ -205,6 +212,15 @@ pub async fn serve(
                     );
                     refused_at_global_cap = 0;
                     refused_at_ip_cap = 0;
+                }
+                continue;
+            }
+            _ = tls_group_report.tick() => {
+                // Info, not warn: normal traffic, kept to see how many clients get the
+                // post-quantum hybrid before classic TLS could be refused.
+                let groups = std::mem::take(&mut *completed_tls_handshakes.lock().unwrap());
+                if !groups.is_empty() {
+                    info!(groups = ?groups, "TLS handshakes by key exchange group");
                 }
                 continue;
             }
@@ -253,6 +269,7 @@ pub async fn serve(
         let app = app.clone();
         let header_timeouts = Arc::clone(&closed_on_header_timeout);
         let tls_handshakes = Arc::clone(&failed_tls_handshakes);
+        let tls_groups = Arc::clone(&completed_tls_handshakes);
         let tls = tls.clone();
 
         tokio::spawn(async move {
@@ -289,7 +306,14 @@ pub async fn serve(
                     let handshake =
                         tokio::time::timeout(limits.header_read_timeout, tls.accept(stream)).await;
                     let stream = match handshake {
-                        Ok(Ok(stream)) => stream,
+                        Ok(Ok(stream)) => {
+                            *tls_groups
+                                .lock()
+                                .unwrap()
+                                .entry(tls::key_exchange_group(stream.get_ref().1))
+                                .or_default() += 1;
+                            stream
+                        }
                         Ok(Err(e)) => {
                             tls_handshakes.fetch_add(1, Ordering::Relaxed);
                             debug!("TLS handshake with {peer_addr} failed: {e}");

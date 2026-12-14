@@ -2437,7 +2437,12 @@ pub async fn serve(
                     // it is closed like one that trickles its headers. Plain-HTTP clients and
                     // scanners fail here on every connection: counted, logged at debug only.
                     let stream = match tokio::time::timeout(header_timeout, tls.accept(io)).await {
-                        Ok(Ok(stream)) => stream,
+                        Ok(Ok(stream)) => {
+                            metrics::GATEWAY_TLS_HANDSHAKES_TOTAL
+                                .with_label_values(&[tls::key_exchange_group(stream.get_ref().1)])
+                                .inc();
+                            stream
+                        }
                         Ok(Err(e)) => {
                             debug!("TLS handshake with {ip} failed: {e}");
                             metrics::GATEWAY_REJECTED_TOTAL
@@ -2616,6 +2621,8 @@ mod tests {
     use private_channel_auth::jwt::encoding_key;
     use private_channel_escrow_program_client::PRIVATE_CHANNEL_ESCROW_PROGRAM_ID;
     use private_channel_withdraw_program_client::instructions::WithdrawFundsBuilder;
+    use rustls::crypto::aws_lc_rs::kx_group;
+    use rustls::crypto::SupportedKxGroup;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, ServerName};
     use rustls::NamedGroup;
@@ -3711,13 +3718,14 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
         addr
     }
 
-    /// A TLS client that offers only the post-quantum hybrid, so its handshake fails
-    /// against a server that does not offer X25519MLKEM768.
-    async fn connect_hybrid_only(
+    /// A TLS client that offers only `group`, so its handshake fails against a server
+    /// that does not offer it.
+    async fn connect_offering(
         addr: SocketAddr,
+        group: &'static dyn SupportedKxGroup,
     ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        provider.kx_groups = vec![group];
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from_pem_slice(TEST_TLS_CERT.as_bytes()).unwrap())
@@ -3737,7 +3745,7 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
     async fn tls_listener_serves_a_hybrid_only_client() {
         let addr = start_tls_gateway(Limits::default()).await;
 
-        let mut conn = connect_hybrid_only(addr)
+        let mut conn = connect_offering(addr, kx_group::X25519MLKEM768)
             .await
             .expect("hybrid-only handshake failed");
         let group = conn.get_ref().1.negotiated_key_exchange_group().unwrap();
@@ -3752,6 +3760,35 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
     }
 
     #[tokio::test]
+    async fn tls_handshakes_are_counted_by_key_exchange_group() {
+        let addr = start_tls_gateway(Limits::default()).await;
+
+        for (group, label) in [
+            (kx_group::X25519MLKEM768, "X25519MLKEM768"),
+            (kx_group::X25519, "X25519"),
+        ] {
+            let counter = metrics::GATEWAY_TLS_HANDSHAKES_TOTAL.with_label_values(&[label]);
+            let before = counter.get();
+
+            let mut conn = connect_offering(addr, group).await.unwrap();
+            // The server counts once its side of the handshake ends, which can be after the
+            // client's; the response proves it has.
+            conn.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+
+            // Other tests share the counter, so at least one rather than exactly one.
+            assert!(
+                counter.get() - before >= 1.0,
+                "a {label} handshake was not counted"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn tls_per_ip_connection_cap_refuses_over_limit() {
         let addr = start_tls_gateway(Limits {
             max_connections_per_ip: NonZeroUsize::new(1).unwrap(),
@@ -3760,7 +3797,9 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
         .await;
 
         // Reading the 200 back proves the first connection holds its slot.
-        let mut held = connect_hybrid_only(addr).await.unwrap();
+        let mut held = connect_offering(addr, kx_group::X25519MLKEM768)
+            .await
+            .unwrap();
         held.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
@@ -3770,9 +3809,12 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
 
         // The slot is taken at accept, before the handshake, so the second connection
         // is dropped and never completes one.
-        let over = tokio::time::timeout(Duration::from_secs(2), connect_hybrid_only(addr))
-            .await
-            .expect("over-cap connection should resolve promptly, not hang");
+        let over = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_offering(addr, kx_group::X25519MLKEM768),
+        )
+        .await
+        .expect("over-cap connection should resolve promptly, not hang");
         assert!(
             over.is_err(),
             "a connection over the per-IP cap completed a TLS handshake"
