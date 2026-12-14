@@ -167,8 +167,8 @@ Signers have one key set per role, `ADMIN_*` (the channel admin) and `OPERATOR_*
 withdraw operator's release key). `ADMIN_SIGNER` and `OPERATOR_SIGNER` pick `memory`
 (`*_PRIVATE_KEY`), `vault` (`*_VAULT_ADDR`, `*_VAULT_TOKEN`, `*_VAULT_KEY_NAME`,
 `*_VAULT_PUBKEY`) or `turnkey` (`*_TURNKEY_API_PUBLIC_KEY`, `*_TURNKEY_API_PRIVATE_KEY`,
-`*_TURNKEY_ORGANIZATION_ID`, `*_TURNKEY_PRIVATE_KEY_ID`, `*_TURNKEY_PUBKEY`). `operator-solana` gets only
-`ADMIN_*`; `operator-private-channel` gets both. In the localnet
+`*_TURNKEY_ORGANIZATION_ID`, `*_TURNKEY_PRIVATE_KEY_ID`, `*_TURNKEY_PUBKEY`).
+`operator-solana` gets only `ADMIN_*`; `operator-private-channel` gets both. In the localnet
 `docker-compose.yml` a blank `OPERATOR_PRIVATE_KEY` falls back to `ADMIN_PRIVATE_KEY`, so a
 single-key dev env keeps working; `docker-compose.devnet.yml` has no fallback, and the
 withdraw operator refuses to start without its own key; the remote backends' vars reach a container only through an override, which the
