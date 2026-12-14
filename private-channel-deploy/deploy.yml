@@ -1434,6 +1434,7 @@
         src: "{{ repo_root }}/monitoring/prometheus.yml.j2"
         dest: "{{ monitoring_dir }}/prometheus/prometheus.yml"
         mode: "0644"
+      register: _prom_cfg
 
     - name: Copy blackbox.yml
       ansible.builtin.copy:
@@ -1481,6 +1482,12 @@
       ansible.builtin.shell: "{{ mon_compose_cmd }} restart blackbox-exporter"
       changed_when: true
 
+    # Same for prometheus.yml: /-/reload would re-read the old file through the mount.
+    - name: Restart Prometheus on a config change
+      when: _prom_cfg.changed
+      ansible.builtin.shell: "{{ mon_compose_cmd }} restart prometheus"
+      changed_when: true
+
     # Grafana applies GF_SECURITY_ADMIN_PASSWORD only when it first creates the
     # admin user, so on an existing grafana volume a rotated
     # `grafana_admin_password` would otherwise never take effect.
@@ -1502,20 +1509,6 @@
       until: _prom_ready.status == 200
       retries: 30
       delay: 2
-
-    # Pick up scrape-config edits without losing in-memory scrape state.
-    # Requires --web.enable-lifecycle on the prometheus service (set in
-    # monitoring.compose.yml.j2). 200 = config reloaded, 204 = same config
-    # (no-op, harmless), 403 = lifecycle endpoint not enabled (older
-    # template — the up -d --wait above already restarted the container in
-    # that case, so config is fresh anyway).
-    - name: Reload Prometheus config (picks up scrape-job changes)
-      ansible.builtin.uri:
-        url: "http://127.0.0.1:{{ monitoring_prometheus_port }}/-/reload"
-        method: POST
-        status_code: [ 200, 204, 403 ]
-      register: _prom_reload
-      changed_when: _prom_reload.status in [200, 204]
 
     - name: Verify Grafana is healthy
       ansible.builtin.uri:
