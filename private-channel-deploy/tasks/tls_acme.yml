@@ -24,12 +24,14 @@
   - name: Stop and remove the ACME units outside ACME mode
     when: _pc_tls_mode != 'acme'
     block:
-    - name: Stop the ACME timer and path units
+    # Triggers first, so nothing starts a run, then any run in progress: lego still running
+    # would keep pc-acme from being removed below.
+    - name: Stop the ACME units
       ansible.builtin.systemd:
         name: "{{ item }}"
         state: stopped
-        enabled: false
-      loop: [ pc-acme.timer, pc-acme-install.path ]
+        enabled: "{{ false if item.endswith(('.timer', '.path')) else omit }}"
+      loop: [ pc-acme.timer, pc-acme-install.path, pc-acme.service, pc-acme-install.service ]
       failed_when: false
 
     - name: Remove the ACME unit files

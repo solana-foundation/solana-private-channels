@@ -221,10 +221,12 @@ groups:
             model:
               # Series seen in the last 24h minus series present now, for the
               # blackbox probes and the service scrape jobs (job regex kept in
-              # sync with service-down-scrape). The `or vector(0)` on every
+              # sync with service-down-scrape). Probes count by instance, so a label
+              # that changes on the same target (tls_profile) is not a lost series.
+              # The `or vector(0)` on every
               # operand keeps the expression defined, so this rule itself can
               # never sit in NoData while Prometheus is reachable.
-              expr: ((count(last_over_time(probe_success{job="blackbox-http"}[24h])) or vector(0)) - (count(probe_success{job="blackbox-http"}) or vector(0))) + ((count(last_over_time(up{job=~"private-channel-(indexer|operator)-.*|gateway|(indexer|operator)-(solana|private-channel)|node-exporter"}[24h])) or vector(0)) - (count(up{job=~"private-channel-(indexer|operator)-.*|gateway|(indexer|operator)-(solana|private-channel)|node-exporter"}) or vector(0)))
+              expr: ((count(count by (instance) (last_over_time(probe_success{job="blackbox-http"}[24h]))) or vector(0)) - (count(count by (instance) (probe_success{job="blackbox-http"})) or vector(0))) + ((count(last_over_time(up{job=~"private-channel-(indexer|operator)-.*|gateway|(indexer|operator)-(solana|private-channel)|node-exporter"}[24h])) or vector(0)) - (count(up{job=~"private-channel-(indexer|operator)-.*|gateway|(indexer|operator)-(solana|private-channel)|node-exporter"}) or vector(0)))
               instant: true
               refId: A
           - refId: C
