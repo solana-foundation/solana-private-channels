@@ -2435,15 +2435,27 @@ pub async fn serve(
                 Some(tls) => {
                     // The handshake gets the header timeout too, so a client that stalls in
                     // it is closed like one that trickles its headers. Plain-HTTP clients and
-                    // scanners fail here on every connection: counted, logged at debug only.
-                    let stream = match tokio::time::timeout(header_timeout, tls.accept(io)).await {
-                        Ok(Ok(stream)) => {
+                    // scanners fail here on every connection: counted, logged at debug only. A
+                    // probe or port check that closes without sending a byte is not counted.
+                    let handshake = tokio::time::timeout(header_timeout, async {
+                        if io.inner.peek(&mut [0u8; 1]).await? == 0 {
+                            return Ok(None);
+                        }
+                        tls.accept(io).await.map(Some)
+                    })
+                    .await;
+                    let stream = match handshake {
+                        Ok(Ok(Some(stream))) => {
                             metrics::GATEWAY_TLS_HANDSHAKES_TOTAL
                                 .with_label_values(&[private_channel_tls::key_exchange_group(
                                     stream.get_ref().1,
                                 )])
                                 .inc();
                             stream
+                        }
+                        Ok(Ok(None)) => {
+                            debug!("{ip} closed before the TLS handshake");
+                            return;
                         }
                         Ok(Err(e)) => {
                             debug!("TLS handshake with {ip} failed: {e}");
@@ -3848,6 +3860,11 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFtDOYyIPImXgCGX
             ..Default::default()
         })
         .await;
+        let failed = metrics::GATEWAY_REJECTED_TOTAL.with_label_values(&[TLS_HANDSHAKE]);
+        let before = failed.get();
+
+        // A probe connects and closes without a byte: not a failed handshake.
+        drop(TcpStream::connect(addr).await.unwrap());
 
         // Connect and send nothing, not even a ClientHello.
         let started = Instant::now();
@@ -3864,6 +3881,9 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFtDOYyIPImXgCGX
             "closed after {:?}, before the 200ms header timeout",
             started.elapsed()
         );
+
+        // Only the stall counts. No other test fails a handshake, as the counter is shared.
+        assert_eq!(failed.get() - before, 1.0, "the probe's close was counted");
     }
 
     #[test]

@@ -300,11 +300,21 @@ pub async fn serve(
                 Some(tls) => {
                     // The handshake gets the header timeout too, so a client that stalls
                     // in it is closed like one that trickles its headers. Plain-HTTP
-                    // clients and scanners fail here: counted for the report, debug only.
-                    let handshake =
-                        tokio::time::timeout(limits.header_read_timeout, tls.accept(stream)).await;
+                    // clients and scanners fail here: counted for the report, debug only. A
+                    // probe or port check that closes without sending a byte is not counted.
+                    let handshake = tokio::time::timeout(limits.header_read_timeout, async {
+                        if stream.peek(&mut [0u8; 1]).await? == 0 {
+                            return Ok(None);
+                        }
+                        tls.accept(stream).await.map(Some)
+                    })
+                    .await;
                     let stream = match handshake {
-                        Ok(Ok(stream)) => {
+                        Ok(Ok(None)) => {
+                            debug!("{peer_addr} closed before the TLS handshake");
+                            return;
+                        }
+                        Ok(Ok(Some(stream))) => {
                             *tls_groups
                                 .lock()
                                 .unwrap()
