@@ -193,6 +193,19 @@ if [ "$K3S" = true ]; then
   fi
 fi
 
+# 5) OpenSSH with a post-quantum hybrid key exchange  -----------------------------
+# Every deploy limits the host's sshd to hybrids (tasks/ssh_kex.yml). Checked, not
+# installed: OpenSSH comes with the OS.
+hybrids='mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\.com)?'
+if ! ssh -Q kex 2>/dev/null | grep -xE "$hybrids" >/dev/null; then
+  log "ERROR: OpenSSH here knows no post-quantum hybrid key exchange: it needs 8.5 or later, 8.9 on a control node. See Post-quantum SSH in UPGRADING.md."
+  exit 1
+elif ! ssh -G localhost 2>/dev/null | awk '$1 == "kexalgorithms" {print $2}' | tr , '\n' | grep -xE "$hybrids" >/dev/null; then
+  log "WARNING: ssh knows a hybrid key exchange but does not offer it (OpenSSH 8.5 to 8.8). On a control node, add 'KexAlgorithms +sntrup761x25519-sha512@openssh.com' to ~/.ssh/config, or bootstrap stops at the SSH step. A target host needs nothing more."
+else
+  ok "OpenSSH offers a post-quantum hybrid key exchange"
+fi
+
 log "All prerequisites satisfied."
 if [ "$K3S" = true ]; then
   log "Next: edit inventory.ini + vars/<env>.yml + secrets.yml, then:"
