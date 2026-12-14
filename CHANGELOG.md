@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Breaking
+- The Privy signer backend is removed. Signers are `memory`, `vault` or `turnkey`; `ADMIN_SIGNER`/`OPERATOR_SIGNER=privy` (or `admin_signer`/`operator_signer: privy` in Ansible and Helm) is refused at startup and in preflight. Move a Privy role to another backend first: a new key is a key rotation, see [docs/runbooks/key_rotation.md](docs/runbooks/key_rotation.md)
+
 ## [1.0.0] - 2026-12-02
 
 Devnet release: neither program is deployed on mainnet yet, so a mainnet deploy waits until both are.

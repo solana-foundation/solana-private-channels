@@ -89,7 +89,6 @@ rustls = { workspace = true, optional = true }
 solana-keychain = { version = "1.4.0", default-features = false, features = [
     "memory",
     "vault",
-    "privy",
     "turnkey",
     "sdk-v4",
 ] }

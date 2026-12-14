@@ -53,11 +53,6 @@ pub enum SignerSpec {
         private_key_id: String,
         public_key: String,
     },
-    Privy {
-        app_id: String,
-        app_secret: String,
-        wallet_id: String,
-    },
 }
 
 /// Names the backend only, so a stray `{:?}` never prints a key or token.
@@ -67,7 +62,6 @@ impl std::fmt::Debug for SignerSpec {
             Self::Memory { .. } => "memory",
             Self::Vault { .. } => "vault",
             Self::Turnkey { .. } => "turnkey",
-            Self::Privy { .. } => "privy",
         };
         write!(f, "SignerSpec::{backend}(..)")
     }
@@ -112,20 +106,15 @@ pub fn read_spec(prefix: &str, env: Env) -> Result<SignerSpec, String> {
             private_key_id: r("TURNKEY_PRIVATE_KEY_ID")?,
             public_key: r("TURNKEY_PUBKEY")?,
         },
-        "privy" => SignerSpec::Privy {
-            app_id: r("PRIVY_APP_ID")?,
-            app_secret: r("PRIVY_APP_SECRET")?,
-            wallet_id: r("PRIVY_WALLET_ID")?,
-        },
         other => {
             return Err(format!(
-                "{prefix}_SIGNER={other} is not supported: memory, vault, turnkey or privy"
+                "{prefix}_SIGNER={other} is not supported: memory, vault or turnkey"
             ))
         }
     })
 }
 
-async fn build(spec: SignerSpec) -> Result<Signer, String> {
+fn build(spec: SignerSpec) -> Result<Signer, String> {
     let signer = match spec {
         SignerSpec::Memory { private_key } => Signer::from_memory(&private_key),
         SignerSpec::Vault {
@@ -159,11 +148,6 @@ async fn build(spec: SignerSpec) -> Result<Signer, String> {
             public_key,
             None,
         ),
-        SignerSpec::Privy {
-            app_id,
-            app_secret,
-            wallet_id,
-        } => Signer::from_privy(app_id, app_secret, wallet_id, None).await,
     };
     signer.map_err(|e| e.to_string())
 }
@@ -182,16 +166,14 @@ fn vault_client_with_ca(path: &str) -> Result<Client, String> {
         .map_err(|e| format!("Vault HTTP client: {e}"))
 }
 
-pub async fn load_signer(source: &SignerSource) -> Result<Signer, String> {
+pub fn load_signer(source: &SignerSource) -> Result<Signer, String> {
     match source {
         SignerSource::KeypairFile(path) => {
             Signer::from_memory_file(path).map_err(|e| format!("keypair {path}: {e}"))
         }
         SignerSource::Env(prefix) => {
             let spec = read_spec(prefix, &|name| std::env::var(name).ok())?;
-            build(spec)
-                .await
-                .map_err(|e| format!("{prefix} signer: {e}"))
+            build(spec).map_err(|e| format!("{prefix} signer: {e}"))
         }
     }
 }
@@ -240,12 +222,6 @@ mod tests {
         ("OLD_ADMIN_TURNKEY_PRIVATE_KEY_ID", "i"),
         ("OLD_ADMIN_TURNKEY_PUBKEY", "P"),
     ];
-    const PRIVY: [(&str, &str); 4] = [
-        ("OLD_ADMIN_SIGNER", "privy"),
-        ("OLD_ADMIN_PRIVY_APP_ID", "a"),
-        ("OLD_ADMIN_PRIVY_APP_SECRET", "SNTLps"),
-        ("OLD_ADMIN_PRIVY_WALLET_ID", "w"),
-    ];
     const MEMORY: [(&str, &str); 2] = [
         ("OLD_ADMIN_SIGNER", "memory"),
         ("OLD_ADMIN_PRIVATE_KEY", "SNTLkey"),
@@ -254,7 +230,7 @@ mod tests {
     /// Each backend loads with its full set and names every var missing or blank.
     #[test]
     fn every_backend_requires_each_of_its_vars() {
-        for set in [&VAULT[..], &TURNKEY[..], &PRIVY[..], &MEMORY[..]] {
+        for set in [&VAULT[..], &TURNKEY[..], &MEMORY[..]] {
             assert!(read("OLD_ADMIN", &env_of(set)).is_ok(), "{set:?}");
             for (name, _) in set {
                 let mut vars = env_of(set);
@@ -294,21 +270,21 @@ mod tests {
         vars.insert("OLD_ADMIN_SIGNER".into(), "kms".into());
         assert!(read("OLD_ADMIN", &vars)
             .unwrap_err()
-            .contains("memory, vault, turnkey or privy"));
+            .contains("memory, vault or turnkey"));
         let mut vars = env_of(&VAULT);
         vars.insert("OLD_ADMIN_VAULT_ADDR".into(), "http://vault.invalid".into());
         assert!(read("OLD_ADMIN", &vars).unwrap_err().contains("https://"));
     }
 
-    #[tokio::test]
-    async fn an_unreadable_vault_ca_is_refused_by_name() {
+    #[test]
+    fn an_unreadable_vault_ca_is_refused_by_name() {
         let mut vars = env_of(&VAULT);
         vars.insert(
             "OLD_ADMIN_VAULT_CA_CERT".into(),
             "/nonexistent/ca.pem".into(),
         );
         let spec = read("OLD_ADMIN", &vars).unwrap();
-        let Err(err) = build(spec).await else {
+        let Err(err) = build(spec) else {
             panic!("an unreadable CA must be refused")
         };
         assert!(err.contains("VAULT_CA_CERT /nonexistent/ca.pem"), "{err}");
@@ -316,7 +292,7 @@ mod tests {
 
     #[test]
     fn errors_never_carry_a_value() {
-        for set in [&VAULT[..], &TURNKEY[..], &PRIVY[..], &MEMORY[..]] {
+        for set in [&VAULT[..], &TURNKEY[..], &MEMORY[..]] {
             for (name, _) in set.iter().skip(1) {
                 let mut vars = env_of(set);
                 vars.remove(*name);
@@ -348,14 +324,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("k.json");
         write_keypair_file(&kp, &path).unwrap();
-        let file = load_signer(&SignerSource::KeypairFile(path.to_str().unwrap().into()))
-            .await
-            .unwrap();
+        let file = load_signer(&SignerSource::KeypairFile(path.to_str().unwrap().into())).unwrap();
         assert_eq!(signer_pubkey(&file), kp.pubkey());
         let spec = SignerSpec::Memory {
             private_key: kp.to_base58_string(),
         };
-        assert_eq!(signer_pubkey(&build(spec).await.unwrap()), kp.pubkey());
+        assert_eq!(signer_pubkey(&build(spec).unwrap()), kp.pubkey());
 
         let mut tx = Transaction::new_with_payer(
             &[solana_system_interface::instruction::transfer(

@@ -34,7 +34,7 @@
 - name: Assert each signer backend is known
   ansible.builtin.assert:
     that: lookup('vars', item ~ '_signer', default='memory') in signer_backend_vars
-    fail_msg: "{{ item }}_signer={{ lookup('vars', item ~ '_signer', default='memory') }} must be memory, vault, turnkey or privy."
+    fail_msg: "{{ item }}_signer={{ lookup('vars', item ~ '_signer', default='memory') }} must be memory, vault or turnkey."
   loop: [ admin, operator ]
 
 # Mirrors signer_util's read_role_spec, so a missing var fails here and not
@@ -68,7 +68,7 @@
     that: lookup('vars', item ~ '_signer', default='memory') != 'memory'
     fail_msg: >-
       mainnet refuses the memory signer for {{ item }}: its private key would sit on the
-      host. Set {{ item }}_signer to vault, turnkey or privy.
+      host. Set {{ item }}_signer to vault or turnkey.
   loop: [ admin, operator ]
 
 - name: Refuse a keypair held in Doppler on mainnet

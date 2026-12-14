@@ -166,7 +166,7 @@ sentinel_secrets() {
     postgres_monitoring_password postgres_grafana_password postgres_indexer_password \
     grafana_admin_password ghcr_token yellowstone_token jwt_signing_key jwt_public_key \
     jwt_public_key_previous admin_vault_token operator_vault_token admin_turnkey_api_private_key \
-    operator_turnkey_api_private_key admin_privy_app_secret operator_privy_app_secret; do
+    operator_turnkey_api_private_key; do
     val="SNTL${tag}x${key}"
     printf '%s: %s\n' "$key" "$val" >>"$out"
     printf '%s\n' "$val" >>"$TMP/sentinels.txt"

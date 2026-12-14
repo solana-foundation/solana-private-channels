@@ -58,10 +58,10 @@ compiled_withdraw_program_id: J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi
 monitoring_bind_address: "127.0.0.1:"
 
 # --- Signers -----------------------------------------------------------------
-# Backend per role: memory, vault, turnkey or privy. memory loads the key from
+# Backend per role: memory, vault or turnkey. memory loads the key from
 # <role>_keypair_path (or Doppler <ROLE>_KEYPAIR); mainnet refuses it. Remote
 # backends need <role>_pubkey plus the vars below; secrets among them (vault
-# token, turnkey API private key, privy app secret) go in secrets.yml or Doppler.
+# token, turnkey API private key) go in secrets.yml or Doppler.
 admin_signer: memory
 operator_signer: memory
 # Extra channel admin pubkeys the node accepts, for the admin rotation overlap.
@@ -78,7 +78,6 @@ signer_backend_vars:
   memory: []
   vault: [ vault_addr, vault_token, vault_key_name, pubkey ]
   turnkey: [ turnkey_api_public_key, turnkey_api_private_key, turnkey_organization_id, turnkey_private_key_id, pubkey ]
-  privy: [ privy_app_id, privy_app_secret, privy_wallet_id, pubkey ]
 
 # --- Secret files ------------------------------------------------------------
 # Every secret a container needs, per service directory under
@@ -94,7 +93,6 @@ _pc_signer_secret:
   memory: { key: PRIVATE_KEY, var: pc_ROLE_private_key }
   vault: { key: VAULT_TOKEN, var: ROLE_vault_token }
   turnkey: { key: TURNKEY_API_PRIVATE_KEY, var: ROLE_turnkey_api_private_key }
-  privy: { key: PRIVY_APP_SECRET, var: ROLE_privy_app_secret }
 secret_files:
   postgres-primary:
   - { key: POSTGRES_PASSWORD, value: "{{ postgres_password }}" }

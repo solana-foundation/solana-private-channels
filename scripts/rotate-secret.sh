@@ -38,7 +38,7 @@ case "$key" in
   jwt_signing_key) kind=jwt ;;
   ghcr_token | yellowstone_token | notify_webhook | alert_webhook_url | rpc_url | fallback_rpc_url | \
   gateway_whitelist_rpc_url | admin_vault_token | operator_vault_token | admin_turnkey_api_private_key | \
-  operator_turnkey_api_private_key | admin_privy_app_secret | operator_privy_app_secret) kind=supplied ;;
+  operator_turnkey_api_private_key) kind=supplied ;;
   *) echo "ERROR: unknown secret key '$key'" >&2; exit 2 ;;
 esac
 

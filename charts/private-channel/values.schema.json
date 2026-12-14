@@ -142,16 +142,14 @@
           "enum": [
             "memory",
             "vault",
-            "turnkey",
-            "privy"
+            "turnkey"
           ]
         },
         "operatorSigner": {
           "enum": [
             "memory",
             "vault",
-            "turnkey",
-            "privy"
+            "turnkey"
           ]
         }
       }

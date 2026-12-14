@@ -81,9 +81,7 @@ pub async fn run(
     };
 
     // Library callers skip the binary, so load signers here too; a second call is a no-op.
-    crate::operator::init_signers()
-        .await
-        .map_err(OperatorError::InvalidConfig)?;
+    crate::operator::init_signers().map_err(OperatorError::InvalidConfig)?;
     crate::operator::SignerUtil::require_operator_signer(common_config.program_type)
         .map_err(OperatorError::InvalidConfig)?;
 

@@ -120,7 +120,7 @@ test_compose_interpolation() {
 
   for json in "$local_json" "$devnet_json"; do
     # The deposit operator signs as the channel admin only and never holds a release key.
-    jq -e '.services["operator-solana"].environment | keys | map(select(test("^OPERATOR_(SIGNER|PRIVATE_KEY|VAULT_|TURNKEY_|PRIVY_)"))) | length == 0' \
+    jq -e '.services["operator-solana"].environment | keys | map(select(test("^OPERATOR_(SIGNER|PRIVATE_KEY|VAULT_|TURNKEY_)"))) | length == 0' \
       <<<"$json" >/dev/null || fail "operator-solana carries an OPERATOR_* signer var"
     [[ "$(jq -r '.services["operator-private-channel"].environment.OPERATOR_SIGNER' <<<"$json")" == memory ]] \
       || fail "operator-private-channel OPERATOR_SIGNER not taken from the env file"

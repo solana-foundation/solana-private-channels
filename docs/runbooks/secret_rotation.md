@@ -93,7 +93,6 @@ read -rs NEW && printf '%s' "$NEW" | scripts/rotate-secret.sh ghcr_token --value
 | `yellowstone_token` | supplied | indexer-solana | Off localnet only |
 | `admin_vault_token`, `operator_vault_token` | supplied | operators | See [Signer secrets](#signer-secrets) |
 | `admin_turnkey_api_private_key`, `operator_turnkey_api_private_key` | supplied | operators | |
-| `admin_privy_app_secret`, `operator_privy_app_secret` | supplied | operators | |
 | `escrow_confidential_keys` (`ESCROW_CONFIDENTIAL_KEYS`) | supplied, not in the script | indexer-solana, both operators | Never rotate once an escrow account is configured: deposits would become unreadable. See [confidential_transfers.md](confidential_transfers.md) |
 
 `ghcr_user` is not rotated by the script: change it by hand together with the token.
@@ -267,13 +266,13 @@ cd private-channel-deploy && ansible-playbook deploy.yml -l <group>
 
 ## Signer secrets
 
-The Vault token, Turnkey API private key or Privy app secret of a remote signer. The
+The Vault token or Turnkey API private key of a remote signer. The
 signing key itself does not change, so nothing happens on chain.
 
-1. Issue the new credential at the provider (a new Vault token with the same policy, a new
-   Turnkey API key pair, a new Privy app secret).
+1. Issue the new credential at the provider (a new Vault token with the same policy, or a new
+   Turnkey API key pair).
 2. `read -rs NEW && printf '%s' "$NEW" | scripts/rotate-secret.sh admin_vault_token --value-stdin; unset NEW`
-   (or the operator, Turnkey or Privy key). A new Turnkey API key pair also changes
+   (or the operator or Turnkey key). A new Turnkey API key pair also changes
    `<role>_turnkey_api_public_key` in vars.
 3. Redeploy. Only the operators that read it are recreated.
 4. Revoke the old credential.
