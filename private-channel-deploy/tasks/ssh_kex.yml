@@ -79,14 +79,18 @@
     - name: Validate the sshd config
       ansible.builtin.command: sshd -t
       changed_when: false
+      check_mode: false
 
     # Catches a missing Include line, or an earlier file that sets KexAlgorithms.
     - name: Read the key exchanges sshd will offer
       ansible.builtin.command: sshd -T
       register: _ssh_kex_effective
       changed_when: false
+      check_mode: false
 
+    # In check mode a changed drop-in is not written, so sshd -T shows the old config.
     - name: Assert sshd will offer exactly the hybrids
+      when: not (ansible_check_mode and _ssh_kex_written.changed)
       vars:
         _offered: "{{ _ssh_kex_effective.stdout_lines | select('match', '^kexalgorithms ') | map('split', ' ') | map('last') | first | default('') }}"
       ansible.builtin.assert:
