@@ -214,6 +214,9 @@ COPY indexer/config /etc/private_channel/config
 # so secrets reach the binaries without sitting in the container config.
 COPY --chmod=0755 scripts/with-secrets.sh /usr/local/bin/with-secrets
 
+# OPENSSL_CONF for tls_outgoing_openssl_hybrid_only: OpenSSL clients offer only X25519MLKEM768.
+COPY --chmod=0644 scripts/openssl-hybrid-only.cnf /etc/ssl/pc-hybrid-only.cnf
+
 # Create data directory for RocksDB
 RUN mkdir -p /data && chown private_channel:private_channel /data
 

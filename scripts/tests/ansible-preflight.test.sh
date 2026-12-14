@@ -537,6 +537,17 @@ test_tls_pair() {
   # A registry other than ghcr.io skips the GHCR token check, which would call GitHub.
   expect_pass tls_pair_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
     -e "{\"tls_cert\": \"$cert\", \"tls_key\": \"$key\"}"
+  # ACME takes an IP or a domain, never alongside a supplied pair; hybrid-only inbound needs TLS.
+  expect_refused tls_acme_with_cert "not both" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e tls_acme_name=203.0.113.7 -e "{\"tls_cert\": \"$cert\", \"tls_key\": \"$key\"}"
+  expect_refused tls_acme_bad_name "neither an IP address nor a domain" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e 'tls_acme_name=not a name'
+  expect_refused tls_hybrid_only_without_tls "needs TLS" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e tls_inbound_hybrid_only=true
+  expect_pass tls_acme_ip_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
+    -e tls_acme_name=203.0.113.7 -e tls_inbound_hybrid_only=true
+  expect_pass tls_acme_domain_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
+    -e tls_acme_name=rpc.example.com
 }
 
 # Secret files: right value, right owner and mode, exact set, stale files removed,
@@ -715,9 +726,12 @@ EOF
   sed -i -E "s/^postgres_indexer_password: (.*)/postgres_indexer_password: \1new/" "$D/secrets.yml"
   rev_case rev_indexer_superuser "indexer-private-channel indexer-solana operator-private-channel operator-solana pg-backup-indexer "
   # gateway and auth re-read their TLS files, so a renewal changes no label. Turning TLS on
-  # restarts them anyway, through their new TLS_*_FILE variables.
+  # restarts them anyway, through their new TLS_*_FILE variables. The pair lives outside the
+  # secrets, in the TLS dir mounted at /run/tls.
   printf 'tls_cert: SNTLtlscert\ntls_key: SNTLtlskey\n' >>"$D/secrets.yml"
   rev_case rev_tls_on ""
+  asroot grep -q SNTLtlskey "$host/tls/live/tls.key" || fail "manual TLS did not write the key to the TLS dir"
+  asroot test -e "$host/secrets/gateway/TLS_CERT" && fail "the TLS pair is still a gateway secret file"
   sed -i -E "s/^(tls_(cert|key)): (.*)/\1: \3new/" "$D/secrets.yml"
   rev_case rev_tls_renewal ""
 

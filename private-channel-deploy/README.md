@@ -140,12 +140,17 @@ GHCR docs: [ref](https://docs.github.com/en/packages/working-with-a-github-packa
 
 ### TLS
 
-gateway (8899) and auth (8903) serve TLS once `tls_cert` and `tls_key` are set (Doppler `TLS_CERT`, `TLS_KEY`). With neither, they serve plain HTTP and log a warning at startup; off localnet the deploy warns too. One certificate covers both ports; clients switch to `https://` on the same ports, at a name the certificate carries (`domain`).
+gateway (8899) and auth (8903) serve TLS from one certificate, obtained one of two ways. With neither set, they serve plain HTTP and log a warning at startup; off localnet the deploy warns too. Clients switch to `https://` on the same ports, at the IP or name the certificate carries.
 
-- `tls_cert` is the full PEM chain, leaf first; `tls_key` its unencrypted PEM key. Prefer ECDSA P-256: every handshake signs once, and the per-IP caps limit open connections, not handshakes.
-- Both offer the post-quantum hybrid key exchange (X25519MLKEM768) and still accept classic TLS from older clients. The gateway's internal port stays plain.
-- To renew, replace both values and redeploy. Nothing restarts: gateway and auth re-read the files and serve the new pair within about a minute (a few on k3s). The `tls-cert-expiring` alert fires 14 days before expiry.
-- Only the Ansible deploys (compose and k3s) turn it on; a raw `docker compose` stack stays on plain HTTP.
+- **ACME (automatic), `tls_acme_name` in `vars/<env>.yml`:** the host's public IP, or a domain that resolves to it. lego on the host gets the certificate from Let's Encrypt (`tls_acme_server`) and renews it twice a day when due. An IP certificate lasts 6 days and renews at about half its life; a domain one follows the CA's default (90 days) unless `tls_acme_profile` names another. Optional `tls_acme_email` for the account.
+  - Port 80 must be reachable from the internet: Let's Encrypt proves control of the IP or domain over HTTP on port 80, from addresses it does not publish, so the rule cannot be narrower. Nothing listens there except during a check.
+  - lego runs as the unprivileged `pc-acme` user in a locked-down systemd unit (`pc-acme.service`): it may bind port 80 and write `/var/lib/pc-acme`, nothing else, and never sees the kubeconfig or the app secrets. A separate root unit (`pc-acme-install`) installs each new pair.
+  - If renewal fails, `tls-cert-renewal-failing` fires with under 2 days left; `journalctl -u pc-acme.service` on the host says why.
+- **Manual, `tls_cert` and `tls_key` in `secrets.yml` (Doppler `TLS_CERT`, `TLS_KEY`):** the full PEM chain, leaf first, and its unencrypted PEM key. To renew, replace both and redeploy. `tls-cert-expiring` fires 14 days before expiry.
+- Either way, gateway and auth re-read the pair every 30 s from `/run/tls` (compose: `{{ host_data_dir }}/tls/live`; k3s: the `pc-tls` Secret), so a renewal restarts nothing. Prefer ECDSA P-256 for a manual certificate (ACME uses it): every handshake signs once, and the per-IP caps limit open connections, not handshakes.
+- Both ports offer the post-quantum hybrid key exchange (X25519MLKEM768) and still accept classic TLS. The gateway's internal port stays plain.
+- Three switches, off by default, refuse classic key exchange where we only prefer the hybrid: `tls_inbound_hybrid_only` (gateway and auth refuse classic-only clients, TLS 1.3 only), `tls_outgoing_rustls_hybrid_only` (the gateway's whitelist RPC client, Yellowstone) and `tls_outgoing_openssl_hybrid_only` (signers, Solana RPC, webhooks). Flip the two outgoing ones together. [docs/PQC_TRACKER.md](../docs/PQC_TRACKER.md) says when each can flip.
+- Only the Ansible deploys (compose and k3s) turn TLS on; a raw `docker compose` stack stays on plain HTTP.
 
 ### Verifying image signatures
 

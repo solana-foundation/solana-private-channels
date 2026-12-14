@@ -32,6 +32,15 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "inboundHybridOnly": {
+          "type": "boolean"
+        },
+        "outgoingRustlsHybridOnly": {
+          "type": "boolean"
+        },
+        "outgoingOpensslHybridOnly": {
+          "type": "boolean"
         }
       }
     },

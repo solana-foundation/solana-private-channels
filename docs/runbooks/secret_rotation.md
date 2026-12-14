@@ -223,7 +223,13 @@ phase resets the stored password on every deploy. Log in as `admin` with the new
 
 ## TLS certificate
 
-Renew before the `tls-cert-expiring` alert (14 days left), or after a key leak.
+With `tls_acme_name`, lego renews on its own and nothing here applies. After a key leak, force a
+new key and certificate on the host: `sudo rm -rf /var/lib/pc-acme/certificates`, then
+`sudo systemctl start pc-acme.service`. If `tls-cert-renewal-failing` fires,
+`journalctl -u pc-acme.service` says why; port 80 must be reachable from the internet.
+
+With `tls_cert` and `tls_key`, renew before the `tls-cert-expiring` alert (14 days left), or
+after a key leak:
 
 1. Get the new chain and key: PEM, chain leaf first, key unencrypted.
 2. Replace `tls_cert` and `tls_key` together, by hand (YAML blocks in `secrets.yml`, or

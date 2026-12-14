@@ -129,33 +129,65 @@ done
 render_setup localnet localnet && check_setup localnet
 echo "ok: rendered compose (1, 2, 3, 5)"
 
-# TLS: with a certificate, gateway and auth read TLS_CERT and TLS_KEY from files and their
-# healthchecks speak https; without one (every setup above), neither.
+# TLS: manual or ACME, gateway and auth read the pair from /run/tls, mounted read-only from the
+# host's TLS dir and never from their secrets, and their healthchecks speak https. Without TLS
+# (every setup above), none of that.
+check_tls() {
+  local name="$1" config="$TMP/$1/config.json"
+  for svc in gateway auth; do
+    [[ "$(jq -r ".services.$svc.environment.TLS_CERT_FILE" "$config")" == /run/tls/tls.crt ]] \
+      || fail "$name: $svc TLS_CERT_FILE is not /run/tls/tls.crt"
+    [[ "$(jq -r ".services.$svc.environment.TLS_KEY_FILE" "$config")" == /run/tls/tls.key ]] \
+      || fail "$name: $svc TLS_KEY_FILE is not /run/tls/tls.key"
+    jq -e --arg src "$TMP/host/tls/live" ".services.$svc.volumes[] | select(.target == \"/run/tls\" and .source == \$src and .read_only)" \
+      "$config" >/dev/null || fail "$name: $svc does not mount the TLS dir read-only at /run/tls"
+    jq -r ".services.$svc.healthcheck.test[1]" "$config" | grep -q 'https://localhost' \
+      || fail "$name: $svc healthcheck is not https"
+  done
+  if jq -e '[.[][] | .key] | any(startswith("TLS_"))' "$TMP/$name/secret_files.json" >/dev/null; then
+    fail "$name: the TLS pair is in secret_files"
+  fi
+}
 tls_vars="$(jq -cn '{tls_cert: "-----BEGIN CERTIFICATE-----\nSNTLtlscert\n-----END CERTIFICATE-----",
   tls_key: "-----BEGIN PRIVATE KEY-----\nSNTLtlskey\n-----END PRIVATE KEY-----"}')"
 printf 'SNTLtlscert\nSNTLtlskey\n' >>"$TMP/sentinels.txt"
-if render_setup devnet-tls devnet -e "$tls_vars"; then
-  check_setup devnet-tls
-  for svc in gateway auth; do
-    for key in TLS_CERT TLS_KEY; do
-      if [[ "$(jq -r ".services.$svc.environment.${key}_FILE" "$TMP/devnet-tls/config.json")" != "/run/secrets/$key" ]]; then
-        fail "devnet-tls: $svc has no ${key}_FILE"
-      fi
-    done
-    if ! jq -r ".services.$svc.healthcheck.test[1]" "$TMP/devnet-tls/config.json" | grep -q 'https://localhost'; then
-      fail "devnet-tls: $svc healthcheck is not https"
-    fi
-  done
-fi
+render_setup devnet-tls devnet -e "$tls_vars" && check_setup devnet-tls && check_tls devnet-tls
+render_setup devnet-acme devnet -e tls_acme_name=203.0.113.7 && check_setup devnet-acme && check_tls devnet-acme
 for svc in gateway auth; do
   if jq -e ".services.$svc.environment | has(\"TLS_CERT_FILE\") or has(\"TLS_KEY_FILE\")" "$TMP/localnet/config.json" >/dev/null; then
     fail "localnet: $svc reads TLS files without a certificate"
+  fi
+  if jq -e ".services.$svc.volumes[]? | select(.target == \"/run/tls\")" "$TMP/localnet/config.json" >/dev/null; then
+    fail "localnet: $svc mounts /run/tls without a certificate"
   fi
   if jq -r ".services.$svc.healthcheck.test[1]" "$TMP/localnet/config.json" | grep -q 'https://'; then
     fail "localnet: $svc healthcheck is https without a certificate"
   fi
 done
 echo "ok: TLS files and healthchecks"
+
+# The three post-quantum switches reach exactly the services they govern, and are off by default.
+if render_setup devnet-pq devnet -e tls_acme_name=203.0.113.7 -e tls_inbound_hybrid_only=true \
+  -e tls_outgoing_rustls_hybrid_only=true -e tls_outgoing_openssl_hybrid_only=true; then
+  config="$TMP/devnet-pq/config.json"
+  has_env() { [[ "$(jq -r ".services[\"$1\"].environment[\"$2\"] // empty" "$config")" == "$3" ]]; }
+  for svc in gateway auth; do
+    has_env "$svc" TLS_HYBRID_ONLY 1 || fail "devnet-pq: $svc lacks TLS_HYBRID_ONLY=1"
+  done
+  for svc in gateway indexer-solana indexer-private-channel operator-solana operator-private-channel; do
+    has_env "$svc" TLS_OUTGOING_HYBRID_ONLY 1 || fail "devnet-pq: $svc lacks TLS_OUTGOING_HYBRID_ONLY=1"
+  done
+  has_env write-node TLS_OUTGOING_HYBRID_ONLY "" || fail "devnet-pq: write-node has TLS_OUTGOING_HYBRID_ONLY"
+  for svc in write-node read-node gateway auth indexer-solana operator-private-channel; do
+    has_env "$svc" OPENSSL_CONF /etc/ssl/pc-hybrid-only.cnf || fail "devnet-pq: $svc lacks the hybrid-only OPENSSL_CONF"
+  done
+  has_env postgres-primary OPENSSL_CONF "" || fail "devnet-pq: postgres-primary has OPENSSL_CONF"
+fi
+if jq -e '[.services[].environment // {} | keys[]] | any(. == "TLS_HYBRID_ONLY" or . == "TLS_OUTGOING_HYBRID_ONLY" or . == "OPENSSL_CONF")' \
+  "$TMP/devnet-acme/config.json" >/dev/null; then
+  fail "devnet-acme: a post-quantum switch is on by default"
+fi
+echo "ok: post-quantum switches"
 
 # 4. Raw compose dual mode against the golden config from before secret files.
 # The intended changes are dropped from both sides and checked on their own.

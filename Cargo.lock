@@ -6383,6 +6383,7 @@ dependencies = [
  "private-channel-core",
  "private-channel-escrow-program-client",
  "private-channel-metrics",
+ "private-channel-tls",
  "private-channel-withdraw-program-client",
  "reqwest 0.12.28",
  "rustls",

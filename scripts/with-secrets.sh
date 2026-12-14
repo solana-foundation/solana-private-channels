@@ -15,9 +15,8 @@ names=$(awk 'BEGIN { for (k in ENVIRON) print k }')
 
 for name in $names; do
   # Upper-case NAME_FILE with a single underscore before FILE (Grafana's __FILE is not ours).
-  # The binaries read the named ones themselves; TLS re-reads its files to pick up a renewal.
   case "$name" in
-    *__FILE | ADMIN_KEYPAIR_FILE | INSTANCE_SEED_FILE | TLS_CERT_FILE | TLS_KEY_FILE) continue ;;
+    *__FILE | ADMIN_KEYPAIR_FILE | INSTANCE_SEED_FILE) continue ;;
     *_FILE) ;;
     *) continue ;;
   esac

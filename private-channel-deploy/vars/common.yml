@@ -88,8 +88,24 @@ signer_backend_vars:
 # gets no file and no KEY_FILE, so the base compose default applies.
 # The rendered .env keeps these keys present but empty.
 _pc_remote_rpc: "{{ network | default('localnet') != 'localnet' }}"
-# gateway and auth serve TLS on their public ports once tls_cert is set (secret_asserts pairs it with tls_key).
-_pc_public_scheme: "{{ 'https' if (tls_cert | default('') | trim | length > 0) else 'http' }}"
+# TLS on the gateway and auth public ports: acme (tls_acme_name, renewed on the host by lego),
+# manual (tls_cert and tls_key, which secret_asserts pairs) or off.
+_pc_tls_mode: >-
+  {{ 'acme' if (tls_acme_name | default('') | trim | length > 0)
+     else ('manual' if (tls_cert | default('') | trim | length > 0) else 'off') }}
+_pc_public_scheme: "{{ 'http' if _pc_tls_mode == 'off' else 'https' }}"
+# Both modes leave the pair here, outside the secret files the deploy rewrites, and gateway and
+# auth re-read it from /run/tls. Root 0700 above a 0755 live/ the containers mount.
+_pc_tls_dir: "{{ host_data_dir }}/tls"
+# An IP certificate must use the shortlived profile (6 days); a domain takes the CA's default
+# unless tls_acme_profile names one.
+_pc_acme_is_ip: "{{ (tls_acme_name | default('') | trim) is match('^[0-9.]+$|^[0-9a-fA-F:]+$') }}"
+_pc_acme_profile: "{{ 'shortlived' if (_pc_acme_is_ip | bool) else (tls_acme_profile | default('') | trim) }}"
+_pc_versions: "{{ lookup('file', repo_root ~ '/versions.env') }}"
+lego_version: "{{ _pc_versions | regex_search('(?m)^LEGO_VERSION=(\\S+)', '\\1') | first }}"
+lego_sha256:
+  amd64: "{{ _pc_versions | regex_search('(?m)^LEGO_SHA256_AMD64=(\\S+)', '\\1') | first }}"
+  arm64: "{{ _pc_versions | regex_search('(?m)^LEGO_SHA256_ARM64=(\\S+)', '\\1') | first }}"
 _pc_indexer_db_url: "postgres://{{ postgres_indexer_user }}:{{ postgres_indexer_password }}@postgres-indexer:5432/{{ postgres_indexer_db }}"
 # The one secret each signer backend needs, as the env key suffix and its deploy var.
 _pc_signer_secret:
@@ -121,8 +137,6 @@ secret_files:
   - { key: JWT_PUBLIC_KEY_PREVIOUS, value: "{{ jwt_public_key_previous | default('', true) if (gateway_enforce_jwt | default(true) | bool) else '' }}" }
   - { key: AUTH_DATABASE_URL, value: "postgres://private_channel_gateway:{{ postgres_gateway_password }}@postgres-primary:5432/{{ postgres_db }}" }
   - { key: GATEWAY_WHITELIST_RPC_URL, value: "{{ gateway_whitelist_rpc_url | default('') }}" }
-  - { key: TLS_CERT, value: "{{ tls_cert | default('') | trim }}" }
-  - { key: TLS_KEY, value: "{{ tls_key | default('') | trim }}" }
   auth-migrate:
   - { key: AUTH_DATABASE_URL, value: "postgres://private_channel_auth_owner:{{ postgres_auth_owner_password }}@postgres-primary:5432/{{ postgres_db }}" }
   auth:
@@ -130,8 +144,6 @@ secret_files:
   - { key: JWT_SIGNING_KEY, value: "{{ jwt_signing_key if (gateway_enforce_jwt | default(true) | bool) else '' }}" }
   - { key: JWT_PUBLIC_KEY, value: "{{ jwt_public_key if (gateway_enforce_jwt | default(true) | bool) else '' }}" }
   - { key: JWT_PUBLIC_KEY_PREVIOUS, value: "{{ jwt_public_key_previous | default('', true) if (gateway_enforce_jwt | default(true) | bool) else '' }}" }
-  - { key: TLS_CERT, value: "{{ tls_cert | default('') | trim }}" }
-  - { key: TLS_KEY, value: "{{ tls_key | default('') | trim }}" }
   indexer-solana:
   - { key: DATABASE_URL, value: "{{ _pc_indexer_db_url }}" }
   - { key: COMMON_RPC_URL, value: "{{ rpc_url if (_pc_remote_rpc | bool) else '' }}" }
@@ -166,14 +178,11 @@ secret_files:
 # listed uses all of its secrets. Postgres uses its passwords only at initdb (the deploy
 # applies changes by ALTER ROLE and the replica passfile), and the replica re-reads its
 # files from the live mount on each start. Grafana's admin password is reset by grafana-cli.
-# gateway and auth re-read their TLS files while running, so a renewal restarts neither.
 secrets_rev_keys:
   postgres-primary: []
   postgres-indexer: []
   postgres-replica: []
   mon-grafana: [ POSTGRES_GRAFANA_PASSWORD, ALERT_WEBHOOK_URL ]
-  gateway: "{{ secret_files.gateway | map(attribute='key') | reject('in', ['TLS_CERT', 'TLS_KEY']) | list }}"
-  auth: "{{ secret_files.auth | map(attribute='key') | reject('in', ['TLS_CERT', 'TLS_KEY']) | list }}"
 _pc_operator_solana_secrets:
   - { key: DATABASE_URL, value: "{{ _pc_indexer_db_url }}" }
   - { key: COMMON_SOURCE_RPC_URL, value: "{{ rpc_url if (_pc_remote_rpc | bool) else '' }}" }
@@ -211,6 +220,26 @@ gateway_max_forwarded_reads: 768
 # Max Mainnet reads per second the withdraw whitelist check makes; past it, or past one
 # client IP's tenth of it, withdrawals go unchecked.
 gateway_whitelist_reads_per_second: 20
+
+# TLS on gateway (8899) and auth (8903); see the TLS section of private-channel-deploy/README.md.
+# ACME: the host's public IP, or a domain that resolves to it. When set, lego on the host gets
+# and renews the certificate (port 80 must be reachable from the internet); tls_cert and
+# tls_key stay empty.
+tls_acme_name: ""
+# Optional contact on the ACME account.
+tls_acme_email: ""
+tls_acme_server: https://acme-v02.api.letsencrypt.org/directory
+# Control-node path of a CA bundle that signs tls_acme_server's HTTPS certificate (Pebble in tests).
+tls_acme_ca_file: ""
+# ACME profile for a domain; empty takes the CA's default. An IP always uses shortlived.
+tls_acme_profile: ""
+# Post-quantum switches, off by default; docs/PQC_TRACKER.md says when each can flip.
+# gateway and auth accept only X25519MLKEM768 (TLS 1.3): classic-only clients are refused.
+tls_inbound_hybrid_only: false
+# rustls clients (the gateway's whitelist RPC client, Yellowstone) offer only X25519MLKEM768.
+tls_outgoing_rustls_hybrid_only: false
+# OpenSSL clients (signers, Solana RPC, webhooks, curl) offer only X25519MLKEM768.
+tls_outgoing_openssl_hybrid_only: false
 
 # --- Health phase tuning ---
 # Per-service probe budget. With backoff inside the retry loop this gives

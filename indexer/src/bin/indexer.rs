@@ -261,6 +261,14 @@ fn map_env_to_config_path(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
+    // Yellowstone's rustls client: aws-lc-rs offers the post-quantum hybrid (X25519MLKEM768),
+    // and TLS_OUTGOING_HYBRID_ONLY=1 makes it the only key exchange offered.
+    #[cfg(feature = "datasource-yellowstone")]
+    let _ = private_channel_tls::client_provider(
+        std::env::var("TLS_OUTGOING_HYBRID_ONLY").is_ok_and(|value| value == "1"),
+    )
+    .install_default();
+
     // Load configuration with figment: TOML file -> env vars
     // Environment variables override TOML config values
     let figment = Figment::new()

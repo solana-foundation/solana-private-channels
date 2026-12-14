@@ -425,6 +425,7 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFtDOYyIPImXgCGX
             Some(cert_file),
             Some(key_file),
             private_channel_tls::RELOAD_INTERVAL,
+            false,
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

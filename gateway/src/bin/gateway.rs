@@ -12,11 +12,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     private_channel_gateway::metrics::init();
     private_channel_metrics::start_metrics_server(metrics_port);
 
+    let args = Args::parse();
     // aws-lc-rs offers the post-quantum hybrid key exchange (X25519MLKEM768); ring does not.
-    rustls::crypto::aws_lc_rs::default_provider()
+    private_channel_tls::client_provider(args.tls_outgoing_hybrid_only)
         .install_default()
         .expect("install default crypto provider");
 
-    let args = Args::parse();
     run(args).await
 }

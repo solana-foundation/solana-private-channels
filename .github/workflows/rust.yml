@@ -140,6 +140,7 @@ jobs:
               - 'test_utils/**'
               - 'private-channel-escrow-program/**'
               - 'private-channel-withdraw-program/**'
+              - 'tls/**'
             core_indexer:
               - 'Cargo.toml'
               - 'Cargo.lock'

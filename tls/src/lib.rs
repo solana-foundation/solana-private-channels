@@ -6,7 +6,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{NamedGroup, ServerConfig, ServerConnection};
+use rustls::{NamedGroup, ServerConfig, ServerConnection, SupportedProtocolVersion};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
@@ -21,11 +21,13 @@ pub const RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 /// HTTP (`None`). One without the other, a file that cannot be read, a PEM that does not parse,
 /// or a key that does not match the certificate is an error, so a broken setting never falls
 /// back to plain HTTP. The aws-lc-rs provider is passed in rather than taken from the process
-/// default, so the post-quantum hybrid (X25519MLKEM768) is always offered.
+/// default, so the post-quantum hybrid (X25519MLKEM768) is always offered. With `hybrid_only`,
+/// it is the only key exchange accepted, over TLS 1.3, so a classic-only client is refused.
 pub fn acceptor(
     cert_file: Option<&str>,
     key_file: Option<&str>,
     reload_every: Duration,
+    hybrid_only: bool,
 ) -> Result<Option<TlsAcceptor>, String> {
     let cert_file = cert_file.map(str::trim).filter(|value| !value.is_empty());
     let key_file = key_file.map(str::trim).filter(|value| !value.is_empty());
@@ -40,14 +42,20 @@ pub fn acceptor(
         }
     };
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(client_provider(hybrid_only));
     let files = read_files(&cert_file, &key_file)?;
     let current = Arc::new(CurrentPair(RwLock::new(Arc::new(certified_key(
         &files, &provider,
     )?))));
 
+    // X25519MLKEM768 exists only in TLS 1.3.
+    let versions: &[&SupportedProtocolVersion] = if hybrid_only {
+        &[&rustls::version::TLS13]
+    } else {
+        rustls::DEFAULT_VERSIONS
+    };
     let mut config = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .map_err(|e| format!("TLS setup failed: {e}"))?
         .with_no_client_auth()
         .with_cert_resolver(current.clone());
@@ -121,6 +129,17 @@ async fn reload(
             }
         }
     }
+}
+
+/// The aws-lc-rs provider, which prefers X25519MLKEM768 and still offers classic groups.
+/// With `hybrid_only`, X25519MLKEM768 is its only key exchange. Used for outgoing rustls
+/// connections (installed as the process default) and by `acceptor`.
+pub fn client_provider(hybrid_only: bool) -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if hybrid_only {
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    }
+    provider
 }
 
 /// The key exchange group a completed handshake used, from a fixed set so a label or report
@@ -253,6 +272,7 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
         cert: &str,
         key: &str,
         reload_every: Duration,
+        hybrid_only: bool,
     ) -> Result<Option<TlsAcceptor>, String> {
         std::fs::write(dir.join("tls.crt"), cert).unwrap();
         std::fs::write(dir.join("tls.key"), key).unwrap();
@@ -260,7 +280,38 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
             dir.join("tls.crt").to_str(),
             dir.join("tls.key").to_str(),
             reload_every,
+            hybrid_only,
         )
+    }
+
+    /// The aws-lc-rs provider, offering only `group`.
+    fn offering(group: &'static dyn rustls::crypto::SupportedKxGroup) -> CryptoProvider {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        provider
+    }
+
+    /// A handshake with `addr` from a client on `provider` that trusts both test certificates.
+    async fn handshake_with(
+        addr: SocketAddr,
+        provider: CryptoProvider,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in [TEST_TLS_CERT, OTHER_TLS_CERT] {
+            roots.add(der(cert)).unwrap();
+        }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await?;
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
     }
 
     /// Accepts TLS handshakes on an OS-assigned port; nothing is served after them.
@@ -279,27 +330,9 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
         addr
     }
 
-    /// The leaf certificate `addr` serves to a new connection that trusts both test certificates.
+    /// The leaf certificate `addr` serves to a new connection.
     async fn served_cert(addr: SocketAddr) -> CertificateDer<'static> {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in [TEST_TLS_CERT, OTHER_TLS_CERT] {
-            roots
-                .add(CertificateDer::from_pem_slice(cert.as_bytes()).unwrap())
-                .unwrap();
-        }
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let conn = tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(
-                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                tcp,
-            )
+        let conn = handshake_with(addr, rustls::crypto::aws_lc_rs::default_provider())
             .await
             .expect("handshake failed");
         conn.get_ref().1.peer_certificates().unwrap()[0].clone()
@@ -321,9 +354,15 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
     #[tokio::test]
     async fn a_renewed_pair_is_served_without_a_restart() {
         let dir = test_dir();
-        let acceptor = acceptor_from(&dir, TEST_TLS_CERT, TEST_TLS_KEY, TEST_RELOAD_INTERVAL)
-            .unwrap()
-            .unwrap();
+        let acceptor = acceptor_from(
+            &dir,
+            TEST_TLS_CERT,
+            TEST_TLS_KEY,
+            TEST_RELOAD_INTERVAL,
+            false,
+        )
+        .unwrap()
+        .unwrap();
         let addr = start(acceptor).await;
         assert_eq!(served_cert(addr).await, der(TEST_TLS_CERT));
 
@@ -337,9 +376,15 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
     #[tokio::test]
     async fn a_pair_that_does_not_load_keeps_the_current_one() {
         let dir = test_dir();
-        let acceptor = acceptor_from(&dir, TEST_TLS_CERT, TEST_TLS_KEY, TEST_RELOAD_INTERVAL)
-            .unwrap()
-            .unwrap();
+        let acceptor = acceptor_from(
+            &dir,
+            TEST_TLS_CERT,
+            TEST_TLS_KEY,
+            TEST_RELOAD_INTERVAL,
+            false,
+        )
+        .unwrap()
+        .unwrap();
         let addr = start(acceptor).await;
 
         // Only the key changes, so the files no longer make a pair.
@@ -357,7 +402,7 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
     #[test]
     fn a_key_that_does_not_match_the_cert_is_refused_at_start() {
         let dir = test_dir();
-        let refused = acceptor_from(&dir, TEST_TLS_CERT, OTHER_TLS_KEY, RELOAD_INTERVAL)
+        let refused = acceptor_from(&dir, TEST_TLS_CERT, OTHER_TLS_KEY, RELOAD_INTERVAL, false)
             .err()
             .expect("a key that does not match the certificate must be refused");
         assert!(refused.contains("not a usable pair"), "{refused}");
@@ -367,11 +412,55 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
     #[tokio::test]
     async fn the_acceptor_prefers_the_hybrid() {
         let dir = test_dir();
-        let acceptor = acceptor_from(&dir, TEST_TLS_CERT, TEST_TLS_KEY, RELOAD_INTERVAL)
+        let acceptor = acceptor_from(&dir, TEST_TLS_CERT, TEST_TLS_KEY, RELOAD_INTERVAL, false)
             .unwrap()
             .unwrap();
         let first = acceptor.config().crypto_provider().kx_groups[0].name();
         assert_eq!(first, NamedGroup::X25519MLKEM768);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hybrid_only_acceptor_refuses_a_classic_client() {
+        let dir = test_dir();
+        let acceptor = acceptor_from(&dir, TEST_TLS_CERT, TEST_TLS_KEY, RELOAD_INTERVAL, true)
+            .unwrap()
+            .unwrap();
+        let addr = start(acceptor).await;
+
+        let classic = handshake_with(addr, offering(rustls::crypto::aws_lc_rs::kx_group::X25519));
+        assert!(classic.await.is_err(), "a classic-only client was served");
+        let hybrid = handshake_with(
+            addr,
+            offering(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768),
+        );
+        assert!(hybrid.await.is_ok(), "a hybrid client was refused");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hybrid_only_client_refuses_a_classic_server() {
+        // A peer that offers only X25519, as a classic-only server does.
+        let config = ServerConfig::builder_with_provider(Arc::new(offering(
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        )))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![der(TEST_TLS_CERT)],
+            PrivateKeyDer::from_pem_slice(TEST_TLS_KEY.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let addr = start(TlsAcceptor::from(Arc::new(config))).await;
+
+        assert!(
+            handshake_with(addr, client_provider(true)).await.is_err(),
+            "a hybrid-only client completed a classic handshake"
+        );
+        assert!(
+            handshake_with(addr, client_provider(false)).await.is_ok(),
+            "the default client refused a classic server"
+        );
     }
 }

@@ -83,7 +83,7 @@ cd private-channel-deploy
 ansible-playbook k3s.yml -l devnet
 ```
 
-- gateway 8899 and auth 8903 are LoadBalancer Services published on the host by k3s ServiceLB, https once `tls_cert` is set ([TLS](./README.md#tls)), plain HTTP otherwise. Nothing else has a host port.
+- gateway 8899 and auth 8903 are LoadBalancer Services published on the host by k3s ServiceLB, https once `tls_acme_name` or `tls_cert` is set ([TLS](./README.md#tls)), plain HTTP otherwise. Nothing else has a host port; with `tls_acme_name`, lego listens on port 80 only while Let's Encrypt checks the host.
 - The escrow instance a deploy used is recorded in the `pc-deploy-state` ConfigMap, so a later run without `escrow_instance_id` keeps it.
 - If a compose stack still holds 8899 and 8903, the deploy phase refuses; stop compose first (or see [migration](#compose-to-k3s-migration-dump-and-restore)).
 

@@ -37,6 +37,7 @@ async fn main() {
         config.tls_cert_file.as_deref(),
         config.tls_key_file.as_deref(),
         private_channel_tls::RELOAD_INTERVAL,
+        config.tls_hybrid_only,
     )
     .unwrap_or_else(|e| panic!("invalid configuration: {e}"));
     if tls.is_none() {

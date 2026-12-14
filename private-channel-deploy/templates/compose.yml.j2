@@ -56,7 +56,22 @@ services:
 {% endfor %}
 {% endfor %}
 {% set _files = secret_files.get(svc, []) | selectattr('value') | map(attribute='key') | list %}
-{% if _env or _files %}
+{# TLS files and the post-quantum switches: paths and flags, never secrets. #}
+{% set _plain = {} %}
+{% set _tls = svc in ['gateway', 'auth'] and _pc_tls_mode != 'off' %}
+{% if _tls %}
+{% set _ = _plain.update({'TLS_CERT_FILE': '/run/tls/tls.crt', 'TLS_KEY_FILE': '/run/tls/tls.key'}) %}
+{% if tls_inbound_hybrid_only | bool %}
+{% set _ = _plain.update({'TLS_HYBRID_ONLY': '1'}) %}
+{% endif %}
+{% endif %}
+{% if tls_outgoing_rustls_hybrid_only | bool and svc in ['gateway', 'indexer-solana', 'indexer-private-channel', 'operator-solana', 'operator-private-channel'] %}
+{% set _ = _plain.update({'TLS_OUTGOING_HYBRID_ONLY': '1'}) %}
+{% endif %}
+{% if tls_outgoing_openssl_hybrid_only | bool and svc in app_services %}
+{% set _ = _plain.update({'OPENSSL_CONF': '/etc/ssl/pc-hybrid-only.cnf'}) %}
+{% endif %}
+{% if _env or _files or _plain %}
     environment:
 {% for k in _env if k not in signer_secret_env %}
       {{ k }}: ${{ '{' }}{{ k }}{{ '}' }}
@@ -64,11 +79,22 @@ services:
 {% for k in _files %}
       {{ k }}_FILE: /run/secrets/{{ k }}
 {% endfor %}
+{% for k, v in _plain.items() %}
+      {{ k }}: "{{ v }}"
+{% endfor %}
+{% endif %}
+{% if svc in secret_services or _tls %}
+    # Only this service's own secrets, read-only (the parent dir is root 0700), and with TLS
+    # the certificate directory gateway and auth re-read, so a renewal needs no restart.
+    volumes:
+{% if svc in secret_services %}
+      - {{ host_data_dir }}/secrets/{{ svc }}:/run/secrets:ro
+{% endif %}
+{% if _tls %}
+      - {{ _pc_tls_dir }}/live:/run/tls:ro
+{% endif %}
 {% endif %}
 {% if svc in secret_services %}
-    # Only this service's own secrets, read-only. The parent dir is root 0700.
-    volumes:
-      - {{ host_data_dir }}/secrets/{{ svc }}:/run/secrets:ro
     # Changes when this service's secrets change, so compose recreates exactly it.
     labels:
       secrets-rev: "{{ _secrets_rev[svc] | default('none') }}"

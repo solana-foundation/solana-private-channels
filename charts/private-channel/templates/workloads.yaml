@@ -63,6 +63,7 @@ spec:
           env:
             {{- toYaml $env | nindent 12 }}
             {{- include "pc.secretEnv" (dict "root" $root "name" $name) | indent 12 }}
+            {{- include "pc.tlsEnv" (dict "root" $root "name" $name) | indent 12 }}
           ports:
             - { name: http, containerPort: {{ $a.port }} }
             {{- range $pn, $pp := $a.extraPorts }}
@@ -85,7 +86,8 @@ spec:
           resources:
             {{- toYaml $knobs.resources | nindent 12 }}
           {{- include "pc.containerSecurity" $root | nindent 10 }}
-          {{- if or $keys $a.worker }}
+          {{- $tls := and $root.Values.tls.enabled (has $name (list "gateway" "auth")) }}
+          {{- if or $keys $a.worker $tls }}
           volumeMounts:
             {{- if $keys }}
             - { name: secrets, mountPath: /run/secrets, readOnly: true }
@@ -93,8 +95,11 @@ spec:
             {{- if $a.worker }}
             - { name: worker-config, mountPath: /config/{{ ternary "local" "devnet" (eq $root.Values.network "localnet") }}, readOnly: true }
             {{- end }}
+            {{- if $tls }}
+            - { name: tls, mountPath: /run/tls, readOnly: true }
+            {{- end }}
           {{- end }}
-      {{- if or $keys $a.worker }}
+      {{- if or $keys $a.worker $tls }}
       volumes:
         {{- if $keys }}
         {{- /* Whole Secret as a volume (never subPath, which with-secrets skips); 0440 = 288. */}}
@@ -104,6 +109,15 @@ spec:
         {{- if $a.worker }}
         - name: worker-config
           configMap: { name: {{ $root.Values.workerConfigMap }} }
+        {{- end }}
+        {{- if $tls }}
+        {{- /* The deploy (or the ACME renewal on the host) updates pc-tls in place, and the kubelet
+               refreshes a whole-Secret volume, so gateway and auth re-read a renewal without a restart. */}}
+        - name: tls
+          secret:
+            secretName: pc-tls
+            defaultMode: 288
+            items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ]
         {{- end }}
       {{- end }}
 {{- end }}

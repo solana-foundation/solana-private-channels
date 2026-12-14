@@ -371,6 +371,16 @@
     - name: Run the SSH key exchange task
       ansible.builtin.import_tasks: tasks/ssh_kex.yml
 
+  # Every run too: ACME mode installs lego and gets the certificate, any other mode removes it.
+  - name: ACME certificate renewal
+    tags: [ bootstrap ]
+    become: true
+    block:
+    - name: Run the ACME task
+      ansible.builtin.import_tasks: tasks/tls_acme.yml
+      vars:
+        _acme_target: compose
+
   # =========================================================================
   # PHASE 2.5: RESET_STATE — wipe data volumes in lockstep with the validator.
   #
@@ -607,6 +617,64 @@
         _secrets_rev: >-
           {% set d = {} %}{% for svc, items in secret_files.items() %}{% set kv = [] %}{% for i in items if i.value and i.key in secrets_rev_keys.get(svc, [i.key]) %}{% set _ = kv.append(i.key ~ '=' ~ i.value) %}{% endfor %}{% set _ = d.update({svc: ((_secrets_salt.content | b64decode) ~ '\n' ~ (kv | join('\n'))) | hash('sha256')}) %}{% endfor %}{{ d }}
       no_log: true
+
+  # gateway and auth re-read the pair from {{ _pc_tls_dir }}/live, mounted at /run/tls, so a
+  # renewal never restarts them. Manual mode writes it here; ACME mode leaves it to
+  # pc-acme-install (tasks/tls_acme.yml); off removes it.
+  - name: Render the TLS pair
+    tags: [ render, secrets_render, deploy ]
+    become: true
+    block:
+    - name: Create the TLS dirs (root 0700 above a 0755 live/)
+      when: _pc_tls_mode != 'off'
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+        follow: false
+      loop:
+      - { path: "{{ _pc_tls_dir }}", mode: "0700" }
+      - { path: "{{ _pc_tls_dir }}/live", mode: "0755" }
+
+    # Key before certificate, so a reader never pairs a new certificate with the old key.
+    - name: Write the TLS pair (root, 0444)
+      when: _pc_tls_mode == 'manual'
+      ansible.builtin.copy:
+        content: "{{ item.value | trim }}\n"
+        dest: "{{ _pc_tls_dir }}/live/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "0444"
+        follow: false
+      loop:
+      - { name: tls.key, value: "{{ tls_key | default('') }}" }
+      - { name: tls.crt, value: "{{ tls_cert | default('') }}" }
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Check the ACME pair is installed
+      when: _pc_tls_mode == 'acme'
+      ansible.builtin.stat:
+        path: "{{ _pc_tls_dir }}/live/tls.crt"
+      register: _acme_live
+
+    - name: Refuse to start gateway and auth without the ACME pair
+      when: _pc_tls_mode == 'acme'
+      ansible.builtin.assert:
+        that: _acme_live.stat.exists
+        fail_msg: >-
+          No certificate in {{ _pc_tls_dir }}/live yet. Run the bootstrap phase, which gets it with
+          lego (journalctl -u pc-acme.service shows why it failed).
+        quiet: true
+
+    - name: Remove the TLS pair when TLS is off
+      when: _pc_tls_mode == 'off'
+      ansible.builtin.file:
+        path: "{{ _pc_tls_dir }}"
+        state: absent
 
   - name: Render templates
     tags: [ render ]
@@ -1268,12 +1336,11 @@
         {{ _health_probes.keys() | list if (compose_services | trim) == ''
            else _health_probes.keys() | list | select('in', compose_services.split()) | list }}
     block:
-    # The gateway's public port speaks TLS once tls_cert is set; the certificate names the
-    # domain, not 127.0.0.1, so it is not verified here.
+    # With TLS the gateway is probed below, from inside its container.
     - name: HTTP probe
+      when: item != 'gateway' or _pc_public_scheme == 'http'
       ansible.builtin.uri:
-        url: "{{ _pc_public_scheme if item == 'gateway' else 'http' }}://127.0.0.1:{{ _health_probes[item] }}/health"
-        validate_certs: false
+        url: "http://127.0.0.1:{{ _health_probes[item] }}/health"
         status_code: [ 200 ]
         timeout: 5
       register: _probe
@@ -1283,6 +1350,32 @@
       loop: "{{ _enabled }}"
       loop_control:
         label: "{{ item }}:{{ _health_probes[item] }}"
+
+    # The container's curl (OpenSSL 3.5) does the post-quantum hybrid, which
+    # tls_inbound_hybrid_only requires and the host's OpenSSL may lack. -k: the certificate
+    # names the public IP or domain, not localhost.
+    - name: HTTPS probe of the gateway, from inside its container
+      when:
+      - _pc_public_scheme == 'https'
+      - "'gateway' in _enabled"
+      ansible.builtin.command: >-
+        docker exec private-channel-gateway
+        curl -sSk -m 5 -o /dev/null -w '%{http_code}' https://localhost:{{ gateway_port }}/health
+      register: _gw_tls_probe
+      until: _gw_tls_probe.stdout | trim == '200'
+      retries: "{{ health_retries }}"
+      delay: "{{ health_delay }}"
+      changed_when: false
+
+    - name: Gateway public port is published on the host
+      when:
+      - _pc_public_scheme == 'https'
+      - "'gateway' in _enabled"
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ gateway_port }}"
+        state: started
+        timeout: 5
 
     # Sanity check 5 counts gateway errors from here on, after this deploy's own recreates.
     - name: Start the sanity error window
@@ -1349,9 +1442,9 @@
       when:
       - gateway_enforce_jwt | default(true) | bool
       - "'gateway' in compose_services or compose_services | trim == ''"
+      - _pc_public_scheme == 'http'
       ansible.builtin.uri:
-        url: "{{ _pc_public_scheme }}://127.0.0.1:{{ gateway_port }}"
-        validate_certs: false
+        url: "http://127.0.0.1:{{ gateway_port }}"
         method: POST
         body_format: json
         body:
@@ -1361,6 +1454,22 @@
           params: [ 1 ]
         status_code: [ 401 ]
         timeout: 5
+
+    # With TLS, from inside the container like the HTTPS probe above.
+    - name: Gated read is rejected on the gateway public port without a token (TLS)
+      when:
+      - gateway_enforce_jwt | default(true) | bool
+      - "'gateway' in compose_services or compose_services | trim == ''"
+      - _pc_public_scheme == 'https'
+      ansible.builtin.command: >-
+        docker exec private-channel-gateway
+        curl -sSk -m 5 -o /dev/null -w '%{http_code}'
+        -X POST https://localhost:{{ gateway_port }}
+        -H 'Content-Type: application/json'
+        -d '{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[1]}'
+      register: _gw_public_tls
+      changed_when: false
+      failed_when: _gw_public_tls.stdout | trim != '401'
 
     # The pair above proves the internal port works from inside the network. This
     # proves it is only reachable there. The one thing keeping it internal is
@@ -1578,6 +1687,7 @@
       cmd: "{{ playbook_dir }}/scripts/sanity.sh"
     environment:
       GATEWAY_URL: "{{ _pc_public_scheme }}://127.0.0.1:{{ gateway_port }}"
+      GATEWAY_PORT: "{{ gateway_port }}"
       WRITE_URL: "http://127.0.0.1:{{ write_port }}"
       READ_URL: "http://127.0.0.1:{{ read_port }}"
       POSTGRES_USER: "{{ postgres_user }}"
@@ -1627,7 +1737,7 @@
         host_data_dir  : {{ host_data_dir }}
         reset_state    : {{ reset_state | default(false) }}
         services       : {{ compose_services if (compose_services | trim) else '(all)' }}
-        tls            : {{ 'on (gateway ' ~ gateway_port ~ ', auth ' ~ auth_port ~ ')' if _pc_public_scheme == 'https' else 'OFF: gateway and auth serve plain HTTP' }}
+        tls            : {{ 'on, ' ~ _pc_tls_mode ~ ' (gateway ' ~ gateway_port ~ ', auth ' ~ auth_port ~ ')' if _pc_public_scheme == 'https' else 'OFF: gateway and auth serve plain HTTP' }}
         started_at     : {{ deploy_start_ts }}
         elapsed        : {{ (ansible_date_time.epoch | int) - (deploy_start_epoch | int) }}s
         ============================================================

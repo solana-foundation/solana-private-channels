@@ -96,6 +96,24 @@ operator-private-channel: { kind: Deployment, single: true, recreate: true, port
 {{- end }}
 {{- end -}}
 
+{{/* TLS files and the post-quantum switches: paths and flags, never secrets. */}}
+{{- define "pc.tlsEnv" -}}
+{{- $t := .root.Values.tls -}}
+{{- if and $t.enabled (has .name (list "gateway" "auth")) }}
+- { name: TLS_CERT_FILE, value: /run/tls/tls.crt }
+- { name: TLS_KEY_FILE, value: /run/tls/tls.key }
+{{- if $t.inboundHybridOnly }}
+- { name: TLS_HYBRID_ONLY, value: "1" }
+{{- end }}
+{{- end }}
+{{- if and $t.outgoingRustlsHybridOnly (has .name (list "gateway" "indexer-solana" "indexer-private-channel" "operator-solana" "operator-private-channel")) }}
+- { name: TLS_OUTGOING_HYBRID_ONLY, value: "1" }
+{{- end }}
+{{- if $t.outgoingOpensslHybridOnly }}
+- { name: OPENSSL_CONF, value: /etc/ssl/pc-hybrid-only.cnf }
+{{- end }}
+{{- end -}}
+
 {{- define "pc.hasSecrets" -}}{{ if (get .root.Values.secretKeys .name) }}true{{ end }}{{- end -}}
 
 {{/* Pod-level security shared by every app pod. */}}

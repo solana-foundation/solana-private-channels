@@ -229,15 +229,22 @@ logs in again from the control node. If any of that fails, it removes the file a
 
 ## TLS on gateway and auth
 
-Opt-in. Nothing changes until `tls_cert` and `tls_key` are set; until then the deploy warns
-off localnet. Once they are set, the next deploy switches 8899 and 8903 to https, and
-clients still on `http://` get connection errors until they switch.
+Opt-in. Nothing changes until `tls_acme_name` (automatic, Let's Encrypt) or `tls_cert` and
+`tls_key` (supplied) are set; until then the deploy warns off localnet. Once set, the next
+deploy switches 8899 and 8903 to https, and clients still on `http://` get connection errors
+until they switch.
 
-1. Tell users and integrators the date, and that the URLs become `https://<domain>:8899`
-   and `https://<domain>:8903`.
-2. Set both secrets, see [TLS](private-channel-deploy/README.md#tls), and redeploy.
+1. Tell users and integrators the date, and that the URLs become `https://<ip or domain>:8899`
+   and `https://<ip or domain>:8903`.
+2. For `tls_acme_name`, open port 80 to the internet in the cloud firewall first: the first
+   deploy gets the certificate during bootstrap and stops if Let's Encrypt cannot reach it.
+3. Set it, see [TLS](private-channel-deploy/README.md#tls), and redeploy.
 
-To go back, empty both and redeploy.
+To go back, empty it and redeploy; ACME mode also removes lego's units from the host.
+
+The post-quantum switches (`tls_inbound_hybrid_only`, `tls_outgoing_rustls_hybrid_only`,
+`tls_outgoing_openssl_hybrid_only`) are off by default. Turning one on refuses classic peers in
+that direction: check [docs/PQC_TRACKER.md](docs/PQC_TRACKER.md) first.
 
 ## Rehearsal
 
