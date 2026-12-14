@@ -3855,6 +3855,15 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
     }
 
     #[test]
+    fn tls_acceptor_prefers_the_hybrid() {
+        let acceptor = tls::acceptor(Some(TEST_TLS_CERT), Some(TEST_TLS_KEY))
+            .unwrap()
+            .unwrap();
+        let first = acceptor.config().crypto_provider().kx_groups[0].name();
+        assert_eq!(first, NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
     fn rate_limit_key_masks_ipv6_to_64() {
         use std::net::Ipv4Addr;
 

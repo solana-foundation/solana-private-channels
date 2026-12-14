@@ -4,6 +4,8 @@ use async_trait::async_trait;
 use futures::stream::StreamExt;
 use futures::SinkExt;
 use private_channel_metrics::MetricLabel;
+use rustls::crypto::CryptoProvider;
+use rustls::NamedGroup;
 use solana_sdk::message::VersionedMessage;
 use solana_sdk::pubkey::Pubkey;
 use std::collections::HashMap;
@@ -488,7 +490,20 @@ impl DataSource for YellowstoneSource {
         cancellation_token: CancellationToken,
     ) -> Result<tokio::task::JoinHandle<()>, DataSourceError> {
         // aws-lc-rs offers the post-quantum hybrid key exchange (X25519MLKEM768); ring does not.
+        // A provider installed earlier wins, so warn if that one cannot offer the hybrid.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let offers_hybrid = CryptoProvider::get_default().is_some_and(|provider| {
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == NamedGroup::X25519MLKEM768)
+        });
+        if !offers_hybrid {
+            warn!(
+                "The installed rustls provider does not offer X25519MLKEM768, \
+                 so Yellowstone uses classic key exchange"
+            );
+        }
 
         let program_id = self.program_type.to_pubkey();
         let commitment_level = CommitmentLevel::from_str_name(&self.commitment.to_uppercase())

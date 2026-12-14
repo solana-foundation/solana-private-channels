@@ -513,6 +513,15 @@ URqAdqHoUn989ulgvEtbTqh0tNwMJXdQzCd7dukZs/Gd0cLFzpMABr0A
         assert!(refused.contains("not a usable pair"), "{refused}");
     }
 
+    #[test]
+    fn tls_acceptor_prefers_the_hybrid() {
+        let acceptor = tls::acceptor(Some(TEST_TLS_CERT), Some(TEST_TLS_KEY))
+            .unwrap()
+            .unwrap();
+        let first = acceptor.config().crypto_provider().kx_groups[0].name();
+        assert_eq!(first, NamedGroup::X25519MLKEM768);
+    }
+
     /// Holds one slot with a keep-alive connection, then asserts a second
     /// connection is refused rather than served. Shared by the two connection
     /// caps, which both cap the second connection opened from this IP.
