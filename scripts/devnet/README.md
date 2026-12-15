@@ -158,6 +158,8 @@ See the [whitelist notes](../../docs/ESCROW_INTERACTION_GUIDE.md#whitelist) befo
 
 ## Confidential transfers (Token-2022 mints with confidential transfers)
 
+> **Not for production right now.** See [why](../../docs/runbooks/confidential_transfers.md) before using confidential transfers.
+
 Setup, once per instance, then once per mint (see
 [confidential_transfers.md](../../docs/runbooks/confidential_transfers.md#setup-ceremony)):
 ```bash

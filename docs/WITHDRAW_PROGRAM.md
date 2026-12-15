@@ -57,6 +57,8 @@ The instruction emits a `WithdrawFundsEvent` via program log:
 | 6 | `treasury_token_account` | | ✓ | Treasury token account the fee is paid to |
 
 #### ConfidentialWithdrawFunds
+> **Not for production right now.** See [why](runbooks/confidential_transfers.md) before using confidential transfers.
+
 `WithdrawFunds` with the same parameters, accounts, fee, minimum and event, asking for a confidential release: the operator sends `ConfidentialReleaseFunds`, so the amount lands hidden in the destination's confidential pending balance on Solana. The amount is at most 2^48 - 1 base units, Token-2022's cap on one confidential transfer; a larger one fails before anything moves. The burn is public on the channel; only the Solana side is hidden.
 
 The destination's Token-2022 account on Solana must exist, be configured for confidential transfers, be approved when the mint requires it, accept confidential credits, have room in its pending credit counter and not be frozen, or the operator parks the withdrawal (`destination_not_ready`). It is not a refund: the burn already happened, and an operator resolves the park by re-arming it, releasing it publicly (never on a confidential-only mint) or reminting. `scripts/devnet/src/bin/confidential_withdraw.rs` checks the destination first when `SOLANA_RPC_URL` is set.

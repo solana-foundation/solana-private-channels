@@ -48,7 +48,7 @@ What Solana has to settle:
 | v1 size limit, [SIMD-0742](https://github.com/solana-foundation/solana-improvement-documents/pull/742): the existing v1 transaction goes from 4,096 B to 8,192 B | 2026-12-15 | Merged 2026-11-30, not active on mainnet. Independent of SIMD-0759, which has its own limit | Its feature gate activates | 2027-01-15 |
 | Transaction ID, [discussion #763](https://github.com/solana-foundation/solana-improvement-documents/discussions/763): a hash of the message replaces the first signature | 2026-12-15 | Under discussion, no SIMD. Must be active before SIMD-0759. As drafted it covers every new transaction, so it affects us even if we keep Ed25519 | A SIMD is accepted and the RPC change is agreed | 2027-01-15 |
 | Recovery for keys with no seed (Vault, Turnkey) | 2026-12-15 | No published path | Solana publishes one, or the registry accepts these keys | 2027-01-15 |
-| Confidential balances | 2026-12-14 | Twisted ElGamal on Ristretto, ZK ElGamal proof program; no post-quantum replacement. Off until an admin configures a mint, which cannot be undone. Moving a balance back to public needs the same proof program | Solana and Token-2022 replace or turn off the proof program | 2027-03-31 |
+| Confidential balances | 2026-12-14 | Twisted ElGamal on Ristretto, ZK ElGamal proof program; no post-quantum replacement. [Not for production right now](runbooks/confidential_transfers.md). Off until an admin configures a mint, which cannot be undone. Moving a balance back to public needs the same proof program | Solana and Token-2022 replace or turn off the proof program | 2027-03-31 |
 
 What we do once it is settled:
 

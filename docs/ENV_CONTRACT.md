@@ -124,6 +124,10 @@ Keys with compose-side defaults (e.g. `PRIVATE_CHANNEL_VERSION`, `STREAMER_PORT`
 are still documented in `.env.example` so the contract is complete, even though
 omitting them from an env file is harmless.
 
+Confidential transfers are
+[not for production right now](runbooks/confidential_transfers.md), so leave the two
+`ESCROW_CONFIDENTIAL_*` keys below blank on mainnet.
+
 `ESCROW_CONFIDENTIAL_KEYS` is an optional secret: the escrow instance's confidential
 transfer keys, `{"elgamal_secret":"<base64 32 bytes>","aes_key":"<base64 16 bytes>"}`,
 read by `indexer-solana`, `operator-solana` and `operator-private-channel` and by no

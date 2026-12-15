@@ -220,6 +220,8 @@ const withdrawIx = await getWithdrawFundsInstructionAsync({
 
 ## Confidential withdrawals
 
+> **Not for production right now.** See [why](runbooks/confidential_transfers.md) before using confidential transfers.
+
 A withdrawal can be released into the destination's **confidential** balance on Solana instead, so the amount is hidden there. Burn with `ConfidentialWithdrawFunds` (discriminator 2) instead of `WithdrawFunds`: same accounts, `amount`, `destination`, fee and minimum. The burn itself is public on the channel; the operator then sends `ConfidentialReleaseFunds`, which consumes the same nonce in the bitmap.
 
 Before burning, make sure the destination can take it:
