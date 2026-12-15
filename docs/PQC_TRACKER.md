@@ -30,8 +30,38 @@ reached from both), so turn them on and off together.
 | TLS certificate signatures | 2026-12-14 | ECDSA (Let's Encrypt, or the operator's CA) | Public CAs issue ML-DSA (or composite) certificates and clients accept them | 2027-06-14 |
 | JWT login tokens | 2026-12-14 | EdDSA (`auth`, `gateway`) | The JWT library supports ML-DSA | 2027-06-14 |
 | Image and release signing | 2026-12-14 | cosign keyless (Sigstore) and GitHub, classic | Sigstore adds post-quantum signatures | 2027-06-14 |
-| Confidential balances | 2026-12-14 | Twisted ElGamal on Ristretto, ZK ElGamal proof program; no post-quantum replacement | Solana and Token-2022 replace or turn off the proof program | 2027-06-14 |
-| Solana keys and signatures | 2026-12-14 | Ed25519, not ours to change | Solana adopts post-quantum signatures | 2027-06-14 |
+
+## Waiting on Solana
+
+Every Solana key we use (escrow admin and operators, channel admin, program upgrade authority,
+user wallets) is Ed25519. Solana aims to ship its first post-quantum release by 2027-03-31
+([Anza, 2026-12-03](https://www.anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era)). The
+signature scheme is not final, so the work below has not started. The escrow program should need
+no change for signatures: it only checks whether an account signed.
+
+What Solana has to settle:
+
+| Item | Added | State | Unblocked by | Revisit |
+|---|---|---|---|---|
+| Key registry: an existing address registers backup post-quantum keys and keeps its address | 2026-12-15 | Announced, no SIMD. Ed25519 keeps signing until the network switches | A published spec, including whether keys held by Vault or Turnkey can register | 2027-01-15 |
+| Typed signers, [SIMD-0759](https://github.com/solana-foundation/solana-improvement-documents/pull/759): a new v2 transaction (up to 8,192 B) that ML-DSA-44 keys can sign | 2026-12-15 | Open proposal. The address is derived from the post-quantum key, so it is a new address; existing accounts are not migrated | Accepted, then activated on mainnet | 2027-01-15 |
+| v1 size limit, [SIMD-0742](https://github.com/solana-foundation/solana-improvement-documents/pull/742): the existing v1 transaction goes from 4,096 B to 8,192 B | 2026-12-15 | Merged 2026-11-30, not active on mainnet. Independent of SIMD-0759, which has its own limit | Its feature gate activates | 2027-01-15 |
+| Transaction ID, [discussion #763](https://github.com/solana-foundation/solana-improvement-documents/discussions/763): a hash of the message replaces the first signature | 2026-12-15 | Under discussion, no SIMD. Must be active before SIMD-0759. As drafted it covers every new transaction, so it affects us even if we keep Ed25519 | A SIMD is accepted and the RPC change is agreed | 2027-01-15 |
+| Recovery for keys with no seed (Vault, Turnkey) | 2026-12-15 | No published path | Solana publishes one, or the registry accepts these keys | 2027-01-15 |
+| Confidential balances | 2026-12-14 | Twisted ElGamal on Ristretto, ZK ElGamal proof program; no post-quantum replacement. Off until an admin configures a mint, which cannot be undone. Moving a balance back to public needs the same proof program | Solana and Token-2022 replace or turn off the proof program | 2027-03-31 |
+
+What we do once it is settled:
+
+| Work | Starts when |
+|---|---|
+| Write a registration runbook, then register every mainnet key | The registry spec is published |
+| Move operator transactions off the legacy format (1,232 B), public releases first. One ML-DSA-44 signature is 2,420 B. Only confidential releases and some rebalances use v1 today | The signature scheme is final |
+| One-signer release: the operator pays the fee, so its account must hold SOL. Two ML-DSA-44 signers leave about 720 B of 8,192 B for the message | After the move off legacy |
+| Operator: a key scheme per role, and no fixed 64-byte signature in the size math (`indexer/src/operator/utils/`) | SIMD-0759 is accepted |
+| Move each role to its new address with [key_rotation.md](runbooks/key_rotation.md) | SIMD-0759 is active and the signer backend supports ML-DSA-44 |
+| Channel: verify post-quantum signatures (`core/src/stages/sigverify.rs`), accept v2 transactions and mirror the registry. Solana's upgrade does not reach our runtime | The registry spec or SIMD-0759 is final |
+| Wallet login with post-quantum signatures (`auth/src/routes/verify_wallet.rs`) | Same as the channel |
+| Stop using the first signature as the transaction ID in the operator, the indexer and the channel RPC | The transaction ID is decided |
 
 ## Links still on classic key exchange
 
