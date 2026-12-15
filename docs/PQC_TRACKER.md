@@ -59,9 +59,20 @@ What we do once it is settled:
 | One-signer release: the operator pays the fee, so its account must hold SOL. Two ML-DSA-44 signers leave about 720 B of 8,192 B for the message | After the move off legacy |
 | Operator: a key scheme per role, and no fixed 64-byte signature in the size math (`indexer/src/operator/utils/`) | SIMD-0759 is accepted |
 | Move each role to its new address with [key_rotation.md](runbooks/key_rotation.md) | SIMD-0759 is active and the signer backend supports ML-DSA-44 |
-| Channel: verify post-quantum signatures (`core/src/stages/sigverify.rs`), accept v2 transactions and mirror the registry. Solana's upgrade does not reach our runtime | The registry spec or SIMD-0759 is final |
-| Wallet login with post-quantum signatures (`auth/src/routes/verify_wallet.rs`) | Same as the channel |
+| Channel: support post-quantum signatures in our own checks (listed below), accept v2 transactions and mirror the registry. Our largest piece of work | The registry spec or SIMD-0759 is final |
 | Stop using the first signature as the transaction ID in the operator, the indexer and the channel RPC | The transaction ID is decided |
+
+Signature checks we run ourselves, which Solana's upgrade does not reach:
+
+| Check | Where | Today | Change |
+|---|---|---|---|
+| Every transaction sent to the channel | `core/src/stages/sigverify.rs` | Ed25519 signature against the signer's address. The gateway takes `sendTransaction` without a login, so this is the only proof of who sent it | Verify ML-DSA-44 for typed signers, and registered keys through the registry mirror |
+| `simulateTransaction` with `sigVerify` | `core/src/rpc/simulate_transaction_impl.rs` | Calls the same check | None of its own |
+| Admin-only instructions (such as minting or freezing) | `core/src/stages/sigverify.rs` | A signer's address must be in the configured admin keys | Same logic; add the new admin address to the config |
+| Linking a wallet to a user | `auth/src/routes/verify_wallet.rs` | Ed25519 signature over a one-time challenge | Accept post-quantum signatures, by the same rules as the channel |
+
+Programs on the channel only see whether an account signed, so they need no change. Login tokens
+(JWT) are in "Waiting on the ecosystem".
 
 ## Links still on classic key exchange
 
