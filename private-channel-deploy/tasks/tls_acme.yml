@@ -175,8 +175,12 @@
           done
           {% if _acme_target == 'k3s' %}
           ns={{ k3s_namespace }}
-          # An unreachable API fails the run (pc-acme-install.timer retries it hourly); only a
-          # namespace the deploy has not created yet is a normal exit.
+          # Before k3s or its namespace exists (bootstrap), the deploy installs the pair later.
+          # An unreachable API fails the run instead, and pc-acme-install.timer retries it hourly.
+          if ! command -v k3s >/dev/null 2>&1; then
+            echo "pc-acme-install: k3s is not installed yet; the deploy installs the pair"
+            exit 0
+          fi
           if ! k3s kubectl get --raw=/readyz >/dev/null 2>&1; then
             echo "pc-acme-install: the k3s API is unreachable; retrying on the next timer run" >&2
             exit 1
@@ -365,7 +369,10 @@
             path: /etc/pc-acme/once.env
             state: absent
 
+      # On k3s, tasks/k3s/secrets.yml installs it once the namespace exists: this runs before
+      # k3s is installed.
       - name: Install the staged pair now
+        when: _acme_target == 'compose'
         ansible.builtin.systemd:
           name: pc-acme-install.service
           state: started
