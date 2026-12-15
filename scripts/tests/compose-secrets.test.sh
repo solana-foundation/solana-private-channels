@@ -89,7 +89,7 @@ if bad:
     sys.exit(1)
 PY
   # 3. Operator signer vars.
-  if jq -e '.services["operator-solana"].environment | keys | map(select(test("^OPERATOR_(SIGNER|PRIVATE_KEY|VAULT_|TURNKEY_|PRIVY_)"))) | length > 0' \
+  if jq -e '.services["operator-solana"].environment | keys | map(select(test("^OPERATOR_(SIGNER|PRIVATE_KEY|VAULT_|TURNKEY_)"))) | length > 0' \
     "$out/config.json" >/dev/null; then
     fail "$name: operator-solana carries an OPERATOR_* signer var"
   fi
@@ -105,21 +105,18 @@ SIGNER_KEYS_memory="PRIVATE_KEY"
 SIGNER_KEYS_vault="VAULT_ADDR VAULT_TOKEN VAULT_KEY_NAME VAULT_PUBKEY"
 # shellcheck disable=SC2034 # read via ${!keys}
 SIGNER_KEYS_turnkey="TURNKEY_API_PUBLIC_KEY TURNKEY_API_PRIVATE_KEY TURNKEY_ORGANIZATION_ID TURNKEY_PRIVATE_KEY_ID TURNKEY_PUBKEY"
-# shellcheck disable=SC2034 # read via ${!keys}
-SIGNER_KEYS_privy="PRIVY_APP_ID PRIVY_APP_SECRET PRIVY_WALLET_ID"
-for backend in memory vault turnkey privy; do
+for backend in memory vault turnkey; do
   vars=(-e "admin_signer=$backend" -e "operator_signer=$backend")
   for role in admin operator; do
     vars+=(-e "${role}_vault_addr=https://vault.invalid" -e "${role}_vault_key_name=k" -e "${role}_pubkey=$ADMIN_PUB"
-      -e "${role}_turnkey_api_public_key=pk" -e "${role}_turnkey_organization_id=org" -e "${role}_turnkey_private_key_id=kid"
-      -e "${role}_privy_app_id=app" -e "${role}_privy_wallet_id=wal")
+      -e "${role}_turnkey_api_public_key=pk" -e "${role}_turnkey_organization_id=org" -e "${role}_turnkey_private_key_id=kid")
   done
   render_setup "devnet-$backend" devnet "${vars[@]}" || continue
   check_setup "devnet-$backend"
   keys="SIGNER_KEYS_$backend"
   want="$(for k in ${!keys}; do echo "OPERATOR_$k"; done | sort | tr '\n' ' ')"
   # Base compose keeps a blank OPERATOR_PRIVATE_KEY, which a remote backend never reads.
-  got="$(jq -r '.services["operator-private-channel"].environment | to_entries[] | select(.value != "" and .value != null) | .key | select(test("^OPERATOR_(PRIVATE_KEY|VAULT_|TURNKEY_|PRIVY_)"))' \
+  got="$(jq -r '.services["operator-private-channel"].environment | to_entries[] | select(.value != "" and .value != null) | .key | select(test("^OPERATOR_(PRIVATE_KEY|VAULT_|TURNKEY_)"))' \
     "$TMP/devnet-$backend/config.json" | sed 's/_FILE$//' | sort -u | tr '\n' ' ')"
   [[ "$want" == "$got" ]] || fail "devnet-$backend: withdraw operator OPERATOR_* '$got' != '$want'"
   [[ "$(jq -r '.services["operator-private-channel"].environment.OPERATOR_SIGNER' "$TMP/devnet-$backend/config.json")" == "$backend" ]] \

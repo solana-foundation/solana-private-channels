@@ -115,9 +115,8 @@ keys.
    `_VAULT_PUBKEY` (optional `_VAULT_CA_CERT`, a PEM file for a private CA; the CLI
    has it, the operators do not);
    `_TURNKEY_API_PUBLIC_KEY`, `_TURNKEY_API_PRIVATE_KEY`, `_TURNKEY_ORGANIZATION_ID`,
-   `_TURNKEY_PRIVATE_KEY_ID`, `_TURNKEY_PUBKEY`; `_PRIVY_APP_ID`, `_PRIVY_APP_SECRET`,
-   `_PRIVY_WALLET_ID`; or `_PRIVATE_KEY` for memory. Export the secret ones from a file
-   or your shell's history-free input, never on the command line:
+   `_TURNKEY_PRIVATE_KEY_ID`, `_TURNKEY_PUBKEY`; or `_PRIVATE_KEY` for memory. Export the
+   secret ones from a file or your shell's history-free input, never on the command line:
 
    ```bash
    export OLD_ADMIN_SIGNER=vault OLD_ADMIN_VAULT_ADDR=https://vault.example:8200 \

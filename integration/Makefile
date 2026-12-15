@@ -142,7 +142,7 @@ fmt:
 #   accounts/types\.rs                   │ (a) │ StoredTransaction wrapper
 #   accounts/mod\.rs                     │ (a) │ bpf_loader_* account factories
 #   core/src/client\.rs                  │ (a) │ deprecated RPC client stub
-#   operator/utils/signer_util\.rs       │ (b) │ Vault/Turnkey/Privy HSM paths
+#   operator/utils/signer_util\.rs       │ (b) │ Vault/Turnkey HSM paths
 #   core/src/processor\.rs               │ (b) │ BPF host-function stubs
 #   scheduler/greedy\.rs                 │ (c) │ unit-tested in-file
 #   scheduler/dag\.rs                    │ (c) │ unit-tested in-file

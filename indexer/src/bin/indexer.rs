@@ -697,7 +697,6 @@ async fn run_operator(figment: Figment, verbose: bool) -> Result<(), Box<dyn std
 
     // Signers load before the pool opens; a bad signer config never touches the database.
     private_channel_indexer::operator::init_signers()
-        .await
         .map_err(|e| format!("Signer configuration error: {}", e))?;
     private_channel_indexer::operator::SignerUtil::require_operator_signer(common.program_type)
         .map_err(|e| format!("Signer configuration error: {}", e))?;
@@ -869,7 +868,6 @@ async fn run_resync(
     let indexer: IndexerSection = figment.extract_inner("indexer")?;
     // Reconcile reads the admin pubkey; load it before anything connects.
     private_channel_indexer::operator::init_signers()
-        .await
         .map_err(|e| format!("Signer configuration error: {}", e))?;
     // Resync builds its backfill config without `IndexerConfig::validate`, so check here.
     validate_resync_config(&storage, &indexer)?;

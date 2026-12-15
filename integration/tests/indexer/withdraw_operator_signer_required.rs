@@ -33,7 +33,6 @@ fn admin_only_env() {
             "OPERATOR_PRIVATE_KEY",
             "OPERATOR_VAULT_ADDR",
             "OPERATOR_TURNKEY_API_PUBLIC_KEY",
-            "OPERATOR_PRIVY_APP_ID",
         ] {
             std::env::remove_var(var);
         }

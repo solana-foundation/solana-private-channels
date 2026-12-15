@@ -23,6 +23,9 @@ on:
       - "indexer/src/indexer/datasource/common/parser/escrow.rs"
       - "indexer/src/indexer/datasource/common/parser/withdraw.rs"
       - "core/src/bin/streamer.rs"
+      # Two script tests compare rendered signer vars against the names in signer_util.rs.
+      - "indexer/src/operator/utils/signer_util.rs"
+      - "charts/**"
   pull_request:
     branches: [main, feat/confidential-transfers]
     paths:
@@ -40,6 +43,9 @@ on:
       - "indexer/src/indexer/datasource/common/parser/escrow.rs"
       - "indexer/src/indexer/datasource/common/parser/withdraw.rs"
       - "core/src/bin/streamer.rs"
+      # Two script tests compare rendered signer vars against the names in signer_util.rs.
+      - "indexer/src/operator/utils/signer_util.rs"
+      - "charts/**"
 
 permissions:
   contents: read

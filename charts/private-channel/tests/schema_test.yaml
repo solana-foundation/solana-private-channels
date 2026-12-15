@@ -23,7 +23,7 @@ tests:
     asserts:
       - failedTemplate: {}
   - it: accepts remote signers on mainnet
-    set: { network: mainnet, escrow.instanceId: X, config.adminSigner: privy, config.operatorSigner: vault }
+    set: { network: mainnet, escrow.instanceId: X, config.adminSigner: turnkey, config.operatorSigner: vault }
     asserts:
       - notFailedTemplate: {}
   - it: refuses an unknown network

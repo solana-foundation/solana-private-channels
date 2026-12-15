@@ -261,8 +261,6 @@ test_ghcr_scope() {
 SIGNER_VARS_vault="vault_addr vault_token vault_key_name pubkey"
 # shellcheck disable=SC2034 # read via ${!vars}
 SIGNER_VARS_turnkey="turnkey_api_public_key turnkey_api_private_key turnkey_organization_id turnkey_private_key_id pubkey"
-# shellcheck disable=SC2034 # read via ${!vars}
-SIGNER_VARS_privy="privy_app_id privy_app_secret privy_wallet_id pubkey"
 ADMIN_PUB=AdminRemote1111111111111111111111111111111
 OPERATOR_PUB=OperRemote11111111111111111111111111111111
 
@@ -301,7 +299,7 @@ test_signers() {
   signer_setup
   local role backend v vars
   for role in admin operator; do
-    for backend in vault turnkey privy; do
+    for backend in vault turnkey; do
       vars="SIGNER_VARS_$backend"
       signer_vars "$TMP/sv.yml" "$role" "$backend"
       expect_pass "signer_${role}_${backend}" "${SIG_DEVNET[@]}" -e "@$TMP/sv.yml"
@@ -315,7 +313,7 @@ test_signers() {
   signer_vars "$TMP/sv.yml" operator vault
   expect_refused signer_vault_http "must be an https:// URL" "${SIG_DEVNET[@]}" -e "@$TMP/sv.yml" \
     -e operator_vault_addr=http://vault.invalid:8200
-  expect_refused signer_unknown_backend "memory, vault, turnkey or privy" "${SIG_DEVNET[@]}" -e admin_signer=kms
+  expect_refused signer_unknown_backend "memory, vault or turnkey" "${SIG_DEVNET[@]}" -e admin_signer=kms
 
   # The same key in both roles buys no separation; localnet keeps the single-key dev path.
   expect_refused signer_equal_keys "must differ" "${SIG_DEVNET[@]}" -e "operator_keypair_path=$TMP/admin.json"
@@ -460,7 +458,7 @@ test_render_signers() {
   signer_setup
   local su="$REPO/indexer/src/operator/utils/signer_util.rs" backend role want got
   local fake=(-e "pc_admin_pubkey=$ADMIN_PUB" -e "pc_operator_pubkey=$OPERATOR_PUB")
-  for backend in memory vault turnkey privy; do
+  for backend in memory vault turnkey; do
     for role in admin operator; do
       if [[ $backend == memory ]]; then
         printf '%s_signer: memory\n' "$role" >"$TMP/rv.yml"
@@ -474,8 +472,8 @@ test_render_signers() {
       want="$(grep -oE "\"${up}_${bk}[A-Z_]*\"" "$su" | tr -d '"' | sort -u)"
       # The private key line is always present (blank for a remote signer), so compose
       # does not warn; only the selected backend's own vars are compared.
-      local keys="(VAULT|TURNKEY|PRIVY)"
-      [[ $backend == memory ]] && keys="(PRIVATE_KEY|VAULT|TURNKEY|PRIVY)"
+      local keys="(VAULT|TURNKEY)"
+      [[ $backend == memory ]] && keys="(PRIVATE_KEY|VAULT|TURNKEY)"
       got="$(grep -oE "^${up}_${keys}[A-Z_]*=" "$TMP/sig-$backend-$role.env" | tr -d '=' | sort -u)"
       [[ "$want" == "$got" ]] || fail "render $backend/$role: .env keys '$(echo $got)' != signer_util '$(echo $want)'"
       grep -qx "${up}_SIGNER=$backend" "$TMP/sig-$backend-$role.env" || fail "render $backend/$role: ${up}_SIGNER not $backend"
