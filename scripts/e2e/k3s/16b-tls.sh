@@ -74,10 +74,11 @@ gateway_probed() { prom 'probe_success%7Btls_profile%21%3D%22%22%7D' | grep -q '
 wait_for 180 gateway_probed || die "the blackbox cannot probe the gateway with tls_inbound_hybrid_only"
 ok "the blackbox still probes the gateway (Go 1.24+ offers the hybrid)"
 
-# A classic-only TLS server outside the namespace's NetworkPolicies: OpenSSL clients in the image
-# refuse it under the switch, and reach it with the image's default OpenSSL config.
+# A classic-only TLS server outside the namespace's NetworkPolicies, TLS 1.2 with an RSA
+# certificate (RSA key exchange ignores Groups): OpenSSL clients in the image refuse it under the
+# switch, and reach it with the image's default OpenSSL config.
 hk -n default run pc-e2e-classic-tls --image=alpine/openssl:3.5.10 --restart=Never --command -- sh -c \
-  'openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=classic -keyout /tmp/k -out /tmp/c 2>/dev/null && exec openssl s_server -quiet -groups X25519 -accept 9443 -www -cert /tmp/c -key /tmp/k' \
+  'openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=classic -keyout /tmp/k -out /tmp/c 2>/dev/null && exec openssl s_server -quiet -tls1_2 -accept 9443 -www -cert /tmp/c -key /tmp/k' \
   >>"$LOG" 2>&1 || die "cannot start the classic-only TLS server"
 hk -n default wait --for=condition=Ready pod/pc-e2e-classic-tls --timeout=180s >>"$LOG" 2>&1 || die "the classic-only TLS server did not start"
 classic_ip="$(hk -n default get pod pc-e2e-classic-tls -o jsonpath='{.status.podIP}')"

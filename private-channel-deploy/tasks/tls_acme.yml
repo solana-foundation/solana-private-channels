@@ -7,13 +7,14 @@
 # - pc-acme.service runs lego as the unprivileged pc-acme user, sandboxed, with only the right to
 #   bind port 80 and to write /var/lib/pc-acme. Port 80 has a listener only while a check runs.
 #   Its deploy hook stages the new pair under /var/lib/pc-acme/staged.
-# - pc-acme-install.service (root, started by pc-acme-install.path on each staged pair) puts it
-#   where gateway and auth re-read it: {{ _pc_tls_dir }}/live on compose, the pc-tls Secret on k3s.
+# - pc-acme-install.service (root, started by pc-acme-install.path on each staged pair, and
+#   hourly by pc-acme-install.timer to retry a failed one) puts it where gateway and auth re-read
+#   it: {{ _pc_tls_dir }}/live on compose, the pc-tls Secret on k3s.
 # pc-acme.timer runs lego twice a day; it renews only when due (half the life of a 6-day
 # certificate). Outside ACME mode the units are removed.
 - name: ACME certificate renewal (lego)
   vars:
-    _acme_units: [ pc-acme.service, pc-acme.timer, pc-acme-install.service, pc-acme-install.path ]
+    _acme_units: [ pc-acme.service, pc-acme.timer, pc-acme-install.service, pc-acme-install.path, pc-acme-install.timer ]
     _acme_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}"
     _acme_issuer_content: |
       server={{ tls_acme_server }}
@@ -31,7 +32,7 @@
         name: "{{ item }}"
         state: stopped
         enabled: "{{ false if item.endswith(('.timer', '.path')) else omit }}"
-      loop: [ pc-acme.timer, pc-acme-install.path, pc-acme.service, pc-acme-install.service ]
+      loop: [ pc-acme.timer, pc-acme-install.timer, pc-acme-install.path, pc-acme.service, pc-acme-install.service ]
       failed_when: false
 
     - name: Remove the ACME unit files
@@ -174,6 +175,12 @@
           done
           {% if _acme_target == 'k3s' %}
           ns={{ k3s_namespace }}
+          # An unreachable API fails the run (pc-acme-install.timer retries it hourly); only a
+          # namespace the deploy has not created yet is a normal exit.
+          if ! k3s kubectl get --raw=/readyz >/dev/null 2>&1; then
+            echo "pc-acme-install: the k3s API is unreachable; retrying on the next timer run" >&2
+            exit 1
+          fi
           if ! k3s kubectl get namespace "$ns" >/dev/null 2>&1; then
             echo "pc-acme-install: namespace $ns does not exist yet; the deploy installs the pair"
             exit 0
@@ -276,6 +283,21 @@
 
           [Install]
           WantedBy=multi-user.target
+      # The path unit fires once per staged pair; this retries an install that failed (k3s API
+      # down). Installing an unchanged pair changes nothing.
+      - name: pc-acme-install.timer
+        content: |
+          # Rendered by Ansible (private-channel-deploy/tasks/tls_acme.yml).
+          [Unit]
+          Description=Retry installing the TLS pair lego staged
+
+          [Timer]
+          OnCalendar=hourly
+          RandomizedDelaySec=5min
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
       loop_control:
         label: "{{ item.name }}"
       register: _acme_units_written
@@ -302,12 +324,12 @@
         ansible.builtin.systemd:
           daemon_reload: true
 
-      - name: Enable the renewal timer and the install trigger
+      - name: Enable the renewal timer and the install triggers
         ansible.builtin.systemd:
           name: "{{ item }}"
           enabled: true
           state: started
-        loop: [ pc-acme.timer, pc-acme-install.path ]
+        loop: [ pc-acme.timer, pc-acme-install.path, pc-acme-install.timer ]
 
       - name: Check for a staged pair
         ansible.builtin.stat:
