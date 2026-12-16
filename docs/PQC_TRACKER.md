@@ -16,20 +16,21 @@ release by **2027-03-31**
 ([Anza](https://www.anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era)). Nothing below has
 started, because the signature scheme is not final.
 
-| Watch | State (2026-12-15) | What we do when it lands | Next check |
+| Watch | State (2026-12-16) | What we do when it lands | Next check |
 |---|---|---|---|
-| **Key registry**: an existing address registers backup post-quantum keys | Announced, no spec | Register every mainnet key (see [Remote signer keys](#remote-signer-keys)) | 2027-01-15 |
+| **Key registry**: an existing address registers backup post-quantum keys | [v1 spec and demo program](https://github.com/solana-program/pq-key-registry) published. Not audited, no program ID | Register every mainnet key early: after a break, an attacker could register their own keys for an unregistered wallet (see [Remote signer keys](#remote-signer-keys)) | 2027-01-15 |
 | **Typed signers**, [SIMD-0759](https://github.com/solana-foundation/solana-improvement-documents/pull/759): a new v2 transaction, up to 8,192 B, signed with ML-DSA-44 from a new address | Open proposal | Add v2 to the operator and the channel, then move each role to a new address ([key_rotation.md](runbooks/key_rotation.md)) | 2027-01-15 |
 | **v1 size limit**, [SIMD-0742](https://github.com/solana-foundation/solana-improvement-documents/pull/742): v1 transactions grow from 4,096 B to 8,192 B | Merged, not active | Raise our v1 limits | 2027-01-15 |
 | **Transaction ID**, [discussion #763](https://github.com/solana-foundation/solana-improvement-documents/discussions/763): a hash of the message replaces the first signature | Under discussion. May apply to every transaction, even with Ed25519 | Stop using the first signature as the ID in the operator, indexer and channel RPC | 2027-01-15 |
-| **Confidential transfers** | No post-quantum plan published. [Not for production right now](runbooks/confidential_transfers.md) | Decide whether to keep or deprecate the feature | 2027-03-31 |
+| **Confidential transfers** | No official plan; [token-2022#1691](https://github.com/solana-program/token-2022/issues/1691) has a community prototype. [Not for production right now](runbooks/confidential_transfers.md) | Decide whether to keep or deprecate the feature | 2027-03-31 |
 
 ### Our work once the scheme is final
 
 1. **Channel signature checks.** Our largest item: Solana's upgrade does not reach our runtime, and a
    transaction's signature is the channel's only proof of who sent it.
    - Typed signers: check the key against the address, then the signature. No lookup needed.
-   - Registry: index each wallet's registered keys from mainnet, and fetch a missing one once.
+   - Registry: it stores only a hash (Merkle root) of each wallet's keys, so a transaction has to carry
+     the key and a proof. Index the roots from mainnet, and fetch a missing one once.
    - Code: `core/src/stages/sigverify.rs`, and wallet linking in `auth/src/routes/verify_wallet.rs`.
 2. **Operator transactions.** Most still use the legacy format (1,232 B), and one ML-DSA-44 signature
    is 2,420 B. Move them to v1 or v2, public releases first.
@@ -40,24 +41,24 @@ The escrow program should need no change: it only checks whether an account sign
 
 ### Remote signer keys
 
-Anza describes deriving post-quantum keys from a wallet's seed phrase. Keys created in Vault have no
-phrase, and standalone Turnkey keys are not expected to. Whether Solana will require one is open, so
-we use the first option the spec allows:
+Keys in Vault and Turnkey can register without a seed phrase and keep their address. The registry's
+[usage guide](https://github.com/solana-program/pq-key-registry/blob/main/docs/USAGE.md) covers
+wallets that are "only an address" (setups 1a and 1b):
 
-1. Register a new post-quantum key, approved by the current key. No seed needed.
-2. Export the current key and derive the post-quantum keys from it. In Vault, making a key exportable
-   cannot be undone.
-3. Generate a seed phrase offline, import its Ed25519 key into the signer, rotate the role to the new
-   address, then register. Keep the phrase in offline backups only.
+1. Create the post-quantum keys separately. Every key set must include an ML-DSA-44 key.
+2. Choose a strong passphrase. It locks the registration, and without it we can't update or close it.
+3. Build the registration offline, have Vault or Turnkey sign it with the current key, then submit it.
+4. Back up the new secret keys, the key file and the passphrase offline. The signer's own backup does
+   not cover them.
 
-Per their docs, [Vault](https://developer.hashicorp.com/vault/api-docs/secret/transit) and
-[Turnkey](https://docs.turnkey.com/features/wallets/import-wallets) both import Ed25519 keys. We have
-not tested it. Do not rotate a real key for this before the spec is published.
+Now: test this on a local validator with throwaway keys. Register real keys only once the program is
+audited and live on mainnet. No key export or rotation is needed for this.
 
-| Watch | State (2026-12-15) | Next check |
+| Watch | State (2026-12-16) | Next check |
 |---|---|---|
-| ML-DSA-44 signing in Vault | Enterprise only; confirm production support | 2027-01-31 |
-| ML-DSA-44 signing in Turnkey | None announced | 2027-01-31 |
+| ML-DSA-44 signing in Vault | [Enterprise only](https://developer.hashicorp.com/vault/api-docs/secret/transit); confirm production support | 2027-01-31 |
+| ML-DSA-44 signing in Turnkey | [Planned](https://www.turnkey.com/blog/project-q-post-quantum-cryptography), no date | 2027-01-31 |
+| Post-quantum signers in `solana-keychain`, our signer library | [Merged as experimental](https://github.com/solana-foundation/solana-keychain/pull/381). We are on 1.4.0 | 2027-01-31 |
 
 ## Switches to turn on
 
