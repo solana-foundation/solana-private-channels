@@ -79,7 +79,8 @@ operator-private-channel: { kind: Deployment, single: true, recreate: true, port
         if [ "$kind" = healthy ]; then
           until curl -fsS -m 3 -o /dev/null "http://$host:$port/health"; do echo "waiting for $host healthy"; sleep 2; done
         else
-          until curl -s -m 3 -o /dev/null "http://$host:$port/"; do echo "waiting for $host started"; sleep 2; done
+          # A TLS gateway answers only https (-k: its certificate names the public IP or domain).
+          until curl -s -m 3 -o /dev/null "http://$host:$port/" || curl -sk -m 3 -o /dev/null "https://$host:$port/"; do echo "waiting for $host started"; sleep 2; done
         fi
       done
   env:
