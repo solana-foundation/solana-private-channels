@@ -73,9 +73,8 @@ fn main() -> Result<()> {
     }
     let rpc_url = &args[0];
     let rt = Runtime::new()?;
-    let old_admin = rt
-        .block_on(load_signer(&parse_signer_arg(&args[1])?))
-        .map_err(|e| format!("old admin: {e}"))?;
+    let old_admin =
+        load_signer(&parse_signer_arg(&args[1])?).map_err(|e| format!("old admin: {e}"))?;
     let new_admin = Pubkey::from_str(&args[2])?;
     let mut db_url = env::var("DATABASE_URL").ok();
     let mut configured_delegate: Option<Pubkey> = None;

@@ -67,8 +67,7 @@ pub fn run(confidential: bool) -> Result<()> {
 
     let client = RpcClient::new(rpc_url.to_string());
     let rt = tokio::runtime::Runtime::new()?;
-    let user_signer = rt
-        .block_on(load_signer(&parse_signer_arg(keypair_path)?))
+    let user_signer = load_signer(&parse_signer_arg(keypair_path)?)
         .map_err(|e| format!("Failed to load signer: {}", e))?;
     let user = signer_pubkey(&user_signer);
 

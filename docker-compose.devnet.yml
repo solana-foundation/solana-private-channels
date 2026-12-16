@@ -520,7 +520,7 @@ services:
       # admin only, so it gets no OPERATOR_* key: it never holds a release key.
       # Backend from the env file, no default; presets and Ansible set memory. Other
       # backends also need their ADMIN_* vars passed in an override.
-      - ADMIN_SIGNER=${ADMIN_SIGNER:?ADMIN_SIGNER must be set (memory, vault, turnkey or privy)}
+      - ADMIN_SIGNER=${ADMIN_SIGNER:?ADMIN_SIGNER must be set (memory, vault or turnkey)}
       - ADMIN_PRIVATE_KEY=${ADMIN_PRIVATE_KEY}
       # Delegate for new channel mints; required. Must match the node's.
       - OPERATOR_PERMANENT_DELEGATE=${OPERATOR_PERMANENT_DELEGATE:-${PRIVATE_CHANNEL_PERMANENT_DELEGATE:-}}
@@ -582,9 +582,9 @@ services:
       # fallback to the admin key: a blank one stops the withdraw operator at startup.
       # Backend from the env file, no default; presets and Ansible set memory. Other
       # backends also need their ADMIN_*/OPERATOR_* vars passed in an override.
-      - ADMIN_SIGNER=${ADMIN_SIGNER:?ADMIN_SIGNER must be set (memory, vault, turnkey or privy)}
+      - ADMIN_SIGNER=${ADMIN_SIGNER:?ADMIN_SIGNER must be set (memory, vault or turnkey)}
       - ADMIN_PRIVATE_KEY=${ADMIN_PRIVATE_KEY}
-      - OPERATOR_SIGNER=${OPERATOR_SIGNER:?OPERATOR_SIGNER must be set (memory, vault, turnkey or privy)}
+      - OPERATOR_SIGNER=${OPERATOR_SIGNER:?OPERATOR_SIGNER must be set (memory, vault or turnkey)}
       - OPERATOR_PRIVATE_KEY=${OPERATOR_PRIVATE_KEY:-}
       # Delegate for new channel mints; required. Must match the node's.
       - OPERATOR_PERMANENT_DELEGATE=${OPERATOR_PERMANENT_DELEGATE:-${PRIVATE_CHANNEL_PERMANENT_DELEGATE:-}}

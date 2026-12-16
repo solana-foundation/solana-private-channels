@@ -55,8 +55,8 @@ world-readable file:
   `__FILE` and `$__file{}`, and the exporters `DATA_SOURCE_PASS_FILE`.
 - Secrets in files: the nine Postgres passwords (and the DB URLs built from them),
   `JWT_SIGNING_KEY`, `JWT_PUBLIC_KEY`, `JWT_PUBLIC_KEY_PREVIOUS`, Grafana's admin password, both webhooks, the
-  signer secrets (`*_PRIVATE_KEY`, `*_VAULT_TOKEN`, `*_TURNKEY_API_PRIVATE_KEY`,
-  `*_PRIVY_APP_SECRET`), `INDEXER_YELLOWSTONE_TOKEN`, `ESCROW_CONFIDENTIAL_KEYS`, and off localnet the provider RPC
+  signer secrets (`*_PRIVATE_KEY`, `*_VAULT_TOKEN`, `*_TURNKEY_API_PRIVATE_KEY`),
+  `INDEXER_YELLOWSTONE_TOKEN`, `ESCROW_CONFIDENTIAL_KEYS`, and off localnet the provider RPC
   URLs (`COMMON_RPC_URL`, `COMMON_SOURCE_RPC_URL`, `COMMON_FALLBACK_RPC_URL`,
   `INDEXER_BACKFILL_RPC_URL`) and `GATEWAY_WHITELIST_RPC_URL`. Only the Ansible deploys set
   the TLS pair; raw compose stays on plain HTTP.
@@ -170,10 +170,9 @@ on write and aio nodes; every mode refuses a value below 4. Compose and `templat
 Signers have one key set per role, `ADMIN_*` (the channel admin) and `OPERATOR_*` (the
 withdraw operator's release key). `ADMIN_SIGNER` and `OPERATOR_SIGNER` pick `memory`
 (`*_PRIVATE_KEY`), `vault` (`*_VAULT_ADDR`, `*_VAULT_TOKEN`, `*_VAULT_KEY_NAME`,
-`*_VAULT_PUBKEY`), `turnkey` (`*_TURNKEY_API_PUBLIC_KEY`, `*_TURNKEY_API_PRIVATE_KEY`,
-`*_TURNKEY_ORGANIZATION_ID`, `*_TURNKEY_PRIVATE_KEY_ID`, `*_TURNKEY_PUBKEY`) or `privy`
-(`*_PRIVY_APP_ID`, `*_PRIVY_APP_SECRET`, `*_PRIVY_WALLET_ID`). `operator-solana` gets only
-`ADMIN_*`; `operator-private-channel` gets both. In the localnet
+`*_VAULT_PUBKEY`) or `turnkey` (`*_TURNKEY_API_PUBLIC_KEY`, `*_TURNKEY_API_PRIVATE_KEY`,
+`*_TURNKEY_ORGANIZATION_ID`, `*_TURNKEY_PRIVATE_KEY_ID`, `*_TURNKEY_PUBKEY`).
+`operator-solana` gets only `ADMIN_*`; `operator-private-channel` gets both. In the localnet
 `docker-compose.yml` a blank `OPERATOR_PRIVATE_KEY` falls back to `ADMIN_PRIVATE_KEY`, so a
 single-key dev env keeps working; `docker-compose.devnet.yml` has no fallback, and the
 withdraw operator refuses to start without its own key; the remote backends' vars reach a container only through an override, which the

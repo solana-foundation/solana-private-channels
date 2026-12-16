@@ -6,13 +6,11 @@
   'memory': [],
   'vault': ['VAULT_ADDR', 'VAULT_KEY_NAME', 'VAULT_PUBKEY'],
   'turnkey': ['TURNKEY_API_PUBLIC_KEY', 'TURNKEY_ORGANIZATION_ID', 'TURNKEY_PRIVATE_KEY_ID', 'TURNKEY_PUBKEY'],
-  'privy': ['PRIVY_APP_ID', 'PRIVY_WALLET_ID'],
 } %}
 {% set _signer_src = {
   'VAULT_ADDR': 'vault_addr', 'VAULT_KEY_NAME': 'vault_key_name', 'VAULT_PUBKEY': None,
   'TURNKEY_API_PUBLIC_KEY': 'turnkey_api_public_key', 'TURNKEY_ORGANIZATION_ID': 'turnkey_organization_id',
   'TURNKEY_PRIVATE_KEY_ID': 'turnkey_private_key_id', 'TURNKEY_PUBKEY': None,
-  'PRIVY_APP_ID': 'privy_app_id', 'PRIVY_WALLET_ID': 'privy_wallet_id',
 } %}
 {% set _signer_env = {'admin': {}, 'operator': {}} %}
 {% for role in ['admin', 'operator'] %}

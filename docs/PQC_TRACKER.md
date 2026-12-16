@@ -45,7 +45,7 @@ reached from both), so turn them on and off together.
 
 Checked hybrid-capable on 2026-12-16: api.mainnet-beta.solana.com, api.devnet.solana.com,
 Alchemy (solana-mainnet.g.alchemy.com), Helius (mainnet.helius-rpc.com), Turnkey
-(api.turnkey.com), Privy (api.privy.io), Slack (hooks.slack.com). Vault accepts it from 1.19
+(api.turnkey.com), Slack (hooks.slack.com). Vault accepts it from 1.19
 (1.17 does not); a self-hosted Vault's version is the operator's to check. Yellowstone
 providers are not checked.
 

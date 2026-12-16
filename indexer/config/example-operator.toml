@@ -60,12 +60,12 @@ channel_buffer_size = 100
 # === Signer Configuration (via Environment Variables) ===
 #
 # Required for all operators:
-#   ADMIN_SIGNER=memory|vault|turnkey|privy
+#   ADMIN_SIGNER=memory|vault|turnkey
 #   ADMIN_PRIVATE_KEY=<key-or-identifier>
 #
 # Operator role. Required by the withdraw operator; the escrow operator never uses it.
 # Set: it must load or the operator refuses to start. OPERATOR_* key vars without OPERATOR_SIGNER are refused.
-#   OPERATOR_SIGNER=memory|vault|turnkey|privy
+#   OPERATOR_SIGNER=memory|vault|turnkey
 #   OPERATOR_PRIVATE_KEY=<key-or-identifier>
 #
 # Type-specific variables (required based on signer type):
@@ -78,10 +78,6 @@ channel_buffer_size = 100
 #   ADMIN_TURNKEY_API_PUBLIC_KEY, ADMIN_TURNKEY_API_PRIVATE_KEY,
 #   ADMIN_TURNKEY_ORGANIZATION_ID, ADMIN_PUBKEY
 #   OPERATOR_TURNKEY_* (same pattern)
-#
-# Privy signers:
-#   ADMIN_PRIVY_APP_ID, ADMIN_PRIVY_APP_SECRET, ADMIN_PRIVY_WALLET_ID
-#   OPERATOR_PRIVY_* (same pattern)
 
 # Reconciliation settings (part of [operator])
 # How often to run escrow balance reconciliation checks (in seconds)

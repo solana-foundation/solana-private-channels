@@ -40,20 +40,11 @@ const OPERATOR_TURNKEY_ORGANIZATION_ID: &str = "OPERATOR_TURNKEY_ORGANIZATION_ID
 const OPERATOR_TURNKEY_PRIVATE_KEY_ID: &str = "OPERATOR_TURNKEY_PRIVATE_KEY_ID";
 const OPERATOR_TURNKEY_PUBKEY: &str = "OPERATOR_TURNKEY_PUBKEY";
 
-// Privy env vars (per-signer)
-const ADMIN_PRIVY_APP_ID: &str = "ADMIN_PRIVY_APP_ID";
-const ADMIN_PRIVY_APP_SECRET: &str = "ADMIN_PRIVY_APP_SECRET";
-const ADMIN_PRIVY_WALLET_ID: &str = "ADMIN_PRIVY_WALLET_ID";
-const OPERATOR_PRIVY_APP_ID: &str = "OPERATOR_PRIVY_APP_ID";
-const OPERATOR_PRIVY_APP_SECRET: &str = "OPERATOR_PRIVY_APP_SECRET";
-const OPERATOR_PRIVY_WALLET_ID: &str = "OPERATOR_PRIVY_WALLET_ID";
-
 #[derive(Debug, Clone, Copy)]
 enum SignerType {
     Memory,
     Vault,
     Turnkey,
-    Privy,
 }
 
 impl SignerType {
@@ -62,9 +53,8 @@ impl SignerType {
             "memory" => Ok(Self::Memory),
             "vault" => Ok(Self::Vault),
             "turnkey" => Ok(Self::Turnkey),
-            "privy" => Ok(Self::Privy),
             other => Err(LoadError::Config(format!(
-                "Unsupported signer type: {}. Supported: memory, vault, turnkey, privy",
+                "Unsupported signer type: {}. Supported: memory, vault, turnkey",
                 other
             ))),
         }
@@ -103,7 +93,7 @@ enum SignerRole {
 
 /// Key material vars for the operator role. Any of them set without `OPERATOR_SIGNER` is a
 /// half-written config, refused rather than silently replaced by the admin signer.
-const OPERATOR_KEY_VARS: [&str; 13] = [
+const OPERATOR_KEY_VARS: [&str; 10] = [
     OPERATOR_PRIVATE_KEY,
     OPERATOR_VAULT_ADDR,
     OPERATOR_VAULT_TOKEN,
@@ -114,9 +104,6 @@ const OPERATOR_KEY_VARS: [&str; 13] = [
     OPERATOR_TURNKEY_ORGANIZATION_ID,
     OPERATOR_TURNKEY_PRIVATE_KEY_ID,
     OPERATOR_TURNKEY_PUBKEY,
-    OPERATOR_PRIVY_APP_ID,
-    OPERATOR_PRIVY_APP_SECRET,
-    OPERATOR_PRIVY_WALLET_ID,
 ];
 
 /// Reads one env var. Tests pass a map so they never touch the process env.
@@ -153,11 +140,6 @@ enum SignerSpec {
         private_key_id: String,
         public_key: String,
     },
-    Privy {
-        app_id: String,
-        app_secret: String,
-        wallet_id: String,
-    },
 }
 
 impl SignerSpec {
@@ -166,7 +148,6 @@ impl SignerSpec {
             Self::Memory { .. } => "memory",
             Self::Vault { .. } => "vault",
             Self::Turnkey { .. } => "turnkey",
-            Self::Privy { .. } => "privy",
         }
     }
 }
@@ -264,31 +245,11 @@ fn read_role_spec(role: SignerRole, env: Env) -> Result<Option<SignerSpec>, Load
                 private_key_id: required(env, private_key_id_var)?,
             }
         }
-        SignerType::Privy => {
-            let (app_id_var, app_secret_var, wallet_id_var) = match role {
-                SignerRole::Admin => (
-                    ADMIN_PRIVY_APP_ID,
-                    ADMIN_PRIVY_APP_SECRET,
-                    ADMIN_PRIVY_WALLET_ID,
-                ),
-                SignerRole::Operator => (
-                    OPERATOR_PRIVY_APP_ID,
-                    OPERATOR_PRIVY_APP_SECRET,
-                    OPERATOR_PRIVY_WALLET_ID,
-                ),
-            };
-            SignerSpec::Privy {
-                app_id: required(env, app_id_var)?,
-                app_secret: required(env, app_secret_var)?,
-                wallet_id: required(env, wallet_id_var)?,
-            }
-        }
     };
     Ok(Some(spec))
 }
 
-/// Every backend except Privy, whose constructor is async and must be awaited.
-fn build_sync(spec: SignerSpec) -> Result<Signer, LoadError> {
+fn build(spec: SignerSpec) -> Result<Signer, LoadError> {
     Ok(match spec {
         SignerSpec::Memory { private_key } => Signer::from_memory(&private_key)?,
         SignerSpec::Vault {
@@ -311,23 +272,7 @@ fn build_sync(spec: SignerSpec) -> Result<Signer, LoadError> {
             public_key,
             None,
         )?,
-        SignerSpec::Privy { .. } => {
-            return Err(LoadError::Config(
-                "privy signer loads asynchronously; call init_signers at startup".to_string(),
-            ))
-        }
     })
-}
-
-async fn build(spec: SignerSpec) -> Result<Signer, LoadError> {
-    match spec {
-        SignerSpec::Privy {
-            app_id,
-            app_secret,
-            wallet_id,
-        } => Ok(Signer::from_privy(app_id, app_secret, wallet_id, None).await?),
-        other => build_sync(other),
-    }
 }
 
 /// Both role signers. `operator: None` is allowed only where nothing signs as operator.
@@ -395,44 +340,16 @@ fn check_operator_role(signers: &Signers, program_type: ProgramType) -> Result<(
     Ok(())
 }
 
-async fn load_signers(env: Env<'_>) -> Result<Signers, String> {
+fn load_signers(env: Env) -> Result<Signers, String> {
     let (admin_spec, operator_spec) = read_specs(env)?;
     let permanent_delegate = read_permanent_delegate(env)?;
     let label = admin_spec.label();
-    let admin = build(admin_spec)
-        .await
-        .map_err(|e| format!("admin signer: {e}"))?;
+    let admin = build(admin_spec).map_err(|e| format!("admin signer: {e}"))?;
     log_loaded("admin", label, &admin);
     let operator = match operator_spec {
         Some(spec) => {
             let label = spec.label();
-            let signer = build(spec)
-                .await
-                .map_err(|e| format!("operator signer: {e}"))?;
-            log_loaded("operator", label, &signer);
-            Some(signer)
-        }
-        None => None,
-    };
-    log_operator_role(&operator);
-    log_permanent_delegate(&permanent_delegate);
-    Ok(Signers {
-        admin,
-        operator,
-        permanent_delegate,
-    })
-}
-
-fn load_signers_sync(env: Env) -> Result<Signers, String> {
-    let (admin_spec, operator_spec) = read_specs(env)?;
-    let permanent_delegate = read_permanent_delegate(env)?;
-    let label = admin_spec.label();
-    let admin = build_sync(admin_spec).map_err(|e| format!("admin signer: {e}"))?;
-    log_loaded("admin", label, &admin);
-    let operator = match operator_spec {
-        Some(spec) => {
-            let label = spec.label();
-            let signer = build_sync(spec).map_err(|e| format!("operator signer: {e}"))?;
+            let signer = build(spec).map_err(|e| format!("operator signer: {e}"))?;
             log_loaded("operator", label, &signer);
             Some(signer)
         }
@@ -451,26 +368,26 @@ static SIGNERS: OnceLock<Signers> = OnceLock::new();
 
 /// Loads both role signers from env and installs them. Call at startup, before any
 /// connection is opened, so a bad signer config is a startup error rather than a panic.
-pub async fn init_signers() -> Result<(), String> {
-    install(&SIGNERS, &process_env).await
+pub fn init_signers() -> Result<(), String> {
+    install(&SIGNERS, &process_env)
 }
 
 /// First install wins and later calls are no-ops, so tests that start several operators
 /// in one process keep one key set.
-async fn install(cell: &OnceLock<Signers>, env: Env<'_>) -> Result<(), String> {
+fn install(cell: &OnceLock<Signers>, env: Env) -> Result<(), String> {
     if cell.get().is_some() {
         return Ok(());
     }
-    let signers = load_signers(env).await?;
+    let signers = load_signers(env)?;
     let _ = cell.set(signers);
     Ok(())
 }
 
-/// Binaries call `init_signers` first; this sync fallback only serves tests and tools that
-/// never do. It cannot build Privy, so it panics naming `init_signers` instead of blocking.
+/// Binaries call `init_signers` first; this fallback only serves tests and tools that
+/// never do, and panics on a bad config.
 fn signers() -> &'static Signers {
     SIGNERS.get_or_init(|| {
-        load_signers_sync(&process_env)
+        load_signers(&process_env)
             .unwrap_or_else(|e| panic!("signers not initialized and env does not load: {e}"))
     })
 }
@@ -544,7 +461,7 @@ mod tests {
             .to_string()
     }
 
-    /// Only "memory", "vault", "turnkey", and "privy" are valid signer types.
+    /// Only "memory", "vault" and "turnkey" are valid signer types.
     #[test]
     fn signer_type_from_str_unknown_errors() {
         let err = SignerType::from_str("unknown").unwrap_err();
@@ -582,7 +499,6 @@ mod tests {
         for (backend, var) in [
             ("vault", ADMIN_VAULT_ADDR),
             ("turnkey", ADMIN_TURNKEY_API_PUBLIC_KEY),
-            ("privy", ADMIN_PRIVY_APP_ID),
         ] {
             let msg = spec_err(SignerRole::Admin, &[(ADMIN_SIGNER, backend)]);
             assert!(msg.contains(&format!("{var} not set")), "got: {msg}");
@@ -599,10 +515,13 @@ mod tests {
         assert!(msg.contains("ADMIN_VAULT_ADDR not set"), "got: {msg}");
     }
 
+    /// A config still on the removed Privy backend fails closed like any unknown one.
     #[test]
     fn unknown_backend_is_refused() {
-        let msg = spec_err(SignerRole::Admin, &[(ADMIN_SIGNER, "hsm")]);
-        assert!(msg.contains("Unsupported signer type"), "got: {msg}");
+        for backend in ["hsm", "privy"] {
+            let msg = spec_err(SignerRole::Admin, &[(ADMIN_SIGNER, backend)]);
+            assert!(msg.contains("Unsupported signer type"), "got: {msg}");
+        }
     }
 
     /// The permanent delegate is required and must be a pubkey; unset or blank is refused.
@@ -649,9 +568,7 @@ mod tests {
             (OPERATOR_SIGNER, "memory"),
             (OPERATOR_PRIVATE_KEY, "garbage"),
         ]);
-        let err = load_signers_sync(&env)
-            .err()
-            .expect("garbage key must fail");
+        let err = load_signers(&env).err().expect("garbage key must fail");
         assert!(err.starts_with("operator signer:"), "got: {err}");
     }
 
@@ -672,7 +589,7 @@ mod tests {
         let operator = Keypair::new();
         let admin_b58 = b58(&admin);
         let only_admin = signer_env(&[(ADMIN_SIGNER, "memory"), (ADMIN_PRIVATE_KEY, &admin_b58)]);
-        let signers = load_signers_sync(&only_admin).unwrap();
+        let signers = load_signers(&only_admin).unwrap();
         assert_eq!(
             signers.admin.pubkey(),
             solana_sdk::signer::Signer::pubkey(&admin)
@@ -686,7 +603,7 @@ mod tests {
             (OPERATOR_SIGNER, "memory"),
             (OPERATOR_PRIVATE_KEY, &operator_b58),
         ]);
-        let signers = load_signers_sync(&both).unwrap();
+        let signers = load_signers(&both).unwrap();
         assert_eq!(
             signers.operator.unwrap().pubkey(),
             solana_sdk::signer::Signer::pubkey(&operator)
@@ -698,7 +615,7 @@ mod tests {
     fn only_the_withdraw_operator_requires_an_operator_signer() {
         let admin_b58 = b58(&Keypair::new());
         let only_admin = signer_env(&[(ADMIN_SIGNER, "memory"), (ADMIN_PRIVATE_KEY, &admin_b58)]);
-        let signers = load_signers_sync(&only_admin).unwrap();
+        let signers = load_signers(&only_admin).unwrap();
         let err = check_operator_role(&signers, ProgramType::Withdraw).unwrap_err();
         assert!(err.contains(OPERATOR_SIGNER), "got: {err}");
         check_operator_role(&signers, ProgramType::Escrow).unwrap();
@@ -710,70 +627,32 @@ mod tests {
             (OPERATOR_SIGNER, "memory"),
             (OPERATOR_PRIVATE_KEY, &operator_b58),
         ]);
-        let signers = load_signers_sync(&both).unwrap();
+        let signers = load_signers(&both).unwrap();
         check_operator_role(&signers, ProgramType::Withdraw).unwrap();
     }
 
-    /// The sync loader returns an error naming `init_signers` for Privy instead of nesting
-    /// `block_on` inside the runtime. Its only caller, `signers()`, panics with that error.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn privy_on_the_sync_path_errors_instead_of_panicking() {
-        let env = signer_env(&[
-            (ADMIN_SIGNER, "privy"),
-            (ADMIN_PRIVY_APP_ID, "app"),
-            (ADMIN_PRIVY_APP_SECRET, "secret"),
-            (ADMIN_PRIVY_WALLET_ID, "wallet"),
-        ]);
-        let err = load_signers_sync(&env).err().expect("privy is async only");
-        assert!(err.contains("init_signers"), "got: {err}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn privy_init_returns_a_config_error_inside_a_runtime() {
-        let env = signer_env(&[(ADMIN_SIGNER, "privy")]);
-        let err = load_signers(&env).await.err().expect("missing privy var");
-        assert!(err.contains("ADMIN_PRIVY_APP_ID not set"), "got: {err}");
-    }
-
-    /// Only guards against a nested `block_on` coming back, which panics on the first poll.
-    /// The fake credentials go to the real Privy API, so an error or the timeout both pass.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn privy_init_awaits_the_constructor_inside_a_runtime() {
-        let env = signer_env(&[
-            (ADMIN_SIGNER, "privy"),
-            (ADMIN_PRIVY_APP_ID, "app"),
-            (ADMIN_PRIVY_APP_SECRET, "secret"),
-            (ADMIN_PRIVY_WALLET_ID, "wallet"),
-        ]);
-        if let Ok(result) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), load_signers(&env)).await
-        {
-            assert!(result.is_err(), "a fake privy wallet must not load");
-        }
-    }
-
-    #[tokio::test]
-    async fn install_is_idempotent_and_first_wins() {
+    #[test]
+    fn install_is_idempotent_and_first_wins() {
         let cell = OnceLock::new();
         let first = Keypair::new();
         let first_b58 = b58(&first);
         let env = signer_env(&[(ADMIN_SIGNER, "memory"), (ADMIN_PRIVATE_KEY, &first_b58)]);
-        install(&cell, &env).await.unwrap();
+        install(&cell, &env).unwrap();
 
         let second_b58 = b58(&Keypair::new());
         let env = signer_env(&[(ADMIN_SIGNER, "memory"), (ADMIN_PRIVATE_KEY, &second_b58)]);
-        install(&cell, &env).await.unwrap();
+        install(&cell, &env).unwrap();
         assert_eq!(
             cell.get().unwrap().admin.pubkey(),
             solana_sdk::signer::Signer::pubkey(&first)
         );
     }
 
-    #[tokio::test]
-    async fn install_reports_a_bad_config_and_installs_nothing() {
+    #[test]
+    fn install_reports_a_bad_config_and_installs_nothing() {
         let cell = OnceLock::new();
         let env = signer_env(&[(ADMIN_SIGNER, "memory")]);
-        let err = install(&cell, &env).await.unwrap_err();
+        let err = install(&cell, &env).unwrap_err();
         assert!(err.contains("ADMIN_PRIVATE_KEY not set"), "got: {err}");
         assert!(cell.get().is_none());
     }

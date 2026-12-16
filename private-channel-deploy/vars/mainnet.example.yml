@@ -41,8 +41,8 @@ escrow_instance_id: "<your_instance_address>"
 
 # === Signers ================================================================
 # Mainnet refuses the memory signer for either role, and a Doppler ADMIN_KEYPAIR or
-# OPERATOR_KEYPAIR. This example uses Vault; see examples/signers/ for Turnkey and
-# Privy. The two pubkeys must differ, and the operator needs an Operator PDA
+# OPERATOR_KEYPAIR. This example uses Vault; see examples/signers/ for Turnkey.
+# The two pubkeys must differ, and the operator needs an Operator PDA
 # (add_operator, signed by the escrow Instance.admin) before the first deploy.
 # Tokens go in secrets.yml or Doppler: admin_vault_token, operator_vault_token.
 admin_signer: vault

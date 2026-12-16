@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Breaking
+- The Privy signer backend is removed. Signers are `memory`, `vault` or `turnkey`; `ADMIN_SIGNER`/`OPERATOR_SIGNER=privy` (or `admin_signer`/`operator_signer: privy` in Ansible and Helm) is refused at startup and in preflight. Move a Privy role to another backend first: a new key is a key rotation, see [docs/runbooks/key_rotation.md](docs/runbooks/key_rotation.md)
+
 ### Gateway and auth
 - Optional TLS on the gateway's public port and on auth, from the files named by `TLS_CERT_FILE` (PEM chain) and `TLS_KEY_FILE` (PEM key), offering the post-quantum hybrid key exchange (`X25519MLKEM768`). Both blank keeps plain HTTP with a startup warning; one without the other, a bad PEM or a mismatched key refuses to start. The files are re-read every 30 s, so a renewed pair needs no restart; one that does not load is refused with a warning and the current one kept. The shared code is the new `private-channel-tls` crate. The per-IP connection slot is still taken at accept, and the handshake runs under the header timeout. Failed handshakes log at debug and count as `tls_handshake` (gateway `private_channel_gateway_rejected_total`, auth's shed report). Completed ones are counted by key exchange group: gateway `private_channel_gateway_tls_handshakes_total{group}`, auth an info line every 10 minutes. The gateway's internal port stays plain
 - Post-quantum key exchange only, by default: the public ports of gateway and auth accept only X25519MLKEM768 over TLS 1.3, and outgoing rustls connections (gateway whitelist RPC, Yellowstone) offer only it. `TLS_ACCEPT_CLASSIC=1` (gateway, auth) and `TLS_OUTGOING_ACCEPT_CLASSIC=1` accept classic key exchange again. The image sets `OPENSSL_CONF=/etc/ssl/pc-hybrid-only.cnf`, which does the same for OpenSSL clients; `OPENSSL_CONF=/etc/ssl/openssl.cnf` accepts classic again

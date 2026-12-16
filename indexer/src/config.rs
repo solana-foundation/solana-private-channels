@@ -564,7 +564,7 @@ impl IndexerConfig {
 /// Operators require signers configured via environment variables:
 ///
 /// ## Required for all operators:
-/// - `ADMIN_SIGNER`: Signer type (memory|vault|turnkey|privy)
+/// - `ADMIN_SIGNER`: Signer type (memory|vault|turnkey)
 /// - `ADMIN_PRIVATE_KEY`: Private key or key identifier
 ///
 /// ## Operator role (`OPERATOR_SIGNER`):
@@ -585,11 +585,7 @@ impl IndexerConfig {
 ///   `ADMIN_TURNKEY_ORGANIZATION_ID`, `ADMIN_PUBKEY`
 /// - `OPERATOR_TURNKEY_*` (same pattern)
 ///
-/// ### Privy signers:
-/// - `ADMIN_PRIVY_APP_ID`, `ADMIN_PRIVY_APP_SECRET`, `ADMIN_PRIVY_WALLET_ID`
-/// - `OPERATOR_PRIVY_*` (same pattern)
-///
-/// Signers are loaded by `operator::init_signers`, which startup awaits before opening
+/// Signers are loaded by `operator::init_signers`, which startup calls before opening
 /// the database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperatorConfig {

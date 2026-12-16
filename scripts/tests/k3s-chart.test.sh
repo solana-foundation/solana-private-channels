@@ -95,6 +95,40 @@ test_rendered_contract() {
   fi
 }
 
+# Each remote signer backend reaches k3s as exactly the vars signer_util reads: the plain
+# ones in <role>SignerEnv, the secret one in the Secret of each operator that signs as <role>.
+test_signer_values() {
+  sentinel_secrets "$TMP/signer-secrets.yml"
+  local su="$REPO/indexer/src/operator/utils/signer_util.rs" backend role up out want got svc services
+  for backend in vault turnkey; do
+    for role in admin operator; do
+      up="${role^^}"
+      out="$TMP/signer-$backend-$role.yaml"
+      # shellcheck disable=SC2046
+      render_values "$out" "$TMP/signer-secrets.yml" $(net_args devnet) -e "${role}_signer=$backend" \
+        -e "${role}_vault_addr=https://vault.invalid:8200" -e "${role}_vault_key_name=k" \
+        -e "${role}_turnkey_api_public_key=pk" -e "${role}_turnkey_organization_id=org" \
+        -e "${role}_turnkey_private_key_id=kid" || continue
+      assert_no_sentinel "values.generated.yaml ($backend/$role)" "$out"
+      want="$(grep -oE "\"${up}_${backend^^}_[A-Z_]*\"" "$su" | tr -d '"' | sort -u)"
+      # Both operators sign as admin; only the withdraw operator signs as operator.
+      services=(operator-private-channel)
+      [[ $role == admin ]] && services+=(operator-solana)
+      for svc in "${services[@]}"; do
+        got="$(python3 - "$out" "$role" "${up}_${backend^^}_" "$svc" <<'PY' | sort -u
+import sys, yaml
+values = yaml.safe_load(open(sys.argv[1]))
+print("\n".join(values["config"][sys.argv[2] + "SignerEnv"]))
+print("\n".join(k for k in values["secretKeys"][sys.argv[4]] if k.startswith(sys.argv[3])))
+PY
+)"
+        [[ "$want" == "$got" ]] || fail "k3s $backend/$role ($svc): signer vars '$(echo $got)' != signer_util '$(echo $want)'"
+      done
+    done
+  done
+  echo "ok: k3s remote signer values"
+}
+
 # The grants SQL on k3s is the compose file's grant half, unchanged.
 test_grants_sql() {
   local a b
@@ -151,7 +185,7 @@ PY
   fi
 }
 
-for t in test_unittest test_rendered_contract test_grants_sql test_rev_table; do
+for t in test_unittest test_rendered_contract test_signer_values test_grants_sql test_rev_table; do
   if [[ -z "${PC_TEST_ONLY:-}" || "$t" =~ $PC_TEST_ONLY ]]; then "$t"; fi
 done
 

@@ -16,11 +16,10 @@
   'memory': [],
   'vault': ['VAULT_ADDR', 'VAULT_TOKEN', 'VAULT_KEY_NAME', 'VAULT_PUBKEY'],
   'turnkey': ['TURNKEY_API_PUBLIC_KEY', 'TURNKEY_API_PRIVATE_KEY', 'TURNKEY_ORGANIZATION_ID', 'TURNKEY_PRIVATE_KEY_ID', 'TURNKEY_PUBKEY'],
-  'privy': ['PRIVY_APP_ID', 'PRIVY_APP_SECRET', 'PRIVY_WALLET_ID'],
 } %}
 {# Signer secrets reach the container as files, never through .env. #}
-{% set signer_secret_env = ['ADMIN_VAULT_TOKEN', 'ADMIN_TURNKEY_API_PRIVATE_KEY', 'ADMIN_PRIVY_APP_SECRET',
-                            'OPERATOR_VAULT_TOKEN', 'OPERATOR_TURNKEY_API_PRIVATE_KEY', 'OPERATOR_PRIVY_APP_SECRET'] %}
+{% set signer_secret_env = ['ADMIN_VAULT_TOKEN', 'ADMIN_TURNKEY_API_PRIVATE_KEY',
+                            'OPERATOR_VAULT_TOKEN', 'OPERATOR_TURNKEY_API_PRIVATE_KEY'] %}
 {# operator-solana signs as the channel admin only; the withdraw operator also gets its release key. #}
 {% set signer_roles = {
   'operator-solana': ['admin'],
