@@ -3,8 +3,8 @@
 What we still have to make quantum-safe, what it waits on, and when to check again. Update a row
 when its state changes.
 
-**Where we are:** key exchange is hybrid (classic plus post-quantum) for SSH, and preferred for TLS,
-so traffic recorded today stays private wherever the other side supports it. Signatures are still
+**Where we are:** key exchange is hybrid-only (classic plus post-quantum) by default for SSH and for
+TLS on the links we control, so traffic recorded there today stays private. Signatures are still
 classic everywhere, and replacing them takes time. P-256 is the most urgent: browsers stop trusting
 certificate authorities that use it on 2027-03-15
 ([Mozilla](https://groups.google.com/a/mozilla.org/g/dev-security-policy/c/Hz2eddjL68c)).
@@ -61,22 +61,24 @@ audited and live on mainnet. No key export or rotation is needed for this.
 |---|---|---|
 | ML-DSA-44 signing in Vault | [Enterprise only](https://developer.hashicorp.com/vault/api-docs/secret/transit); confirm production support | 2027-01-31 |
 | ML-DSA-44 signing in Turnkey | [Planned](https://www.turnkey.com/blog/project-q-post-quantum-cryptography), no date | 2027-01-31 |
-| Post-quantum signers in `solana-keychain`, our signer library | [Merged as experimental](https://github.com/solana-foundation/solana-keychain/pull/381). We are on 1.4.0 | 2027-01-31 |
+| Post-quantum signers in `solana-keychain`, our signer library | Experimental, on a [separate branch](https://github.com/solana-foundation/solana-keychain/pull/388), not in a release. We are on 1.4.0 | 2027-01-31 |
 
-## Switches to turn on
+## Classic TLS switches
 
-TLS prefers the hybrid and still accepts classic. Each switch refuses classic, and is off by default
-(`private-channel-deploy/vars/common.yml`).
+TLS accepts only the hybrid by default. Each switch accepts classic again for a peer without it, and
+is off by default (`private-channel-deploy/vars/common.yml`). If you turn one on, turn it off again
+once the condition holds.
 
-| Switch | Covers | Turn on when | Next check |
+| Switch | Covers | Turn off again when | Next check |
 |---|---|---|---|
-| `tls_inbound_hybrid_only` | Gateway (8899) and auth (8903) | Classic handshakes stay near zero for 30 days. Use the count, not the share, since our own probes inflate the hybrid side: `private_channel_gateway_tls_handshakes_total{group!="X25519MLKEM768"}` and auth's "TLS handshakes by key exchange group" log line | 2027-03-14 |
-| `tls_outgoing_rustls_hybrid_only` and `tls_outgoing_openssl_hybrid_only` (together) | Yellowstone, Solana RPC, remote signers, webhooks | Every peer in use accepts the hybrid ([check a peer](#check-a-peer)). Slack and PagerDuty do not yet | 2027-03-14 |
+| `tls_inbound_accept_classic` | Gateway (8899) and auth (8903) | Classic handshakes stay near zero for 30 days. Use the count, not the share, since our own probes inflate the hybrid side: `private_channel_gateway_tls_handshakes_total{group!="X25519MLKEM768"}` and auth's "TLS handshakes by key exchange group" log line | 2027-03-14 |
+| `tls_outgoing_rustls_accept_classic` and `tls_outgoing_openssl_accept_classic` (together if the RPC provider is classic, since both reach it) | Yellowstone, Solana RPC, remote signers, webhooks | Every peer in use accepts the hybrid ([check a peer](#check-a-peer)). PagerDuty and Vault before 1.19 do not | 2027-03-14 |
 
 ## Waiting on others
 
 | Watch | State | Unblocked by | Next check |
 |---|---|---|---|
+| PagerDuty alerts | `events.pagerduty.com` and `events.eu.pagerduty.com` refuse the hybrid (2026-12-16). With `notify_webhook` there, indexer and operator alerts (failed transactions, reconciliation halts) are lost with only a log error, while the deploy report can still arrive. Workaround: `tls_outgoing_openssl_accept_classic: true`, which also allows classic for signers and Solana RPC. Grafana alerts and Slack are not affected | The PagerDuty host in use [accepts the hybrid](#check-a-peer). Then turn the switch off | 2027-03-14 |
 | S3 backups (k3s) | The backup plugin may use classic key exchange. Keep `k3s_backup_encryption` on | The plugin and the S3 endpoint negotiate the hybrid | 2027-03-14 |
 | Login tokens (JWT) | EdDSA | The JWT library supports ML-DSA | 2027-06-14 |
 | TLS certificates | ECDSA. ACME certificates use a P-256 key, which browsers still accept | Now: move the key to P-384 and check that no CA in the chain uses P-256. Later: public CAs issue post-quantum certificates | 2027-01-15 |
@@ -88,12 +90,11 @@ validator image, which all still use classic key exchange.
 
 ## Check a peer
 
-From a Debian 13 container with `openssl` installed. A completed handshake means the peer accepts the
-hybrid:
+With the app image's `openssl` (3.5). A completed handshake means the peer accepts the hybrid:
 
 ```bash
 docker run --rm --entrypoint openssl <app image> s_client -connect <host>:<port> -servername <host> -groups X25519MLKEM768 -tls1_3 -brief </dev/null
 ```
 
-Accepted it on 2026-12-14: Solana's public mainnet and devnet RPC, Alchemy, Helius and Turnkey. Check
-your own Vault.
+Accepted it on 2026-12-16: Solana's public mainnet and devnet RPC, Alchemy, Helius, Turnkey and Slack.
+Vault accepts it from 1.19, so check your own. Yellowstone providers are not checked.
