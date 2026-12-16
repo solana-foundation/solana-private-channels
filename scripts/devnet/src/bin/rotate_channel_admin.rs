@@ -3,11 +3,12 @@ use devnet_scripts::{
         decode_mint, leftover_check, refuse_delegate, refuse_empty, rotation_instructions,
         ChannelMint,
     },
-    signer::{load_signer, parse_signer_arg, sign, signer_pubkey},
+    signer::{load_signer, parse_signer_arg, sign_v1, signer_pubkey},
+    v1::v1_message,
 };
 use solana_client::{rpc_client::RpcClient, rpc_config::RpcSimulateTransactionConfig};
 use solana_keychain::Signer;
-use solana_sdk::{pubkey::Pubkey, transaction::Transaction};
+use solana_sdk::pubkey::Pubkey;
 use std::{env, error::Error, str::FromStr};
 use tokio::runtime::Runtime;
 
@@ -147,9 +148,12 @@ fn send(
     signer: &Signer,
     instructions: &[solana_sdk::instruction::Instruction],
 ) -> Result<()> {
-    let mut tx = Transaction::new_with_payer(instructions, Some(&signer_pubkey(signer)));
-    tx.message.recent_blockhash = client.get_latest_blockhash()?;
-    rt.block_on(sign(signer, &mut tx))?;
+    let message = v1_message(
+        &signer_pubkey(signer),
+        instructions,
+        client.get_latest_blockhash()?,
+    )?;
+    let tx = rt.block_on(sign_v1(signer, message))?;
     // Simulate first so a refusal shows its reason rather than a confirm timeout.
     let simulation = read_client.simulate_transaction_with_config(
         &tx,

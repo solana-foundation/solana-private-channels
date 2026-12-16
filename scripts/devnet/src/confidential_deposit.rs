@@ -2,9 +2,10 @@
 //! Token-2022 account for confidential transfers if needed and tops its available balance up
 //! from pending, then from public, before proving the transfer to the escrow's key.
 use crate::confidential::{
-    confidential_account, decrypt_available, decrypt_pending, pda, plan_top_up, send_v1,
+    confidential_account, decrypt_available, decrypt_pending, pda, plan_top_up,
     ConfidentialKeyPair, MAX_CONFIDENTIAL_AMOUNT,
 };
+use crate::v1::send_v1;
 use private_channel_escrow_program_client::{
     instructions::ConfidentialDepositBuilder, PRIVATE_CHANNEL_ESCROW_PROGRAM_ID,
 };

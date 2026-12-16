@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::config::ProgramType;
 use crate::error::TransactionError;
 use crate::metrics::OPERATOR_TRANSACTION_ERRORS;
+use crate::operator::constants::DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT;
 use crate::operator::utils::instruction_util::{RetryPolicy, TransactionKind};
 use crate::operator::ExtraErrorCheckPolicy;
 use crate::operator::{sender::types::InstructionWithSigners, RpcClientWithRetry};
@@ -10,17 +11,14 @@ use private_channel_escrow_program_client::errors::PrivateChannelEscrowProgramEr
 use private_channel_escrow_program_client::programs::PRIVATE_CHANNEL_ESCROW_PROGRAM_ID;
 use private_channel_metrics::MetricLabel;
 use solana_commitment_config::CommitmentConfig;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_keychain::SolanaSigner;
 use solana_sdk::hash::Hash;
 use solana_sdk::instruction::InstructionError;
 use solana_sdk::message::{v1, VersionedMessage};
 use solana_sdk::transaction::VersionedTransaction;
 use solana_sdk::{
-    message::Message,
     pubkey::Pubkey,
     signature::{Signature, SIGNATURE_BYTES},
-    transaction::Transaction,
 };
 use tracing::{debug, warn};
 
@@ -46,102 +44,31 @@ pub enum ConfirmationResult {
     Retry,
 }
 
-/// Prepare and sign a transaction from an instruction and recent blockhash
-///
-/// # Arguments
-/// * `rpc_client` - RPC client for sending transactions
-/// * `ix_with_signers` - Instruction and signers
-/// * `retry_policy` - Controls retry behavior for transaction send
-///
-/// # Signers
-/// * Mint: Single signer (admin) as fee payer + mint authority
-/// * ReleaseFunds: Dual signers (admin as fee payer, operator for authorization)
+/// Build, sign and broadcast `ix_with_signers` as a v1 transaction under the default
+/// loaded-data limit.
 pub async fn sign_and_send_transaction(
     rpc_client: Arc<RpcClientWithRetry>,
     ix_with_signers: InstructionWithSigners,
     retry_policy: RetryPolicy,
-) -> Result<(Signature, u64, u64), TransactionError> {
-    let (transaction, signature, last_valid_block_height, blockhash_slot) =
-        build_and_sign(&rpc_client, ix_with_signers).await?;
-    send_signed(&rpc_client, &transaction, retry_policy).await?;
-    Ok((signature, last_valid_block_height, blockhash_slot))
-}
-
-/// Build and sign a transaction without broadcasting it.
-///
-/// Returns the signed transaction, its signature, the blockhash's
-/// `last_valid_block_height` and the slot that blockhash was read at. Splitting
-/// this from the send lets the release path persist the signature write-ahead
-/// before the broadcast; the slot is journaled with it so a later finality
-/// verdict knows the earliest block the signature could appear in.
-pub async fn build_and_sign(
-    rpc_client: &RpcClientWithRetry,
-    ix_with_signers: InstructionWithSigners,
-) -> Result<(Transaction, Signature, u64, u64), TransactionError> {
-    let (recent_blockhash, blockhash_slot, last_valid_block_height) = rpc_client
-        .get_latest_blockhash_with_commitment_and_context()
-        .await
-        .map_err(TransactionError::Rpc)?;
-
-    let message = build_message(&ix_with_signers, &recent_blockhash);
-
-    let mut transaction = Transaction::new_unsigned(message);
-
-    for signer in ix_with_signers.signers.iter() {
-        signer
-            .sign_transaction(&mut transaction)
-            .await
-            .map_err(TransactionError::Signer)?;
-    }
-
-    let signature = transaction.signatures[0];
-
-    Ok((
-        transaction,
-        signature,
-        last_valid_block_height,
-        blockhash_slot,
-    ))
-}
-
-/// The message `build_and_sign` signs: the compute-unit limit and price, when set,
-/// ahead of `ix_with_signers`' own instructions, paid by its fee payer.
-fn build_message(ix_with_signers: &InstructionWithSigners, recent_blockhash: &Hash) -> Message {
-    let mut instructions = Vec::with_capacity(ix_with_signers.instructions.len() + 2);
-    if let Some(compute_units) = ix_with_signers.compute_budget {
-        instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(
-            compute_units,
-        ));
-    }
-    if let Some(compute_unit_price) = ix_with_signers.compute_unit_price {
-        instructions.push(ComputeBudgetInstruction::set_compute_unit_price(
-            compute_unit_price,
-        ));
-    }
-    instructions.extend(ix_with_signers.instructions.iter().cloned());
-
-    Message::new_with_blockhash(
-        &instructions,
-        Some(&ix_with_signers.fee_payer),
-        recent_blockhash,
+) -> Result<(Signature, u64, u64), V1Error> {
+    let signed = build_and_sign(
+        &rpc_client,
+        &ix_with_signers,
+        DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
     )
-}
-
-/// Bytes the transaction `build_and_sign` makes from `ix_with_signers` takes on the
-/// wire. The blockhash and each signature are fixed-width, and the signature count
-/// comes from the message, so `signers` may be empty.
-pub fn legacy_wire_len(ix_with_signers: &InstructionWithSigners) -> usize {
-    let message = build_message(ix_with_signers, &Hash::default());
-    let signatures = usize::from(message.header.num_required_signatures);
-    // The signature count is a short_vec: one byte below 128, two up to u8::MAX.
-    let count_len = if signatures < 128 { 1 } else { 2 };
-    count_len + signatures * SIGNATURE_BYTES + message.serialize().len()
+    .await?;
+    send_signed(&rpc_client, &signed.transaction, retry_policy).await?;
+    Ok((
+        signed.signature,
+        signed.last_valid_block_height,
+        signed.blockhash_slot,
+    ))
 }
 
 /// Broadcast an already-signed transaction.
 pub async fn send_signed(
     rpc_client: &RpcClientWithRetry,
-    transaction: &Transaction,
+    transaction: &VersionedTransaction,
     retry_policy: RetryPolicy,
 ) -> Result<Signature, TransactionError> {
     rpc_client
@@ -380,9 +307,7 @@ pub fn compile_v1(
     recent_blockhash: Hash,
     loaded_accounts_data_size_limit: u32,
 ) -> Result<v1::Message, V1BuildError> {
-    let compute_unit_limit = ix_with_signers
-        .compute_budget
-        .unwrap_or(crate::operator::confidential_constants::CU_CONFIDENTIAL_APPLY);
+    let compute_unit_limit = ix_with_signers.compute_budget;
     let mut config = v1::TransactionConfig::empty()
         .with_compute_unit_limit(compute_unit_limit)
         .with_loaded_accounts_data_size_limit(loaded_accounts_data_size_limit);
@@ -408,13 +333,10 @@ pub fn compile_v1(
     Ok(message)
 }
 
-/// Bytes a signed v1 transaction of `message` takes: the message, one signature per
-/// required signer and the short_vec count.
+/// Bytes a signed v1 transaction of `message` takes: the message, then one signature per
+/// required signer with no count in front.
 pub fn v1_wire_len(message: &v1::Message) -> usize {
-    let signatures = usize::from(message.header.num_required_signatures);
-    let count_len = if signatures < 128 { 1 } else { 2 };
-    count_len
-        + signatures * SIGNATURE_BYTES
+    usize::from(message.header.num_required_signatures) * SIGNATURE_BYTES
         + VersionedMessage::V1(message.clone()).serialize().len()
 }
 
@@ -466,8 +388,11 @@ pub enum V1Error {
     Transaction(#[from] TransactionError),
 }
 
-/// `build_and_sign` for v1: compile with limits, size-check, sign.
-pub async fn build_and_sign_v1(
+/// Build and sign a v1 transaction without broadcasting it: compile with both limits,
+/// size-check, sign. Splitting this from the send lets a caller persist the signature
+/// write-ahead; the blockhash slot is journaled with it so a later finality verdict
+/// knows the earliest block the signature could appear in.
+pub async fn build_and_sign(
     rpc_client: &RpcClientWithRetry,
     ix_with_signers: &InstructionWithSigners,
     loaded_accounts_data_size_limit: u32,
@@ -506,7 +431,7 @@ impl SignedV1 {
     }
 }
 
-/// `build_and_sign_v1` against a blockhash already read.
+/// `build_and_sign` against a blockhash already read.
 pub async fn resign_v1(
     ix_with_signers: &InstructionWithSigners,
     loaded_accounts_data_size_limit: u32,
@@ -1126,72 +1051,6 @@ mod tests {
     // sign_and_send_transaction tests (mockito-based RPC mocking)
     // ====================================================================
 
-    fn make_instruction_with_empty_signers(
-    ) -> super::super::super::sender::types::InstructionWithSigners {
-        use solana_keychain::Signer;
-        super::super::super::sender::types::InstructionWithSigners {
-            instructions: vec![],
-            fee_payer: solana_sdk::pubkey::Pubkey::default(),
-            signers: Vec::<&'static Signer>::new(),
-            compute_unit_price: None,
-            compute_budget: None,
-        }
-    }
-
-    /// A successful getLatestBlockhash + sendTransaction round-trip must return the exact
-    /// signature string echoed by the RPC server, not just any Ok value.
-    #[tokio::test]
-    async fn sign_and_send_transaction_returns_signature_on_success() {
-        let mut server = mockito::Server::new_async().await;
-        let expected_sig = solana_sdk::signature::Signature::default().to_string();
-
-        let _m_hash = server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
-                "method": "getLatestBlockhash"
-            })))
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "context": {"slot": 1},
-                        "value": {
-                            "blockhash": "GHtXQBsoZHjzkAm2Sdm6FTyFHBCqBnLanJJhZFCFJXoe",
-                            "lastValidBlockHeight": 100
-                        }
-                    }
-                })
-                .to_string(),
-            )
-            .create();
-
-        let _m_send = server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
-                "method": "sendTransaction"
-            })))
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": expected_sig
-                })
-                .to_string(),
-            )
-            .create();
-
-        let rpc_client = make_rpc_client_for_test(server.url());
-        let ix = make_instruction_with_empty_signers();
-
-        let result = sign_and_send_transaction(rpc_client, ix, RetryPolicy::None).await;
-
-        let (sig, _, _) = result.unwrap();
-        assert_eq!(sig.to_string(), expected_sig);
-    }
-
     /// When getLatestBlockhash fails the function must return Err(TransactionError::Rpc)
     /// immediately — sendTransaction must never be called with a stale or missing blockhash.
     #[tokio::test]
@@ -1215,12 +1074,15 @@ mod tests {
             .create();
 
         let rpc_client = make_rpc_client_for_test(server.url());
-        let ix = make_instruction_with_empty_signers();
+        let ix = v1_input(vec![], vec![memory_signer()]);
 
         let result = sign_and_send_transaction(rpc_client, ix, RetryPolicy::None).await;
 
         assert!(
-            matches!(result, Err(crate::error::TransactionError::Rpc(_))),
+            matches!(
+                result,
+                Err(V1Error::Transaction(crate::error::TransactionError::Rpc(_)))
+            ),
             "expected TransactionError::Rpc, got: {:?}",
             result
         );
@@ -1254,20 +1116,20 @@ mod tests {
             .create();
 
         let rpc_client = make_rpc_client_for_test(server.url());
-        let ix = make_instruction_with_empty_signers();
+        let ix = v1_input(vec![], vec![memory_signer()]);
 
-        let (transaction, signature, _lvbh, _slot) = build_and_sign(&rpc_client, ix)
+        let signed = build_and_sign(&rpc_client, &ix, DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT)
             .await
             .expect("build_and_sign");
 
         assert_eq!(
-            signature, transaction.signatures[0],
+            signed.signature, signed.transaction.signatures[0],
             "returned signature must be the transaction's first signature"
         );
     }
 
     // ====================================================================
-    // v1 transactions for confidential releases
+    // v1 transactions
     // ====================================================================
 
     fn memory_signer() -> &'static solana_keychain::Signer {
@@ -1286,7 +1148,7 @@ mod tests {
             fee_payer: signers[0].pubkey(),
             signers,
             compute_unit_price: Some(1),
-            compute_budget: Some(1_400_000),
+            compute_budget: 1_400_000,
         }
     }
 
@@ -1328,16 +1190,15 @@ mod tests {
     }
 
     #[test]
-    fn v1_without_a_price_has_no_priority_fee_and_a_default_limit() {
+    fn v1_without_a_price_has_no_priority_fee() {
         let payer = memory_signer();
         let mut input = v1_input(vec![ix_with(1, 1, None)], vec![payer]);
         input.compute_unit_price = None;
-        input.compute_budget = None;
         let message = compile_v1(&input, Hash::new_unique(), 4_000_000).unwrap();
         assert_eq!(message.config.priority_fee, None);
         assert_eq!(
             message.config.compute_unit_limit,
-            Some(crate::operator::confidential_constants::CU_CONFIDENTIAL_APPLY)
+            Some(input.compute_budget)
         );
     }
 
@@ -1385,6 +1246,95 @@ mod tests {
                 "signature for {key}"
             );
         }
+    }
+
+    /// What the general send puts on the wire: a v1 transaction, base64, at the client's own
+    /// preflight commitment with no slot floor, carrying both limits, and exactly as long as
+    /// the size gate measures.
+    #[tokio::test]
+    async fn the_general_send_broadcasts_v1_base64_at_the_clients_preflight() {
+        let blockhash = Hash::new_unique();
+        let mut server = mockito::Server::new_async().await;
+        let _hash = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "method": "getLatestBlockhash"
+            })))
+            .with_body(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "context": {"slot": 1},
+                        "value": {"blockhash": blockhash.to_string(), "lastValidBlockHeight": 100}
+                    }
+                })
+                .to_string(),
+            )
+            .create();
+        let sent = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let seen = sent.clone();
+        let _send = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "method": "sendTransaction"
+            })))
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let signature = first_v1_signature(&wire_of(&body));
+                *seen.lock().unwrap() = Some(body);
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": signature.to_string()})
+                    .to_string()
+                    .into_bytes()
+            })
+            .create();
+        let payer = memory_signer();
+        let input = v1_input(vec![ix_with(2, 8, None)], vec![payer]);
+
+        let (signature, ..) = sign_and_send_transaction(
+            make_rpc_client_for_test(server.url()),
+            input.clone(),
+            RetryPolicy::None,
+        )
+        .await
+        .expect("the send succeeds");
+
+        let body = sent.lock().unwrap().take().expect("one broadcast");
+        let config = &body["params"][1];
+        assert_eq!(config["encoding"], "base64");
+        assert_eq!(config["preflightCommitment"], "confirmed");
+        assert!(config["minContextSlot"].is_null(), "{config}");
+        let wire = wire_of(&body);
+        assert_eq!(wire[0], 0x81, "a v1 transaction");
+        assert_eq!(signature, first_v1_signature(&wire));
+        let signatures = usize::from(wire[1]) * SIGNATURE_BYTES;
+        let message = v1::deserialize(&wire[1..wire.len() - signatures]).unwrap();
+        assert_eq!(message.config.compute_unit_limit, Some(1_400_000));
+        assert_eq!(
+            message.config.loaded_accounts_data_size_limit,
+            Some(DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT)
+        );
+        let measured = compile_v1(&input, blockhash, DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT)
+            .map(|message| v1_wire_len(&message))
+            .unwrap();
+        assert_eq!(measured, wire.len(), "the size gate measures what is sent");
+    }
+
+    /// The transaction bytes a `sendTransaction` body carries.
+    fn wire_of(body: &serde_json::Value) -> Vec<u8> {
+        base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            body["params"][0].as_str().unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// v1 puts the signatures after the message, one per required signer, whose count is
+    /// the header's first byte.
+    fn first_v1_signature(wire: &[u8]) -> Signature {
+        let first = wire.len() - usize::from(wire[1]) * SIGNATURE_BYTES;
+        Signature::try_from(&wire[first..first + SIGNATURE_BYTES]).unwrap()
     }
 
     #[tokio::test]

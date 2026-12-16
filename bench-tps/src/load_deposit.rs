@@ -13,11 +13,12 @@ use {
         bench_metrics::{BENCH_SENT_TOTAL, FLOW_DEPOSIT},
         types::{BatchQueue, BenchState, DepositConfig, MAX_QUEUE_DEPTH},
     },
+    private_channel_core::client::signed_v1,
     private_channel_escrow_program_client::instructions::{Deposit, DepositInstructionArgs},
     solana_client::rpc_config::RpcSendTransactionConfig,
     solana_sdk::{
         hash::Hash, instruction::Instruction, pubkey, pubkey::Pubkey, signature::Keypair,
-        signer::Signer, transaction::Transaction,
+        signer::Signer, transaction::VersionedTransaction,
     },
     spl_associated_token_account::get_associated_token_address,
     std::sync::{
@@ -46,7 +47,7 @@ fn build_deposit_tx(
     config: &DepositConfig,
     blockhash: Hash,
     nonce: u64,
-) -> Transaction {
+) -> VersionedTransaction {
     let depositor_pubkey = depositor.pubkey();
     let user_ata = get_associated_token_address(&depositor_pubkey, &config.mint);
     let (user_allowed_wallet_pda, _) = Pubkey::find_program_address(
@@ -87,9 +88,9 @@ fn build_deposit_tx(
         data: nonce.to_string().into_bytes(),
     };
 
-    Transaction::new_signed_with_payer(
+    signed_v1(
         &[deposit_ix, memo_ix],
-        Some(&depositor_pubkey),
+        &depositor_pubkey,
         &[depositor],
         blockhash,
     )

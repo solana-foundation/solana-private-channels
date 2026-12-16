@@ -7,7 +7,7 @@ use super::types::{InFlightQueue, InstructionWithSigners, SenderState, MAX_IN_FL
 use crate::config::ProgramType;
 use crate::operator::utils::account_util::bitmap_account_bytes;
 use crate::operator::utils::rpc_util::{RetryConfig, RpcClientWithRetry};
-use crate::operator::MintCache;
+use crate::operator::{MintCache, SignerUtil, DEFAULT_CU_MINT};
 use crate::storage::common::amount::TokenAmount;
 use crate::storage::common::models::{DbTransaction, TransactionStatus, TransactionType};
 use crate::storage::common::storage::mock::MockStorage;
@@ -16,8 +16,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use private_channel_escrow_program_client::programs::PRIVATE_CHANNEL_ESCROW_PROGRAM_ID;
 use solana_commitment_config::CommitmentConfig;
+use solana_keychain::SolanaSigner;
 use solana_sdk::pubkey::Pubkey;
-use solana_sdk::signature::Signature;
+use solana_sdk::signature::{Signature, SIGNATURE_BYTES};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -557,15 +558,37 @@ pub(super) fn mock_bitmap_sequence(
     (mock, calls)
 }
 
-/// An instruction with nothing in it, for paths that never reach the chain.
+/// An instruction with nothing in it, paid and signed by the test admin key, for paths
+/// that never reach the chain or whose send is mocked.
 pub(super) fn dummy_instruction() -> InstructionWithSigners {
+    ensure_test_signer();
+    let admin = SignerUtil::admin_signer();
     InstructionWithSigners {
         instructions: vec![],
-        fee_payer: Pubkey::default(),
-        signers: Vec::<&'static solana_keychain::Signer>::new(),
+        fee_payer: admin.pubkey(),
+        signers: vec![admin],
         compute_unit_price: None,
-        compute_budget: None,
+        compute_budget: DEFAULT_CU_MINT,
     }
+}
+
+/// The first signature of the v1 transaction a `sendTransaction` request carries. v1 puts
+/// the signatures after the message, one per required signer, whose count is the header's
+/// first byte.
+pub(crate) fn sent_signature(request: &mockito::Request) -> Signature {
+    let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+    let wire = STANDARD
+        .decode(body["params"][0].as_str().unwrap())
+        .unwrap();
+    let first = wire.len() - usize::from(wire[1]) * SIGNATURE_BYTES;
+    Signature::try_from(&wire[first..first + SIGNATURE_BYTES]).unwrap()
+}
+
+/// A `sendTransaction` reply echoing the signature sent, the only one the RPC client accepts.
+pub(crate) fn echo_sent_signature(request: &mockito::Request) -> Vec<u8> {
+    serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": sent_signature(request).to_string()})
+        .to_string()
+        .into_bytes()
 }
 
 /// An RPC URL that accepts every connection and never answers, so a send parks on it.

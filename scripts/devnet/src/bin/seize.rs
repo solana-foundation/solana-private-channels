@@ -1,9 +1,9 @@
 use devnet_scripts::seize::{compliance_ata, seize_instructions, SeizePlan};
+use devnet_scripts::v1::signed_v1;
 use solana_client::{rpc_client::RpcClient, rpc_config::RpcSimulateTransactionConfig};
 use solana_sdk::{
     pubkey::Pubkey,
     signature::{read_keypair_file, Keypair, Signer},
-    transaction::Transaction,
 };
 use spl_associated_token_account::get_associated_token_address_with_program_id;
 use spl_token_2022::{
@@ -100,13 +100,7 @@ fn main() -> Result<()> {
     if source_frozen && freeze_signer.pubkey() != delegate.pubkey() {
         signers.push(freeze_signer);
     }
-    let blockhash = client.get_latest_blockhash()?;
-    let tx = Transaction::new_signed_with_payer(
-        &seize_instructions(&plan),
-        Some(&delegate.pubkey()),
-        &signers,
-        blockhash,
-    );
+    let tx = signed_v1(&client, &delegate, &seize_instructions(&plan), &signers)?;
 
     println!("Seizing {amount} of mint {mint}");
     println!("  from   {source} (owner {source_owner}, frozen: {source_frozen})");

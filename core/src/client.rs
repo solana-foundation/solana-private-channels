@@ -1,9 +1,47 @@
 use {
     solana_hash::Hash,
-    solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer, transaction::Transaction},
+    solana_sdk::{
+        instruction::Instruction,
+        message::{v1, VersionedMessage},
+        pubkey::Pubkey,
+        signature::Keypair,
+        signer::Signer,
+        transaction::VersionedTransaction,
+    },
     spl_associated_token_account::get_associated_token_address_with_program_id,
     std::{fs, path::Path},
 };
+
+/// Compute units a legacy transaction gets per instruction without asking.
+const COMPUTE_UNITS_PER_INSTRUCTION: u32 = 200_000;
+/// The most compute units one transaction may ask for.
+const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
+/// The loaded-data limit a legacy transaction gets without asking.
+const LOADED_ACCOUNTS_DATA_SIZE_LIMIT: u32 = 64 * 1024 * 1024;
+
+/// Sign `instructions` as one v1 transaction paid by `payer`. v1 reads a missing limit as
+/// 0, so the message states the compute and loaded-data limits a legacy transaction gets
+/// without asking. Panics when `signers` are not exactly the required signers, as
+/// `Transaction::new_signed_with_payer` does.
+pub fn signed_v1(
+    instructions: &[Instruction],
+    payer: &Pubkey,
+    signers: &[&Keypair],
+    blockhash: Hash,
+) -> VersionedTransaction {
+    let instruction_count = u32::try_from(instructions.len()).unwrap_or(u32::MAX);
+    let config = v1::TransactionConfig::empty()
+        .with_compute_unit_limit(
+            COMPUTE_UNITS_PER_INSTRUCTION
+                .saturating_mul(instruction_count)
+                .min(MAX_COMPUTE_UNIT_LIMIT),
+        )
+        .with_loaded_accounts_data_size_limit(LOADED_ACCOUNTS_DATA_SIZE_LIMIT);
+    let message = v1::Message::try_compile_with_config(payer, instructions, blockhash, config)
+        .expect("instructions compile as a v1 message");
+    VersionedTransaction::try_new(VersionedMessage::V1(message), signers)
+        .expect("signers are the required signers")
+}
 
 #[derive(Debug)]
 pub struct RpcError {
@@ -32,7 +70,7 @@ pub fn create_spl_transfer(
     mint: &Pubkey,
     amount: u64,
     blockhash: Hash,
-) -> Transaction {
+) -> VersionedTransaction {
     let from_pubkey = from.pubkey();
     let from_token_account = channel_ata(&from_pubkey, mint);
     let to_token_account = channel_ata(to, mint);
@@ -47,15 +85,20 @@ pub fn create_spl_transfer(
         amount,
     )
     .unwrap();
-    Transaction::new_signed_with_payer(&[transfer], Some(&from_pubkey), &[from], blockhash)
+    signed_v1(&[transfer], &from_pubkey, &[from], blockhash)
 }
 
 /// Create a channel token burn transaction
-pub fn create_spl_burn(from: &Keypair, mint: &Pubkey, amount: u64, blockhash: Hash) -> Transaction {
+pub fn create_spl_burn(
+    from: &Keypair,
+    mint: &Pubkey,
+    amount: u64,
+    blockhash: Hash,
+) -> VersionedTransaction {
     let from_pubkey = from.pubkey();
     let from_token_account = channel_ata(&from_pubkey, mint);
 
-    Transaction::new_signed_with_payer(
+    signed_v1(
         &[spl_token_2022::instruction::burn(
             &spl_token_2022::id(),
             &from_token_account,
@@ -65,7 +108,7 @@ pub fn create_spl_burn(from: &Keypair, mint: &Pubkey, amount: u64, blockhash: Ha
             amount,
         )
         .unwrap()],
-        Some(&from_pubkey),
+        &from_pubkey,
         &[from],
         blockhash,
     )
@@ -80,7 +123,7 @@ pub fn create_withdraw_funds(
     amount: u64,
     treasury_token_account: &Pubkey,
     blockhash: Hash,
-) -> Transaction {
+) -> VersionedTransaction {
     use private_channel_withdraw_program_client::instructions::WithdrawFundsBuilder;
 
     let from_pubkey = from.pubkey();
@@ -104,7 +147,7 @@ pub fn create_withdraw_funds(
         .amount(amount)
         .instruction();
 
-    Transaction::new_signed_with_payer(&[withdraw_ix], Some(&from_pubkey), &[from], blockhash)
+    signed_v1(&[withdraw_ix], &from_pubkey, &[from], blockhash)
 }
 
 /// Create an admin transaction that creates a channel mint. The node only creates
@@ -115,9 +158,9 @@ pub fn create_admin_initialize_mint(
     decimals: u8,
     delegate: &Pubkey,
     blockhash: Hash,
-) -> Transaction {
+) -> VersionedTransaction {
     let program = spl_token_2022::id();
-    Transaction::new_signed_with_payer(
+    signed_v1(
         &[
             spl_token_2022::instruction::initialize_permanent_delegate(&program, mint, delegate)
                 .unwrap(),
@@ -130,7 +173,7 @@ pub fn create_admin_initialize_mint(
             )
             .unwrap(),
         ],
-        Some(&admin.pubkey()),
+        &admin.pubkey(),
         &[admin],
         blockhash,
     )
@@ -145,8 +188,8 @@ pub fn create_admin_mint_to(
     amount: u64,
     token_program: &Pubkey,
     blockhash: Hash,
-) -> Transaction {
-    Transaction::new_signed_with_payer(
+) -> VersionedTransaction {
+    signed_v1(
         &[spl_token_2022::instruction::mint_to(
             token_program,
             mint,
@@ -156,7 +199,7 @@ pub fn create_admin_mint_to(
             amount,
         )
         .unwrap()],
-        Some(&admin.pubkey()),
+        &admin.pubkey(),
         &[admin],
         blockhash,
     )
@@ -169,8 +212,8 @@ pub fn create_ata_transaction(
     mint: &Pubkey,
     token_program: &Pubkey,
     blockhash: Hash,
-) -> Transaction {
-    Transaction::new_signed_with_payer(
+) -> VersionedTransaction {
+    signed_v1(
         &[
             spl_associated_token_account::instruction::create_associated_token_account(
                 &payer.pubkey(),
@@ -179,7 +222,7 @@ pub fn create_ata_transaction(
                 token_program,
             ),
         ],
-        Some(&payer.pubkey()),
+        &payer.pubkey(),
         &[payer],
         blockhash,
     )
@@ -209,12 +252,37 @@ pub fn load_keypair(path: &Path) -> Result<Keypair, Box<dyn std::error::Error + 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_sdk::message::VersionedMessage;
     use spl_token_2022::instruction::TokenInstruction;
 
     /// Helper: resolve the program ID from a compiled instruction
-    fn resolve_program_id(tx: &Transaction, ix_index: usize) -> Pubkey {
-        let ix = &tx.message.instructions[ix_index];
-        tx.message.account_keys[ix.program_id_index as usize]
+    fn resolve_program_id(tx: &VersionedTransaction, ix_index: usize) -> Pubkey {
+        let ix = &tx.message.instructions()[ix_index];
+        tx.message.static_account_keys()[ix.program_id_index as usize]
+    }
+
+    /// v1 reads a missing limit as 0, so every builder states the legacy defaults.
+    #[test]
+    fn builders_sign_v1_with_the_legacy_default_limits() {
+        let admin = Keypair::new();
+        let mint = Pubkey::new_unique();
+        let blockhash = Hash::new_unique();
+        let one_instruction = create_spl_burn(&admin, &mint, 1, blockhash);
+        let two_instructions =
+            create_admin_initialize_mint(&admin, &mint, 6, &Pubkey::new_unique(), blockhash);
+
+        for (tx, compute_unit_limit) in [(one_instruction, 200_000), (two_instructions, 400_000)] {
+            let VersionedMessage::V1(message) = &tx.message else {
+                panic!("expected a v1 message, got {:?}", tx.message);
+            };
+            assert_eq!(message.config.compute_unit_limit, Some(compute_unit_limit));
+            assert_eq!(
+                message.config.loaded_accounts_data_size_limit,
+                Some(64 * 1024 * 1024)
+            );
+            assert_eq!(message.config.priority_fee, None);
+            assert!(tx.verify_with_results().into_iter().all(|valid| valid));
+        }
     }
 
     #[test]
@@ -228,14 +296,14 @@ mod tests {
 
         let tx = create_spl_transfer(&from, &to, &mint, amount, blockhash);
 
-        assert_eq!(tx.message.recent_blockhash, blockhash);
-        assert_eq!(tx.message.instructions.len(), 1);
-        assert_eq!(tx.message.account_keys[0], from.pubkey());
+        assert_eq!(*tx.message.recent_blockhash(), blockhash);
+        assert_eq!(tx.message.instructions().len(), 1);
+        assert_eq!(tx.message.static_account_keys()[0], from.pubkey());
 
         // Program must be Token-2022
         assert_eq!(resolve_program_id(&tx, 0), spl_token_2022::id());
 
-        let ix = &tx.message.instructions[0];
+        let ix = &tx.message.instructions()[0];
         match TokenInstruction::unpack(&ix.data).expect("failed to unpack Transfer instruction") {
             TokenInstruction::Transfer {
                 amount: decoded_amount,
@@ -249,11 +317,13 @@ mod tests {
         let expected_from_ata = channel_ata(&from.pubkey(), &mint);
         let expected_to_ata = channel_ata(&to, &mint);
         assert!(
-            tx.message.account_keys.contains(&expected_from_ata),
+            tx.message
+                .static_account_keys()
+                .contains(&expected_from_ata),
             "source ATA missing from account keys"
         );
         assert!(
-            tx.message.account_keys.contains(&expected_to_ata),
+            tx.message.static_account_keys().contains(&expected_to_ata),
             "destination ATA missing from account keys"
         );
     }
@@ -267,12 +337,12 @@ mod tests {
 
         let tx = create_spl_burn(&from, &mint, amount, blockhash);
 
-        assert_eq!(tx.message.recent_blockhash, blockhash);
-        assert_eq!(tx.message.instructions.len(), 1);
-        assert_eq!(tx.message.account_keys[0], from.pubkey());
+        assert_eq!(*tx.message.recent_blockhash(), blockhash);
+        assert_eq!(tx.message.instructions().len(), 1);
+        assert_eq!(tx.message.static_account_keys()[0], from.pubkey());
         assert_eq!(resolve_program_id(&tx, 0), spl_token_2022::id());
 
-        let ix = &tx.message.instructions[0];
+        let ix = &tx.message.instructions()[0];
         match TokenInstruction::unpack(&ix.data).expect("failed to unpack Burn instruction") {
             TokenInstruction::Burn {
                 amount: decoded_amount,
@@ -284,11 +354,11 @@ mod tests {
 
         let expected_ata = channel_ata(&from.pubkey(), &mint);
         assert!(
-            tx.message.account_keys.contains(&expected_ata),
+            tx.message.static_account_keys().contains(&expected_ata),
             "source ATA missing from account keys"
         );
         assert!(
-            tx.message.account_keys.contains(&mint),
+            tx.message.static_account_keys().contains(&mint),
             "mint missing from account keys"
         );
     }
@@ -304,20 +374,20 @@ mod tests {
 
         let tx = create_admin_initialize_mint(&admin, &mint, decimals, &delegate, blockhash);
 
-        assert_eq!(tx.message.recent_blockhash, blockhash);
-        assert_eq!(tx.message.instructions.len(), 2);
-        assert_eq!(tx.message.account_keys[0], admin.pubkey());
+        assert_eq!(*tx.message.recent_blockhash(), blockhash);
+        assert_eq!(tx.message.instructions().len(), 2);
+        assert_eq!(tx.message.static_account_keys()[0], admin.pubkey());
         for index in 0..2 {
             assert_eq!(resolve_program_id(&tx, index), spl_token_2022::id());
         }
 
-        match TokenInstruction::unpack(&tx.message.instructions[0].data).unwrap() {
+        match TokenInstruction::unpack(&tx.message.instructions()[0].data).unwrap() {
             TokenInstruction::InitializePermanentDelegate { delegate: decoded } => {
                 assert_eq!(decoded, delegate);
             }
             other => panic!("expected InitializePermanentDelegate, got {other:?}"),
         }
-        match TokenInstruction::unpack(&tx.message.instructions[1].data).unwrap() {
+        match TokenInstruction::unpack(&tx.message.instructions()[1].data).unwrap() {
             TokenInstruction::InitializeMint2 {
                 decimals: decoded_decimals,
                 mint_authority,
@@ -331,7 +401,7 @@ mod tests {
         }
 
         assert!(
-            tx.message.account_keys.contains(&mint),
+            tx.message.static_account_keys().contains(&mint),
             "mint missing from account keys"
         );
     }
@@ -353,12 +423,12 @@ mod tests {
             blockhash,
         );
 
-        assert_eq!(tx.message.recent_blockhash, blockhash);
-        assert_eq!(tx.message.instructions.len(), 1);
-        assert_eq!(tx.message.account_keys[0], admin.pubkey());
+        assert_eq!(*tx.message.recent_blockhash(), blockhash);
+        assert_eq!(tx.message.instructions().len(), 1);
+        assert_eq!(tx.message.static_account_keys()[0], admin.pubkey());
         assert_eq!(resolve_program_id(&tx, 0), spl_token_2022::id());
 
-        let ix = &tx.message.instructions[0];
+        let ix = &tx.message.instructions()[0];
         match TokenInstruction::unpack(&ix.data).expect("failed to unpack MintTo instruction") {
             TokenInstruction::MintTo {
                 amount: decoded_amount,
@@ -369,11 +439,11 @@ mod tests {
         }
 
         assert!(
-            tx.message.account_keys.contains(&mint),
+            tx.message.static_account_keys().contains(&mint),
             "mint missing from account keys"
         );
         assert!(
-            tx.message.account_keys.contains(&dest),
+            tx.message.static_account_keys().contains(&dest),
             "destination missing from account keys"
         );
     }
@@ -387,9 +457,9 @@ mod tests {
 
         let tx = create_ata_transaction(&payer, &owner, &mint, &spl_token_2022::id(), blockhash);
 
-        assert_eq!(tx.message.recent_blockhash, blockhash);
-        assert_eq!(tx.message.instructions.len(), 1);
-        assert_eq!(tx.message.account_keys[0], payer.pubkey());
+        assert_eq!(*tx.message.recent_blockhash(), blockhash);
+        assert_eq!(tx.message.instructions().len(), 1);
+        assert_eq!(tx.message.static_account_keys()[0], payer.pubkey());
 
         // Program must be the Associated Token Account program
         assert_eq!(
@@ -400,15 +470,15 @@ mod tests {
         // The derived ATA address must appear in account keys
         let expected_ata = channel_ata(&owner, &mint);
         assert!(
-            tx.message.account_keys.contains(&expected_ata),
+            tx.message.static_account_keys().contains(&expected_ata),
             "derived ATA missing from account keys"
         );
         assert!(
-            tx.message.account_keys.contains(&owner),
+            tx.message.static_account_keys().contains(&owner),
             "owner missing from account keys"
         );
         assert!(
-            tx.message.account_keys.contains(&mint),
+            tx.message.static_account_keys().contains(&mint),
             "mint missing from account keys"
         );
     }
@@ -423,9 +493,9 @@ mod tests {
 
         let tx = create_withdraw_funds(&from, &mint, amount, &treasury_token_account, blockhash);
 
-        assert_eq!(tx.message.recent_blockhash, blockhash);
-        assert_eq!(tx.message.instructions.len(), 1);
-        assert_eq!(tx.message.account_keys[0], from.pubkey());
+        assert_eq!(*tx.message.recent_blockhash(), blockhash);
+        assert_eq!(tx.message.instructions().len(), 1);
+        assert_eq!(tx.message.static_account_keys()[0], from.pubkey());
 
         // Program must be the PrivateChannel withdraw program
         assert_eq!(
@@ -436,11 +506,11 @@ mod tests {
         // Account keys must include the derived ATA, mint, and token programs
         let expected_ata = channel_ata(&from.pubkey(), &mint);
         assert!(
-            tx.message.account_keys.contains(&expected_ata),
+            tx.message.static_account_keys().contains(&expected_ata),
             "token account ATA missing from account keys"
         );
         assert!(
-            tx.message.account_keys.contains(&mint),
+            tx.message.static_account_keys().contains(&mint),
             "mint missing from account keys"
         );
         let (withdraw_config, _) = Pubkey::find_program_address(
@@ -451,20 +521,24 @@ mod tests {
             &private_channel_withdraw_program_client::programs::PRIVATE_CHANNEL_WITHDRAW_PROGRAM_ID,
         );
         assert!(
-            tx.message.account_keys.contains(&withdraw_config),
+            tx.message.static_account_keys().contains(&withdraw_config),
             "withdraw config PDA missing from account keys"
         );
         assert!(
-            tx.message.account_keys.contains(&treasury_token_account),
+            tx.message
+                .static_account_keys()
+                .contains(&treasury_token_account),
             "treasury token account missing from account keys"
         );
         assert!(
-            tx.message.account_keys.contains(&spl_token_2022::id()),
+            tx.message
+                .static_account_keys()
+                .contains(&spl_token_2022::id()),
             "Token-2022 program missing from account keys"
         );
         assert!(
             tx.message
-                .account_keys
+                .static_account_keys()
                 .contains(&spl_associated_token_account::id()),
             "ATA program missing from account keys"
         );

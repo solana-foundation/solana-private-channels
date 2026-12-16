@@ -28,7 +28,7 @@ impl SenderState {
         fee_payer: Pubkey,
         signers: Vec<&'static Signer>,
         compute_unit_price: Option<u64>,
-        compute_budget: Option<u32>,
+        compute_budget: u32,
     ) -> Result<InstructionWithSigners, OperatorError> {
         let nonce = builder_with_nonce.nonce;
         let transaction_id = builder_with_nonce.transaction_id;
@@ -533,7 +533,7 @@ mod tests {
     use super::*;
     use crate::error::ProgramError;
     use crate::operator::sender::test_support::{
-        ensure_test_signer, mock_bitmap_account, mock_bitmap_account_counted,
+        dummy_instruction, ensure_test_signer, mock_bitmap_account, mock_bitmap_account_counted,
         mock_bitmap_read_failure, mock_bitmap_sequence, mock_finalized_anchor,
         mock_with_processing_row, push_processing_row, push_withdrawal_with_nonce, row_status,
         sender_state, sender_state_with_storage,
@@ -541,6 +541,7 @@ mod tests {
     use crate::operator::sender::transaction::handle_nonce_outside_generation;
     use crate::operator::sender::types::{PendingRemint, PendingSig, TransactionContext};
     use crate::operator::utils::instruction_util::{SourceEventId, WithdrawalRemintInfo};
+    use crate::operator::DEFAULT_CU_RELEASE_FUNDS;
     use crate::storage::common::models::TransactionStatus;
     use crate::storage::common::storage::mock::MockStorage;
     use private_channel_escrow_program_client::instructions::ReleaseFundsBuilder;
@@ -1625,7 +1626,7 @@ mod tests {
                 Pubkey::new_unique(),
                 vec![],
                 None,
-                None,
+                DEFAULT_CU_RELEASE_FUNDS,
             )
             .await
     }
@@ -1907,13 +1908,7 @@ mod tests {
         let ahead = NONCES_PER_GENERATION;
         let _ = build_release(&mut state, ahead).await;
 
-        let instruction = InstructionWithSigners {
-            instructions: vec![],
-            fee_payer: Pubkey::new_unique(),
-            signers: vec![],
-            compute_budget: None,
-            compute_unit_price: None,
-        };
+        let instruction = dummy_instruction();
         let (tx, _rx) = mpsc::channel(10);
         for (transaction_id, nonce) in [(REFUSED_ROW, ahead + 1), (404, ahead + 2)] {
             state.cached_generation = None;
@@ -2025,13 +2020,14 @@ mod tests {
             fetched_updated_at: chrono::Utc::now(),
         });
 
+        let compute_budget = 200_000;
         let ix = state
             .handle_release_funds_transaction(
                 bwn,
                 Pubkey::new_unique(),
                 vec![],
                 Some(5000),
-                Some(200_000),
+                compute_budget,
             )
             .await
             .expect("builder is complete");
@@ -2039,6 +2035,6 @@ mod tests {
         assert!(state.in_flight_withdrawals.contains(&0));
         assert_eq!(ix.instructions.len(), 1);
         assert_eq!(ix.compute_unit_price, Some(5000));
-        assert_eq!(ix.compute_budget, Some(200_000));
+        assert_eq!(ix.compute_budget, compute_budget);
     }
 }

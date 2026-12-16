@@ -35,7 +35,7 @@ use {
     },
     anyhow::{Context, Result},
     private_channel_core::client::{
-        create_admin_initialize_mint, create_admin_mint_to, create_ata_transaction,
+        create_admin_initialize_mint, create_admin_mint_to, create_ata_transaction, signed_v1,
     },
     private_channel_escrow_program_client::{
         instructions::{
@@ -49,7 +49,7 @@ use {
     },
     rayon::prelude::*,
     solana_client::{nonblocking::rpc_client::RpcClient, rpc_config::RpcSendTransactionConfig},
-    solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer, transaction::Transaction},
+    solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer},
     solana_system_interface::{instruction as system_instruction, program},
     spl_associated_token_account::get_associated_token_address,
     spl_token::{solana_program::program_pack::Pack, state::Mint as SplMint},
@@ -194,9 +194,9 @@ pub async fn run_setup_withdraw_phase(
                         .instruction(AddOperatorInstructionArgs {
                             bump: operator_bump,
                         });
-                        let tx = Transaction::new_signed_with_payer(
+                        let tx = signed_v1(
                             &[add_op_ix],
-                            Some(&admin_keypair.pubkey()),
+                            &admin_keypair.pubkey(),
                             &[admin_keypair.as_ref()],
                             blockhash,
                         );
@@ -262,9 +262,9 @@ pub async fn run_setup_withdraw_phase(
                         MINT_DECIMALS,
                     )
                     .unwrap();
-                    let tx = Transaction::new_signed_with_payer(
+                    let tx = signed_v1(
                         &[create_account_ix, init_mint_ix],
-                        Some(&admin_keypair.pubkey()),
+                        &admin_keypair.pubkey(),
                         &[admin_keypair.as_ref(), mint_keypair.as_ref()],
                         blockhash,
                     );
@@ -329,9 +329,9 @@ pub async fn run_setup_withdraw_phase(
                         min_withdraw_amount: BENCH_MIN_WITHDRAW_AMOUNT,
                         min_deposit_amount: BENCH_MIN_DEPOSIT_AMOUNT,
                     });
-                    let tx = Transaction::new_signed_with_payer(
+                    let tx = signed_v1(
                         &[allow_ix],
-                        Some(&admin_keypair.pubkey()),
+                        &admin_keypair.pubkey(),
                         &[admin_keypair.as_ref()],
                         blockhash,
                     );
@@ -624,9 +624,9 @@ pub async fn run_setup_withdraw_phase(
                         .min_withdraw_amount(BENCH_MIN_WITHDRAW_AMOUNT)
                         .confidential_only(false)
                         .instruction();
-                    let tx = Transaction::new_signed_with_payer(
+                    let tx = signed_v1(
                         &[create_treasury_ata_ix, set_withdraw_config_ix],
-                        Some(&admin_keypair.pubkey()),
+                        &admin_keypair.pubkey(),
                         &[admin_keypair.as_ref()],
                         blockhash,
                     );

@@ -33,7 +33,7 @@ use {
                 },
             },
             utils::instruction_util::{SourceEventId, TransactionKind, WithdrawalRemintInfo},
-            SignerUtil,
+            SignerUtil, DEFAULT_CU_MINT,
         },
         storage::{common::storage::mock::MockStorage, Storage},
     },
@@ -98,7 +98,7 @@ pub fn make_instruction() -> InstructionWithSigners {
         fee_payer: admin.pubkey(),
         signers: vec![admin],
         compute_unit_price: None,
-        compute_budget: None,
+        compute_budget: DEFAULT_CU_MINT,
     }
 }
 
@@ -131,8 +131,10 @@ pub fn send_transaction_echo_reply() -> Reply {
         let bytes = STANDARD
             .decode(encoded)
             .expect("encoded tx must be valid base64");
-        // Solana wire format: shortvec(1) prefix + 64-byte signature.
-        let sig = bs58::encode(&bytes[1..65]).into_string();
+        // v1 puts the signatures after the message, one per required signer, whose count
+        // is the header's first byte.
+        let first = bytes.len() - usize::from(bytes[1]) * 64;
+        let sig = bs58::encode(&bytes[first..first + 64]).into_string();
         json!(sig)
     })
 }

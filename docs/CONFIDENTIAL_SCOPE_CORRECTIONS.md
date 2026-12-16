@@ -135,9 +135,9 @@ are right.
 - AES mismatch: lagging or dark tick by the credit counters, as above.
 - Reading the confidential fields: decoded from the raw (base64) account bytes on both the startup
   and runtime paths; jsonParsed renders ciphertexts as strings.
-- Remote signers and v1: confidential releases and `MoveToPublic` rebalances are v1 messages
-  signed per signer with `sign_message`, on all four keychain backends. Applies, repairs and
-  `MoveToConfidential` carry no proofs and stay legacy transactions.
+- Remote signers and v1: every operator transaction, applies, repairs and `MoveToConfidential`
+  included, is a v1 message signed per signer with `sign_message`, on all three keychain
+  backends (memory, Vault, Turnkey).
 - Who signs rebalances: the operator, through the sender.
 - Minimum deposit for confidential deposits: still not enforced.
 

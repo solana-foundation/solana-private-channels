@@ -352,5 +352,6 @@ pub struct InstructionWithSigners {
     pub fee_payer: Pubkey,
     pub signers: Vec<&'static Signer>,
     pub compute_unit_price: Option<u64>,
-    pub compute_budget: Option<u32>,
+    /// The compute-unit limit the v1 message carries; v1 reads a missing one as 0.
+    pub compute_budget: u32,
 }

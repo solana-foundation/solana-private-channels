@@ -165,7 +165,7 @@ The whitelist tests below turn on only the deposit flag.
 - `test_deposit_whitelist_empty_wrong_account_rejected` — an empty account at the wrong address in a listed wallet's slot is InvalidAllowedWalletPda, not WalletNotAllowed
 - `test_deposit_whitelist_empty_wrong_recipient_account_rejected` — the same in the recipient slot, which is checked after the user's
 
-### ReleaseFunds (39 integration tests)
+### ReleaseFunds (40 integration tests)
 
 - `test_release_funds_success` — happy path; asserts the nonce bit is consumed
 - `test_release_funds_from_a_0_1_0_instance_succeeds` — a 0.1.0 instance reads with the whitelist off and releases
@@ -189,6 +189,7 @@ The whitelist tests below turn on only the deposit flag.
 - `test_release_funds_full_balance` — releasing the entire deposited balance succeeds and leaves the instance ATA at zero
 - `test_release_funds_token_2022_transfer_fee_success` — escrow is debited the full release amount and the user receives it minus the fee, so the fee falls on the user, not the escrow
 - `test_release_funds_token_2022_transfer_hook_forwards_extras` — the hook runs once on the way out of escrow and the nonce is consumed
+- `test_release_funds_as_v1_with_the_full_hook_account_cap` — a v1 release, as the operator sends it, carries all 32 hook accounts and the hook sees every listed one
 - `test_release_funds_rejects_signer_bearing_hook_extra` — the release leg of the signer-strip guard, where the escrow PDA is the transfer authority; the release reverts and the nonce stays spendable
 - `test_release_funds_token_2022_memo_required_destination` — a destination ATA carrying `MemoTransfer` is released to, with the memo CPI emitted as the transfer's preceding sibling
 - `test_release_funds_token_2022_memo_with_transfer_hook` — memo and transfer hook on one release, so the memo sibling and the forwarded hook extras coexist
@@ -210,9 +211,10 @@ The whitelist tests below turn on only the withdrawal flag, except where noted.
 - `test_release_funds_whitelist_empty_wrong_account_rejected` — an empty account at the wrong address in a listed withdrawer's slot is InvalidAllowedWalletPda, so an operator derivation bug is not mistaken for a whitelist refusal
 - `test_release_funds_whitelist_empty_wrong_destination_account_rejected` — the same in the destination slot, which is checked after the withdrawer's
 
-### RotateBitmap (6 integration tests)
+### RotateBitmap (7 integration tests)
 
 - `test_rotate_bitmap_success` — happy path
+- `test_rotate_bitmap_as_v1` — a v1 rotation, as the operator sends it, advances the generation
 - `test_rotate_bitmap_not_operator` — wrong operator rejected
 - `test_rotate_bitmap_operator_not_signer` — unsigned operator rejected
 - `test_rotate_bitmap_advances_generation` — two rotations advance the generation twice

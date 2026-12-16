@@ -333,13 +333,13 @@ Before re-arming or refunding out of band, check the burn as in [Path L](#path-l
      too, treat it as the first case. [Escalate](_escalation.md) (Tier 2).
    - `transfer-hook accounts exceed the per-transfer cap` - the mint's
      `ExtraAccountMetaList` resolves to more accounts than a release can carry.
-     The message gives the count and the program's cap, or the release's size
-     and the packet's. The escrow still holds the funds and the row is intact,
-     but the release cannot be sent until the hook authority shortens the list,
-     so contact the mint issuer. Its deposits fail client-side too, and most of
-     its withdrawals park here (one to the withdrawer's own wallet may fit). A
-     versioned transaction with a lookup table would raise the limit toward 32.
+     The message gives the count and the program's cap of 32, or why the release
+     does not fit one v1 transaction. The escrow still holds the funds and the row
+     is intact, but the release cannot be sent until the hook authority shortens
+     the list, so contact the mint issuer. Its deposits fail client-side too.
      [Escalate](_escalation.md) (Tier 2).
+     Rows parked before releases moved to v1 say `the release is N bytes > 1232`.
+     Those fit now (up to the 32 cap): re-arm them.
    - `no longer matches its reviewed profile:` - the mint is missing an extension
      the `AllowedMint` account pinned at allow time, which is what a close and
      recreate at the same address looks like. The escrow still holds the funds and

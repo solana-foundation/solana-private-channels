@@ -12,12 +12,13 @@ use {
         bench_metrics::{BENCH_SENT_TOTAL, FLOW_WITHDRAW},
         types::{channel_ata, BatchQueue, BenchState, WithdrawConfig, MAX_QUEUE_DEPTH},
     },
+    private_channel_core::client::signed_v1,
     private_channel_withdraw_program_client::instructions::{
         WithdrawFunds, WithdrawFundsInstructionArgs,
     },
     solana_sdk::{
         hash::Hash, instruction::Instruction, pubkey, pubkey::Pubkey, signature::Keypair,
-        signer::Signer, transaction::Transaction,
+        signer::Signer, transaction::VersionedTransaction,
     },
     std::sync::{
         atomic::{AtomicU64, Ordering},
@@ -45,7 +46,7 @@ fn build_withdraw_tx(
     config: &WithdrawConfig,
     blockhash: Hash,
     nonce: u64,
-) -> Transaction {
+) -> VersionedTransaction {
     let withdrawer_pubkey = withdrawer.pubkey();
     let token_account = channel_ata(&withdrawer_pubkey, &config.mint);
 
@@ -70,12 +71,7 @@ fn build_withdraw_tx(
         data: nonce.to_string().into_bytes(),
     };
 
-    Transaction::new_signed_with_payer(
-        &[ix, memo_ix],
-        Some(&withdrawer_pubkey),
-        &[withdrawer],
-        blockhash,
-    )
+    signed_v1(&[ix, memo_ix], &withdrawer_pubkey, &[withdrawer], blockhash)
 }
 
 /// Async generator: signs batches of withdraw transactions and enqueues them.

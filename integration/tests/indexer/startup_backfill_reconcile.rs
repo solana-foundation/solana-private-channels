@@ -279,7 +279,8 @@ async fn wait_for_block_servable(rpc_url: &str, slot: u64) {
         transaction_details: Some(TransactionDetails::Full),
         rewards: Some(false),
         commitment: Some(CommitmentConfig::confirmed()),
-        max_supported_transaction_version: Some(0),
+        // The operator's transactions are v1.
+        max_supported_transaction_version: Some(1),
     };
 
     let deadline = std::time::Instant::now() + Duration::from_secs(90);

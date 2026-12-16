@@ -1,3 +1,4 @@
+use devnet_scripts::v1::send_v1;
 use private_channel_escrow_program_client::{
     instructions::{Deposit, DepositInstructionArgs},
     PRIVATE_CHANNEL_ESCROW_PROGRAM_ID,
@@ -6,7 +7,6 @@ use solana_client::rpc_client::RpcClient;
 use solana_sdk::{
     pubkey::Pubkey,
     signature::{read_keypair_file, Signer},
-    transaction::Transaction,
 };
 use solana_system_interface::program::ID as SYSTEM_PROGRAM_ID;
 use spl_associated_token_account::get_associated_token_address_with_program_id;
@@ -125,16 +125,8 @@ fn main() -> Result<()> {
     }
     .instruction(DepositInstructionArgs { amount, recipient });
 
-    let recent_blockhash = client.get_latest_blockhash()?;
-    let transaction = Transaction::new_signed_with_payer(
-        &[instruction],
-        Some(&user_keypair.pubkey()),
-        &[&user_keypair],
-        recent_blockhash,
-    );
-
     println!("Sending transaction...");
-    let signature = client.send_and_confirm_transaction(&transaction)?;
+    let signature = send_v1(&client, &user_keypair, &[instruction], &[])?;
 
     println!("\n✅ Success!");
     println!("Transaction signature: {}", signature);

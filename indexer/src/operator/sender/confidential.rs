@@ -22,8 +22,8 @@ use crate::operator::utils::mint_util::{
     ConfidentialAccountRead, ConfidentialAccountView, ConfidentialMintParams, DestinationReadiness,
 };
 use crate::operator::utils::transaction_util::{
-    build_and_sign, build_and_sign_v1, escrow_error_for_code, failing_program, resign_v1,
-    send_signed, V1BuildError, V1Error,
+    build_and_sign, escrow_error_for_code, failing_program, resign_v1, send_signed, SignedV1,
+    V1BuildError, V1Error,
 };
 use crate::operator::TransactionStatusUpdate;
 use crate::operator::{
@@ -979,12 +979,16 @@ async fn send_journaled_apply(
         fee_payer: TransactionBuilder::release_signers()[0].pubkey(),
         signers: TransactionBuilder::release_signers(),
         compute_unit_price: Some(1),
-        compute_budget: Some(CU_CONFIDENTIAL_APPLY),
+        compute_budget: CU_CONFIDENTIAL_APPLY,
     };
-    let (transaction, signature, last_valid_block_height, blockhash_slot) =
-        build_and_sign(&state.rpc_client, ix)
-            .await
-            .map_err(|e| e.to_string())?;
+    let SignedV1 {
+        transaction,
+        signature,
+        last_valid_block_height,
+        blockhash_slot,
+    } = build_and_sign(&state.rpc_client, &ix, LOADED_ACCOUNTS_DATA_SIZE_LIMIT)
+        .await
+        .map_err(|e| e.to_string())?;
     let id = state
         .storage
         .journal_operator_attempt(&OperatorAttempt {
@@ -1500,7 +1504,7 @@ fn release_ix(
         fee_payer: signers[0].pubkey(),
         signers,
         compute_unit_price: Some(1),
-        compute_budget: Some(compute_limit),
+        compute_budget: compute_limit,
     }
 }
 
@@ -2082,41 +2086,36 @@ pub async fn submit_release(
         }
         state.retry_counts.insert(nonce, attempts + 1);
 
-        let signed = match build_and_sign_v1(
-            &state.rpc_client,
-            &ix,
-            LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
-        )
-        .await
-        {
-            Ok(signed) => signed,
-            Err(V1Error::Build(
-                e @ (V1BuildError::TooLarge { .. } | V1BuildError::TooManyAccounts { .. }),
-            )) => {
-                park(
-                    state,
-                    &ctx,
-                    &request,
-                    storage_tx,
-                    metrics::BAIL_REASON_CONFIDENTIAL_TX_TOO_LARGE,
-                    &e.to_string(),
-                )
-                .await;
-                return;
-            }
-            Err(e) => {
-                unspend_retry(state, nonce);
-                wait_or_park(
-                    state,
-                    &ctx,
-                    &request,
-                    storage_tx,
-                    &format!("build/sign: {e}"),
-                )
-                .await;
-                return;
-            }
-        };
+        let signed =
+            match build_and_sign(&state.rpc_client, &ix, LOADED_ACCOUNTS_DATA_SIZE_LIMIT).await {
+                Ok(signed) => signed,
+                Err(V1Error::Build(
+                    e @ (V1BuildError::TooLarge { .. } | V1BuildError::TooManyAccounts { .. }),
+                )) => {
+                    park(
+                        state,
+                        &ctx,
+                        &request,
+                        storage_tx,
+                        metrics::BAIL_REASON_CONFIDENTIAL_TX_TOO_LARGE,
+                        &e.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+                Err(e) => {
+                    unspend_retry(state, nonce);
+                    wait_or_park(
+                        state,
+                        &ctx,
+                        &request,
+                        storage_tx,
+                        &format!("build/sign: {e}"),
+                    )
+                    .await;
+                    return;
+                }
+            };
 
         // Simulated at the maximum no older than our last landing, then signed again on the same
         // blockhash with what it used. A node behind the floor is a transient error.
@@ -2330,7 +2329,7 @@ pub async fn submit_release(
             }
             // Sent below the maximum, so the maximum may still fit: one fresh attempt at it.
             ConfidentialFailure::Park(metrics::BAIL_REASON_CONFIDENTIAL_COMPUTE_EXCEEDED)
-                if sent.is_some() && ix.compute_budget < Some(CU_CONFIDENTIAL_RELEASE_MAX) =>
+                if sent.is_some() && ix.compute_budget < CU_CONFIDENTIAL_RELEASE_MAX =>
             {
                 warn!(
                     nonce,
@@ -2826,11 +2825,11 @@ pub async fn execute_rebalance(
                 .prove_move_to_public(&view.available, available, request.amount)
                 .map_err(|e| format!("proofs: {e}"))?;
             let instructions = move_to_public_instructions(&accounts, request.amount, &proofs);
-            journal_and_send(state, request, instructions, true).await?
+            journal_and_send(state, request, instructions, CU_CONFIDENTIAL_RELEASE).await?
         }
         RebalanceDirection::ToConfidential => {
             let instructions = vec![move_to_confidential_instruction(&accounts, request.amount)];
-            journal_and_send(state, request, instructions, false).await?
+            journal_and_send(state, request, instructions, CU_CONFIDENTIAL_APPLY).await?
         }
     };
     record_landing(state, slot).await;
@@ -2889,7 +2888,7 @@ async fn journal_and_send(
     state: &SenderState,
     request: &RebalanceRequest,
     instructions: Vec<solana_sdk::instruction::Instruction>,
-    v1: bool,
+    compute_unit_limit: u32,
 ) -> Result<(Signature, u64), String> {
     let signers = TransactionBuilder::release_signers();
     let ix = InstructionWithSigners {
@@ -2897,55 +2896,32 @@ async fn journal_and_send(
         fee_payer: signers[0].pubkey(),
         signers,
         compute_unit_price: Some(1),
-        compute_budget: Some(if v1 {
-            CU_CONFIDENTIAL_RELEASE
-        } else {
-            CU_CONFIDENTIAL_APPLY
-        }),
+        compute_budget: compute_unit_limit,
     };
-    if v1 {
-        let signed = build_and_sign_v1(&state.rpc_client, &ix, LOADED_ACCOUNTS_DATA_SIZE_LIMIT)
-            .await
-            .map_err(|e| e.to_string())?;
-        claim_rebalance(
-            state,
-            request,
-            &signed.signature,
-            signed.last_valid_block_height,
-            signed.blockhash_slot,
+    let signed = build_and_sign(&state.rpc_client, &ix, LOADED_ACCOUNTS_DATA_SIZE_LIMIT)
+        .await
+        .map_err(|e| e.to_string())?;
+    claim_rebalance(
+        state,
+        request,
+        &signed.signature,
+        signed.last_valid_block_height,
+        signed.blockhash_slot,
+    )
+    .await?;
+    state
+        .rpc_client
+        .send_versioned_transaction(
+            &signed.transaction,
+            RetryPolicy::Idempotent,
+            state
+                .confidential
+                .as_ref()
+                .map(|conf| conf.min_context_slot),
         )
-        .await?;
-        state
-            .rpc_client
-            .send_versioned_transaction(
-                &signed.transaction,
-                RetryPolicy::Idempotent,
-                state
-                    .confidential
-                    .as_ref()
-                    .map(|conf| conf.min_context_slot),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        await_rebalance(state, request, signed.signature).await
-    } else {
-        let (transaction, signature, last_valid_block_height, blockhash_slot) =
-            build_and_sign(&state.rpc_client, ix)
-                .await
-                .map_err(|e| e.to_string())?;
-        claim_rebalance(
-            state,
-            request,
-            &signature,
-            last_valid_block_height,
-            blockhash_slot,
-        )
-        .await?;
-        send_signed(&state.rpc_client, &transaction, RetryPolicy::Idempotent)
-            .await
-            .map_err(|e| e.to_string())?;
-        await_rebalance(state, request, signature).await
-    }
+        .await
+        .map_err(|e| e.to_string())?;
+    await_rebalance(state, request, signed.signature).await
 }
 
 async fn claim_rebalance(
@@ -3287,10 +3263,12 @@ mod tests {
         let mut state =
             sender_state_with_storage_and_role(&server.url(), mock, ProgramType::Withdraw);
         let instance = Pubkey::new_unique();
+        // The signer keys, as `from_env` builds it, since a v1 send is signed for every key it names.
+        ensure_test_signer();
         state.confidential = Some(Box::new(ConfidentialSender::new(
             Arc::new(cts::keys()),
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
+            SignerUtil::get_admin_pubkey(),
+            SignerUtil::get_operator_pubkey(),
             instance,
         )));
         (state, server, instance)
@@ -5274,8 +5252,9 @@ mod tests {
 
         let mut deposited = spec.clone();
         deposited.public = 800;
-        let (mut state, _server, _) = sender_reading(&deposited, 10, mock).await;
-        // The mock node cannot take the send; only the decision matters here.
+        let (mut state, mut server, _) = sender_reading(&deposited, 10, mock).await;
+        let sent_limit = capture_sent_compute_limit(&mut server).await;
+        // The mock node cannot confirm the send; the decision and what went out matter here.
         let _ = execute_rebalance(&mut state, &request).await;
         assert!(state
             .storage
@@ -5283,6 +5262,51 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        assert_eq!(
+            *sent_limit.lock().unwrap(),
+            Some(CU_CONFIDENTIAL_APPLY),
+            "a move to confidential carries no proofs"
+        );
+    }
+
+    /// Serve a blockhash and take every send, keeping the compute limit the last one carried.
+    async fn capture_sent_compute_limit(
+        server: &mut mockito::ServerGuard,
+    ) -> Arc<std::sync::Mutex<Option<u32>>> {
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(
+                serde_json::json!({"method": "getLatestBlockhash"}),
+            ))
+            .with_body(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "context": {"slot": 11},
+                    "value": {
+                        "blockhash": "GHtXQBsoZHjzkAm2Sdm6FTyFHBCqBnLanJJhZFCFJXoe",
+                        "lastValidBlockHeight": 100
+                    }
+                }})
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let sent_limit = Arc::new(std::sync::Mutex::new(None));
+        let seen = sent_limit.clone();
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(
+                serde_json::json!({"method": "sendTransaction"}),
+            ))
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                *seen.lock().unwrap() = compute_limit_of(&body);
+                crate::operator::sender::test_support::echo_sent_signature(request)
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        sent_limit
     }
 
     // ---- 26: a request left `sent` is settled only once its attempt can no longer land ----
@@ -6030,17 +6054,7 @@ mod tests {
             })
             .with_body_from_request(move |request| {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let body: serde_json::Value =
-                    serde_json::from_slice(request.body().unwrap()).unwrap();
-                let wire = base64::Engine::decode(
-                    &base64::engine::general_purpose::STANDARD,
-                    body["params"][0].as_str().unwrap(),
-                )
-                .unwrap();
-                let signature = Signature::try_from(&wire[1..65]).unwrap();
-                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": signature.to_string()})
-                    .to_string()
-                    .into()
+                crate::operator::sender::test_support::echo_sent_signature(request)
             })
             .create_async()
             .await;

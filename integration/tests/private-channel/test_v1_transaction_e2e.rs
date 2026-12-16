@@ -8,18 +8,22 @@
 use solana_commitment_config::CommitmentConfig;
 use {
     private_channel_core::{
+        client::{create_admin_initialize_mint, signed_v1},
         nodes::node::{run_node, NodeConfig, NodeHandles, NodeMode},
         stage_metrics::PrometheusMetrics,
     },
+    private_channel_indexer::operator::utils::instruction_util::MintToBuilder,
     solana_client::{nonblocking::rpc_client::RpcClient, rpc_config::RpcTransactionConfig},
     solana_sdk::{
         hash::Hash,
         instruction::Instruction,
         message::{compiled_instruction::CompiledInstruction, v1, MessageHeader, VersionedMessage},
+        pubkey::Pubkey,
         signature::{Keypair, Signature, Signer},
         transaction::{Transaction, TransactionVersion, VersionedTransaction},
     },
     solana_transaction_status::{EncodedConfirmedTransactionWithStatusMeta, UiTransactionEncoding},
+    spl_associated_token_account::get_associated_token_address_with_program_id,
     std::{sync::Arc, time::Duration},
     testcontainers::runners::AsyncRunner,
     testcontainers_modules::postgres::Postgres,
@@ -253,6 +257,70 @@ async fn v1_and_legacy_transactions_land_and_read_back_across_a_restart() {
     );
 
     restarted.shutdown().await;
+}
+
+/// The operator's channel sends are v1, so the admin paths must take them: the mint
+/// creation through the admin VM, and a mint with its idempotency memo, as the operator
+/// builds it, through the admin-signer gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_mint_creation_and_minting_land_as_v1() {
+    let (_pg, db_url) = start_postgres().await;
+    let admin = Keypair::new();
+    let delegate = Pubkey::new_unique();
+    let mut config = node_config(db_url, free_port());
+    config.admin_keys = vec![admin.pubkey()];
+    config.permanent_delegate = Some(delegate);
+    let (handles, client) = start_node(config).await;
+    let blockhash = client.get_latest_blockhash().await.expect("blockhash");
+
+    let mint = Pubkey::new_unique();
+    let created = client
+        .send_transaction(&create_admin_initialize_mint(
+            &admin, &mint, 6, &delegate, blockhash,
+        ))
+        .await
+        .expect("a v1 mint creation is accepted");
+    let created = read_back(&client, &created).await;
+    assert!(!failed(&created), "the admin VM must create the mint");
+
+    let recipient = Pubkey::new_unique();
+    let token_program = spl_token_2022::id();
+    let recipient_ata =
+        get_associated_token_address_with_program_id(&recipient, &mint, &token_program);
+    let amount = 1_234_567;
+    let instructions = MintToBuilder::new()
+        .mint(mint)
+        .recipient(recipient)
+        .recipient_ata(recipient_ata)
+        .payer(admin.pubkey())
+        .mint_authority(admin.pubkey())
+        .token_program(token_program)
+        .amount(amount)
+        .idempotency_memo("v1-mint".to_string())
+        .instructions()
+        .expect("a complete builder");
+    let minted = client
+        .send_transaction(&signed_v1(
+            &instructions,
+            &admin.pubkey(),
+            &[&admin],
+            blockhash,
+        ))
+        .await
+        .expect("a v1 mint is accepted");
+    let minted = read_back(&client, &minted).await;
+    assert!(!failed(&minted), "the admin signer must pass the mint");
+
+    for tx in [&created, &minted] {
+        assert_eq!(tx.transaction.version, Some(TransactionVersion::Number(1)));
+    }
+    let balance = client
+        .get_token_account_balance(&recipient_ata)
+        .await
+        .expect("the recipient ATA exists");
+    assert_eq!(balance.amount, amount.to_string());
+
+    handles.shutdown().await;
 }
 
 /// The channel runs every transaction under one gasless budget, so the compute

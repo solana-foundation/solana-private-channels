@@ -45,7 +45,7 @@ wait_for 360 bash -c "[[ \$($E2E_HOST k3s kubectl -n $NS exec \$($E2E_HOST k3s k
   || die "withdrawal not released"
 rel="$(idx "SELECT counterpart_signature FROM transactions WHERE transaction_type='withdrawal' AND status='completed' ORDER BY id DESC LIMIT 1")"
 sig release "$rel"
-signers="$(ctl "curl -s -X POST $LRPC -H 'content-type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":[\"$rel\",{\"encoding\":\"json\",\"maxSupportedTransactionVersion\":0}]}'" \
+signers="$(ctl "curl -s -X POST $LRPC -H 'content-type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":[\"$rel\",{\"encoding\":\"json\",\"maxSupportedTransactionVersion\":1}]}'" \
   | jq -r '.result.transaction.message as $m | $m.accountKeys[:$m.header.numRequiredSignatures] | join(" ")')"
 [[ " $signers " == *" $OPERATOR_PUB "* ]] || die "release not signed by the operator key ($signers)"
 ok "withdrawal released on Solana, signed by the operator key ($OPERATOR_PUB), signers: $signers"

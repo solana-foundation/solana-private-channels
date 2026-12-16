@@ -296,7 +296,7 @@ Solana precompile programs (Ed25519, Secp256k1, Secp256r1) are not available. Tr
 
 | Constraint | Value | Source |
 |------------|-------|--------|
-| Max transaction size | 1,232 bytes | Solana's `PACKET_DATA_SIZE` |
+| Max transaction size | 1,232 bytes legacy and v0, 4,096 bytes v1 | Solana's `PACKET_DATA_SIZE`, `v1::MAX_TRANSACTION_SIZE` |
 | Max transactions per batch | 64 (configurable) | `PRIVATE_CHANNEL_MAX_TX_PER_BATCH` |
 | Max loaded accounts data | 64 MB | [`core/src/processor.rs`](../core/src/processor.rs) |
 | Max signatures per `getSignatureStatuses` | 256 | [`core/src/rpc/constants.rs`](../core/src/rpc/constants.rs) |

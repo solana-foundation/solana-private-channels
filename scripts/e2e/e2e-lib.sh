@@ -153,7 +153,7 @@ bin() { "$BINS/$1" "${@:2}"; }
 
 # The pubkeys that signed a transaction (first numRequiredSignatures account keys).
 tx_signers() {
-  rpc "$1" getTransaction "[\"$2\",{\"encoding\":\"json\",\"maxSupportedTransactionVersion\":0,\"commitment\":\"confirmed\"}]" \
+  rpc "$1" getTransaction "[\"$2\",{\"encoding\":\"json\",\"maxSupportedTransactionVersion\":1,\"commitment\":\"confirmed\"}]" \
     | python3 -c 'import json, sys; t = json.load(sys.stdin)["result"]["transaction"]["message"]; print(" ".join(t["accountKeys"][:t["header"]["numRequiredSignatures"]]))'
 }
 

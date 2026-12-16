@@ -1,3 +1,4 @@
+use devnet_scripts::v1::send_v1;
 use private_channel_escrow_program_client::{
     accounts::AllowedMint,
     instructions::{BlockMint, BlockMintInstructionArgs},
@@ -7,7 +8,6 @@ use solana_client::rpc_client::RpcClient;
 use solana_sdk::{
     pubkey::Pubkey,
     signature::{read_keypair_file, Signer},
-    transaction::Transaction,
 };
 use std::{env, error::Error, str::FromStr};
 
@@ -108,16 +108,8 @@ fn main() -> Result<()> {
         block_withdrawals,
     });
 
-    let recent_blockhash = client.get_latest_blockhash()?;
-    let transaction = Transaction::new_signed_with_payer(
-        &[instruction],
-        Some(&admin_keypair.pubkey()),
-        &[&admin_keypair],
-        recent_blockhash,
-    );
-
     println!("Sending transaction...");
-    let signature = client.send_and_confirm_transaction(&transaction)?;
+    let signature = send_v1(&client, &admin_keypair, &[instruction], &[])?;
 
     println!("\n✅ Success!");
     println!("Transaction signature: {}", signature);

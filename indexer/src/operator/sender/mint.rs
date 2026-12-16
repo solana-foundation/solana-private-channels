@@ -3565,3 +3565,107 @@ mod consumed_set_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod v1_mint_parse_tests {
+    use super::{
+        mint_to_targets, transaction_has_memo, transaction_mint_tos, transaction_signed_by,
+        transaction_succeeded, MintToFields,
+    };
+    use crate::operator::instruction_util::{mint_idempotency_memo, MintToBuilder, SourceEventId};
+    use solana_sdk::hash::Hash;
+    use solana_sdk::message::{v1, VersionedMessage};
+    use solana_sdk::pubkey::Pubkey;
+    use solana_sdk::signature::{Keypair, Signer};
+    use solana_sdk::transaction::VersionedTransaction;
+    use solana_transaction_status::{
+        EncodedConfirmedTransactionWithStatusMeta, TransactionStatusMeta,
+        TransactionWithStatusMeta, UiTransactionEncoding, VersionedTransactionWithStatusMeta,
+    };
+
+    /// The double-mint guard reads the operator's past mints back as `jsonParsed`. Its
+    /// other tests feed hand-written JSON, so this one feeds a v1 mint as the upstream
+    /// encoder renders it.
+    #[test]
+    fn a_v1_mint_reads_back_through_every_parser() {
+        let authority = Keypair::new();
+        let mint = Pubkey::new_unique();
+        let recipient = Pubkey::new_unique();
+        let token_program = spl_token_2022::id();
+        let amount = 1_234_567;
+        let memo = mint_idempotency_memo(&SourceEventId::new("deposit-v1", 0, None));
+        let recipient_ata =
+            spl_associated_token_account::get_associated_token_address_with_program_id(
+                &recipient,
+                &mint,
+                &token_program,
+            );
+        let instructions = MintToBuilder::new()
+            .mint(mint)
+            .recipient(recipient)
+            .recipient_ata(recipient_ata)
+            .payer(authority.pubkey())
+            .mint_authority(authority.pubkey())
+            .token_program(token_program)
+            .amount(amount)
+            .idempotency_memo(memo.clone())
+            .instructions()
+            .expect("a complete builder");
+        let message = v1::Message::try_compile_with_config(
+            &authority.pubkey(),
+            &instructions,
+            Hash::new_unique(),
+            v1::TransactionConfig::empty()
+                .with_compute_unit_limit(200_000)
+                .with_loaded_accounts_data_size_limit(64 * 1024 * 1024),
+        )
+        .expect("the mint compiles as v1");
+        let account_count = message.account_keys.len();
+        let transaction =
+            VersionedTransaction::try_new(VersionedMessage::V1(message), &[&authority])
+                .expect("the authority signs");
+        let meta = TransactionStatusMeta {
+            status: Ok(()),
+            fee: 5_000,
+            pre_balances: vec![0; account_count],
+            post_balances: vec![0; account_count],
+            inner_instructions: None,
+            log_messages: None,
+            pre_token_balances: None,
+            post_token_balances: None,
+            rewards: None,
+            loaded_addresses: Default::default(),
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: None,
+        };
+        let encoded = TransactionWithStatusMeta::Complete(VersionedTransactionWithStatusMeta {
+            transaction,
+            meta,
+        })
+        .encode(UiTransactionEncoding::JsonParsed, Some(1), true)
+        .expect("v1 encodes under a ceiling of 1");
+        let fetched = EncodedConfirmedTransactionWithStatusMeta {
+            slot: 1,
+            transaction: encoded,
+            block_time: None,
+            transaction_index: None,
+        };
+
+        assert!(transaction_succeeded(&fetched));
+        assert!(transaction_signed_by(&fetched, &authority.pubkey()));
+        assert!(!transaction_signed_by(&fetched, &recipient));
+        assert!(transaction_has_memo(&fetched, &memo));
+        assert_eq!(mint_to_targets(&fetched), vec![mint]);
+        assert_eq!(
+            transaction_mint_tos(&fetched),
+            vec![MintToFields {
+                mint,
+                recipient_ata,
+                mint_authority: authority.pubkey(),
+                token_program,
+                amount,
+            }]
+        );
+    }
+}
