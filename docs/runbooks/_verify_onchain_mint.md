@@ -64,6 +64,9 @@ it is set when the row leaves `processing`, after the mint.
 solana confirm -v <counterpart_signature> --url <private-channel-rpc-url>
 ```
 
+If `solana confirm -v` shows the status but no transaction, the CLI cannot read v1;
+read it with `getTransaction` and `"maxSupportedTransactionVersion": 1`.
+
 - `Finalized`, no error → output `LANDED <counterpart_signature>`.
 - `Failed` or `not found` → continue to Step 3 (the recorded sig may have
   been speculative; the actual mint may differ).

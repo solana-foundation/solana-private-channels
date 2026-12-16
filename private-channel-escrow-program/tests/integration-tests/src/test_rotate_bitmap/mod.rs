@@ -215,6 +215,10 @@ fn test_rotate_bitmap_advances_generation() {
 /// The operator sends its rotations as v1 transactions.
 #[test]
 fn test_rotate_bitmap_as_v1() {
+    // The operator's rotation limit (`DEFAULT_CU_MINT` in indexer/src/operator/constants.rs);
+    // send_v1 itself allows 1.4M.
+    const OPERATOR_ROTATION_COMPUTE_UNITS: u64 = 200_000;
+
     let mut context = TestContext::new();
     let admin = Keypair::new();
     let operator = Keypair::new();
@@ -247,9 +251,14 @@ fn test_rotate_bitmap_as_v1() {
         .expected_generation(0)
         .instruction();
 
-    context
+    let metadata = context
         .send_v1(&[rotation], &[&operator])
         .expect("RotateBitmap as v1 should succeed");
+    assert!(
+        metadata.compute_units_consumed <= OPERATOR_ROTATION_COMPUTE_UNITS,
+        "the rotation used {} units, over the operator's limit",
+        metadata.compute_units_consumed
+    );
 
     let account = context
         .get_account(&withdrawal_bitmap_pda)

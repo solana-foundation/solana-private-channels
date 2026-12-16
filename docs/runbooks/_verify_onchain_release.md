@@ -57,6 +57,9 @@ For each signature in `remint_signatures`:
 solana confirm -v <signature> --url <rpc-url>
 ```
 
+If `solana confirm -v` shows the status but no transaction, the CLI cannot read v1;
+read it with `getTransaction` and `"maxSupportedTransactionVersion": 1`.
+
 Possible outcomes:
 - One reports `Finalized` and **no error** → output `LANDED <signature>`.
   Use this signature in the recovery step.

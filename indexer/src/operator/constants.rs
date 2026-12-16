@@ -1,6 +1,6 @@
 pub const DEFAULT_CU_RELEASE_FUNDS: u32 = 600_000;
 /// Mint, InitializeMint, remint and RotateBitmap: what a one-instruction legacy
-/// transaction got implicitly. The channel ignores it.
+/// transaction got implicitly. It binds RotateBitmap on Solana; the channel ignores it.
 pub const DEFAULT_CU_MINT: u32 = 200_000;
 /// The loaded-data limit a legacy transaction gets implicitly. v1 reads a missing limit
 /// as 0, so every non-confidential send states this one.

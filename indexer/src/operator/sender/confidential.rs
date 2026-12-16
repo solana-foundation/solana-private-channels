@@ -964,7 +964,7 @@ async fn confirm(
     Ok(Confirmation::Timeout)
 }
 
-/// Journal an apply or repair (legacy; no proofs), then send it and wait. One whose
+/// Journal an apply or repair (no proofs), then send it and wait. One whose
 /// outcome is unknown stays journaled and blocks its mint until it settles.
 async fn send_journaled_apply(
     state: &SenderState,

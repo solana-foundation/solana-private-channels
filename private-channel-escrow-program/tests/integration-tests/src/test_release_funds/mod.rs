@@ -1799,6 +1799,9 @@ fn test_release_funds_as_v1_with_the_full_hook_account_cap() {
     // The hook program, its list, and what the list names.
     const HOOK_ACCOUNTS: usize = 32;
     const LISTED_ACCOUNTS: usize = HOOK_ACCOUNTS - 2;
+    // The operator's release limit (`DEFAULT_CU_RELEASE_FUNDS` in
+    // indexer/src/operator/constants.rs); send_v1 itself allows 1.4M.
+    const OPERATOR_RELEASE_COMPUTE_UNITS: u64 = 600_000;
 
     let mut context = TestContext::new();
     let admin = Keypair::new();
@@ -1903,6 +1906,11 @@ fn test_release_funds_as_v1_with_the_full_hook_account_cap() {
     let metadata = context
         .send_v1(&[instruction], &[&operator])
         .expect("ReleaseFunds as v1 with the full hook cap should succeed");
+    assert!(
+        metadata.compute_units_consumed <= OPERATOR_RELEASE_COMPUTE_UNITS,
+        "the release used {} units, over the operator's limit",
+        metadata.compute_units_consumed
+    );
 
     // Source, mint, destination, authority and the list, then what it names.
     let hook_log = format!("hook accounts: {}", 5 + LISTED_ACCOUNTS);

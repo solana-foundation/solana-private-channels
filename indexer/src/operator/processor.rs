@@ -26,7 +26,7 @@ use crate::operator::utils::mint_util::{
 use crate::operator::utils::storage_util::{
     fenced_terminal_write, with_storage_backoff, FencedWrite,
 };
-use crate::operator::utils::transaction_util::compile_v1;
+use crate::operator::utils::transaction_util::{compile_v1, V1BuildError};
 use crate::operator::{
     find_allowed_mint_pda, find_allowed_wallet_pda, find_event_authority_pda, find_operator_pda,
     find_withdrawal_bitmap_pda, MintToBuilderWithTxnId, ReleaseFundsBuilderWithNonce, SignerUtil,
@@ -1498,18 +1498,23 @@ async fn attach_hook_extras(
         compute_unit_price,
         compute_budget,
     };
-    if let Err(e) = compile_v1(
+    match compile_v1(
         &sized,
         Hash::default(),
         DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
     ) {
-        return Ok(Some(BailReason::new(
+        Ok(_) => Ok(None),
+        Err(e @ V1BuildError::Compile(_)) => Ok(Some(BailReason::new(
+            metrics::BAIL_REASON_HOOK_UNRESOLVABLE,
+            format!(
+                "the release for mint {mint} does not compile with its transfer-hook accounts: {e}"
+            ),
+        ))),
+        Err(e) => Ok(Some(BailReason::new(
             metrics::BAIL_REASON_HOOK_UNRESOLVABLE,
             format!("transfer-hook accounts exceed the per-transfer cap for mint {mint}: {e}"),
-        )));
+        ))),
     }
-
-    Ok(None)
 }
 
 /// Park a release whose burn the channel no longer holds. A channel restored without the

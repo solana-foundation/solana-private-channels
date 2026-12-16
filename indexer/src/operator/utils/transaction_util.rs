@@ -1292,18 +1292,26 @@ mod tests {
         let payer = memory_signer();
         let input = v1_input(vec![ix_with(2, 8, None)], vec![payer]);
 
-        let (signature, ..) = sign_and_send_transaction(
-            make_rpc_client_for_test(server.url()),
-            input.clone(),
-            RetryPolicy::None,
-        )
-        .await
-        .expect("the send succeeds");
+        // Not confirmed, which the confidential send pins, so reusing that send would show.
+        let rpc_client = Arc::new(RpcClientWithRetry::with_retry_config(
+            server.url(),
+            crate::operator::utils::rpc_util::RetryConfig {
+                max_attempts: 1,
+                base_delay: std::time::Duration::from_millis(1),
+                max_delay: std::time::Duration::from_millis(1),
+            },
+            CommitmentConfig::finalized(),
+        ));
+
+        let (signature, ..) =
+            sign_and_send_transaction(rpc_client, input.clone(), RetryPolicy::None)
+                .await
+                .expect("the send succeeds");
 
         let body = sent.lock().unwrap().take().expect("one broadcast");
         let config = &body["params"][1];
         assert_eq!(config["encoding"], "base64");
-        assert_eq!(config["preflightCommitment"], "confirmed");
+        assert_eq!(config["preflightCommitment"], "finalized");
         assert!(config["minContextSlot"].is_null(), "{config}");
         let wire = wire_of(&body);
         assert_eq!(wire[0], 0x81, "a v1 transaction");
