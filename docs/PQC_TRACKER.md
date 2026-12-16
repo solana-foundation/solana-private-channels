@@ -36,6 +36,9 @@ started, because the signature scheme is not final.
    is 2,420 B. Move them to v1 or v2, public releases first.
 3. **One-signer releases.** Two ML-DSA-44 signers leave too little room, so the operator pays the fee
    and its account must hold SOL.
+4. **Storage forecast.** We store each transaction in full, about 520 B today. An ML-DSA-44 signature
+   and key add about 3.7 KB, so history, WAL and backups could grow about 8 times. Update
+   [Storage sizing](TECHNICAL_REQUIREMENTS.md#storage-sizing) and the retention advice.
 
 The escrow program should need no change: it only checks whether an account signed.
 
