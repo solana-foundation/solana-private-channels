@@ -5,8 +5,9 @@ when its state changes.
 
 **Where we are:** key exchange is hybrid (classic plus post-quantum) for SSH, and preferred for TLS,
 so traffic recorded today stays private wherever the other side supports it. Signatures are still
-classic everywhere. They only become a risk once a large quantum computer exists, but replacing
-them takes time.
+classic everywhere, and replacing them takes time. P-256 is the most urgent: browsers stop trusting
+certificate authorities that use it on 2027-03-15
+([Mozilla](https://groups.google.com/a/mozilla.org/g/dev-security-policy/c/Hz2eddjL68c)).
 
 ## Waiting on Solana
 
@@ -74,7 +75,7 @@ TLS prefers the hybrid and still accepts classic. Each switch refuses classic, a
 |---|---|---|---|
 | S3 backups (k3s) | The backup plugin may use classic key exchange. Keep `k3s_backup_encryption` on | The plugin and the S3 endpoint negotiate the hybrid | 2027-03-14 |
 | Login tokens (JWT) | EdDSA | The JWT library supports ML-DSA | 2027-06-14 |
-| TLS certificates | ECDSA | Public CAs issue post-quantum certificates | 2027-06-14 |
+| TLS certificates | ECDSA. ACME certificates use a P-256 key, which browsers still accept | Now: move the key to P-384 and check that no CA in the chain uses P-256. Later: public CAs issue post-quantum certificates | 2027-01-15 |
 | SSH keys | Ed25519 | OpenSSH 10.6 or later (`ssh-mldsa44-ed25519`) on every host and client | 2027-06-14 |
 | Image and release signing | Classic (Sigstore, GitHub) | Sigstore adds post-quantum signatures | 2027-06-14 |
 
