@@ -229,10 +229,10 @@ logs in again from the control node. If any of that fails, it removes the file a
 
 ## TLS on gateway and auth
 
-Opt-in. Nothing changes until `tls_acme_name` (automatic, Let's Encrypt) or `tls_cert` and
-`tls_key` (supplied) are set; until then the deploy warns off localnet. Once set, the next
-deploy switches 8899 and 8903 to https, and clients still on `http://` get connection errors
-until they switch.
+Opt-in. 8899 and 8903 stay on plain HTTP until `tls_acme_name` (automatic, Let's Encrypt) or
+`tls_cert` and `tls_key` (supplied) are set; until then the deploy warns off localnet. Once
+set, the next deploy switches 8899 and 8903 to https, and clients still on `http://` get
+connection errors until they switch.
 
 1. Tell users and integrators the date, and that the URLs become `https://<ip or domain>:8899`
    and `https://<ip or domain>:8903`.
@@ -242,9 +242,24 @@ until they switch.
 
 To go back, empty it and redeploy; ACME mode also removes lego's units from the host.
 
-The post-quantum switches (`tls_inbound_hybrid_only`, `tls_outgoing_rustls_hybrid_only`,
-`tls_outgoing_openssl_hybrid_only`) are off by default. Turning one on refuses classic peers in
-that direction: check [docs/PQC_TRACKER.md](docs/PQC_TRACKER.md) first.
+Every TLS link accepts only the post-quantum hybrid key exchange (X25519MLKEM768) by default.
+With TLS on, 8899 and 8903 refuse classic-only clients and TLS 1.2. Even without it, the app's
+outgoing connections (Solana RPC, Yellowstone, signers, `notify_webhook`) refuse a classic-only
+server from this upgrade on. Before upgrading, check each outgoing peer with the new image; a
+completed handshake means it accepts the hybrid:
+
+```bash
+docker run --rm --entrypoint openssl <new app image> s_client -connect <host>:<port> -servername <host> -groups X25519MLKEM768 -tls1_3 -brief </dev/null
+```
+
+On 2026-12-16 PagerDuty (`events.pagerduty.com`) and Vault before 1.19 did not;
+[docs/PQC_TRACKER.md](docs/PQC_TRACKER.md) lists the peers checked. For one that does not,
+set `tls_outgoing_openssl_accept_classic` (signers, Solana RPC, webhooks) and
+`tls_outgoing_rustls_accept_classic` (Yellowstone, the gateway's whitelist RPC client) before
+upgrading. For clients of 8899 and 8903 without the hybrid (OpenSSL before 3.5, so Node.js whose
+`node -p process.versions.openssl` is older; Rust on rustls's ring provider), set
+`tls_inbound_accept_classic`; with it on, the gateway's
+`private_channel_gateway_tls_handshakes_total{group}` shows when it can go off again.
 
 ## Rehearsal
 

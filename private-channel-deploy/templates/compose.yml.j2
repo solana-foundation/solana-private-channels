@@ -56,20 +56,21 @@ services:
 {% endfor %}
 {% endfor %}
 {% set _files = secret_files.get(svc, []) | selectattr('value') | map(attribute='key') | list %}
-{# TLS files and the post-quantum switches: paths and flags, never secrets. #}
+{# TLS files and the accept-classic switches: paths and flags, never secrets. #}
 {% set _plain = {} %}
 {% set _tls = svc in ['gateway', 'auth'] and _pc_tls_mode != 'off' %}
 {% if _tls %}
 {% set _ = _plain.update({'TLS_CERT_FILE': '/run/tls/tls.crt', 'TLS_KEY_FILE': '/run/tls/tls.key'}) %}
-{% if tls_inbound_hybrid_only | bool %}
-{% set _ = _plain.update({'TLS_HYBRID_ONLY': '1'}) %}
+{% if tls_inbound_accept_classic | bool %}
+{% set _ = _plain.update({'TLS_ACCEPT_CLASSIC': '1'}) %}
 {% endif %}
 {% endif %}
-{% if tls_outgoing_rustls_hybrid_only | bool and svc in ['gateway', 'indexer-solana', 'indexer-private-channel', 'operator-solana', 'operator-private-channel'] %}
-{% set _ = _plain.update({'TLS_OUTGOING_HYBRID_ONLY': '1'}) %}
+{% if tls_outgoing_rustls_accept_classic | bool and svc in ['gateway', 'indexer-solana', 'indexer-private-channel', 'operator-solana', 'operator-private-channel'] %}
+{% set _ = _plain.update({'TLS_OUTGOING_ACCEPT_CLASSIC': '1'}) %}
 {% endif %}
-{% if tls_outgoing_openssl_hybrid_only | bool and svc in app_services %}
-{% set _ = _plain.update({'OPENSSL_CONF': '/etc/ssl/pc-hybrid-only.cnf'}) %}
+{# The image's OPENSSL_CONF offers only the hybrid; Debian's own config accepts classic too. #}
+{% if tls_outgoing_openssl_accept_classic | bool and svc in app_services %}
+{% set _ = _plain.update({'OPENSSL_CONF': '/etc/ssl/openssl.cnf'}) %}
 {% endif %}
 {% if _env or _files or _plain %}
     environment:

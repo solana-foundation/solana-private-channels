@@ -166,28 +166,29 @@ for svc in gateway auth; do
 done
 echo "ok: TLS files and healthchecks"
 
-# The three post-quantum switches reach exactly the services they govern, and are off by default.
-if render_setup devnet-pq devnet -e tls_acme_name=203.0.113.7 -e tls_inbound_hybrid_only=true \
-  -e tls_outgoing_rustls_hybrid_only=true -e tls_outgoing_openssl_hybrid_only=true; then
-  config="$TMP/devnet-pq/config.json"
+# The three accept-classic switches reach exactly the services they govern, and are off by
+# default: the binaries and the image's OPENSSL_CONF then offer only the hybrid.
+if render_setup devnet-classic devnet -e tls_acme_name=203.0.113.7 -e tls_inbound_accept_classic=true \
+  -e tls_outgoing_rustls_accept_classic=true -e tls_outgoing_openssl_accept_classic=true; then
+  config="$TMP/devnet-classic/config.json"
   has_env() { [[ "$(jq -r ".services[\"$1\"].environment[\"$2\"] // empty" "$config")" == "$3" ]]; }
   for svc in gateway auth; do
-    has_env "$svc" TLS_HYBRID_ONLY 1 || fail "devnet-pq: $svc lacks TLS_HYBRID_ONLY=1"
+    has_env "$svc" TLS_ACCEPT_CLASSIC 1 || fail "devnet-classic: $svc lacks TLS_ACCEPT_CLASSIC=1"
   done
   for svc in gateway indexer-solana indexer-private-channel operator-solana operator-private-channel; do
-    has_env "$svc" TLS_OUTGOING_HYBRID_ONLY 1 || fail "devnet-pq: $svc lacks TLS_OUTGOING_HYBRID_ONLY=1"
+    has_env "$svc" TLS_OUTGOING_ACCEPT_CLASSIC 1 || fail "devnet-classic: $svc lacks TLS_OUTGOING_ACCEPT_CLASSIC=1"
   done
-  has_env write-node TLS_OUTGOING_HYBRID_ONLY "" || fail "devnet-pq: write-node has TLS_OUTGOING_HYBRID_ONLY"
+  has_env write-node TLS_OUTGOING_ACCEPT_CLASSIC "" || fail "devnet-classic: write-node has TLS_OUTGOING_ACCEPT_CLASSIC"
   for svc in write-node read-node gateway auth indexer-solana operator-private-channel; do
-    has_env "$svc" OPENSSL_CONF /etc/ssl/pc-hybrid-only.cnf || fail "devnet-pq: $svc lacks the hybrid-only OPENSSL_CONF"
+    has_env "$svc" OPENSSL_CONF /etc/ssl/openssl.cnf || fail "devnet-classic: $svc lacks the stock OPENSSL_CONF"
   done
-  has_env postgres-primary OPENSSL_CONF "" || fail "devnet-pq: postgres-primary has OPENSSL_CONF"
+  has_env postgres-primary OPENSSL_CONF "" || fail "devnet-classic: postgres-primary has OPENSSL_CONF"
 fi
-if jq -e '[.services[].environment // {} | keys[]] | any(. == "TLS_HYBRID_ONLY" or . == "TLS_OUTGOING_HYBRID_ONLY" or . == "OPENSSL_CONF")' \
+if jq -e '[.services[].environment // {} | keys[]] | any(. == "TLS_ACCEPT_CLASSIC" or . == "TLS_OUTGOING_ACCEPT_CLASSIC" or . == "OPENSSL_CONF")' \
   "$TMP/devnet-acme/config.json" >/dev/null; then
-  fail "devnet-acme: a post-quantum switch is on by default"
+  fail "devnet-acme: an accept-classic switch is on by default"
 fi
-echo "ok: post-quantum switches"
+echo "ok: accept-classic switches"
 
 # 4. Raw compose dual mode against the golden config from before secret files.
 # The intended changes are dropped from both sides and checked on their own.

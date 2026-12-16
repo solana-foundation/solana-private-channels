@@ -214,8 +214,8 @@ pub async fn serve(
                 continue;
             }
             _ = tls_group_report.tick() => {
-                // Info, not warn: normal traffic, kept to see how many clients get the
-                // post-quantum hybrid before classic TLS could be refused.
+                // Info, not warn: normal traffic, kept to see, with TLS_ACCEPT_CLASSIC on, how
+                // many clients still use classic key exchange before it can go off again.
                 let groups = std::mem::take(&mut *completed_tls_handshakes.lock().unwrap());
                 if !groups.is_empty() {
                     info!(groups = ?groups, "TLS handshakes by key exchange group");

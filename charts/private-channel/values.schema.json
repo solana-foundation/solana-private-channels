@@ -33,13 +33,13 @@
         "enabled": {
           "type": "boolean"
         },
-        "inboundHybridOnly": {
+        "inboundAcceptClassic": {
           "type": "boolean"
         },
-        "outgoingRustlsHybridOnly": {
+        "outgoingRustlsAcceptClassic": {
           "type": "boolean"
         },
-        "outgoingOpensslHybridOnly": {
+        "outgoingOpensslAcceptClassic": {
           "type": "boolean"
         }
       }

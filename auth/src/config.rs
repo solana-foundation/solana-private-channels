@@ -44,10 +44,11 @@ pub struct Config {
     #[arg(long, env = "TLS_KEY_FILE")]
     pub tls_key_file: Option<String>,
 
-    /// `1`: AUTH_PORT accepts only the post-quantum hybrid key exchange (X25519MLKEM768,
-    /// TLS 1.3) and refuses classic-only clients.
-    #[arg(long, env = "TLS_HYBRID_ONLY", value_parser = clap::builder::FalseyValueParser::new())]
-    pub tls_hybrid_only: bool,
+    /// AUTH_PORT accepts only the post-quantum hybrid key exchange (X25519MLKEM768, TLS 1.3)
+    /// and refuses classic-only clients. `1`: it prefers the hybrid and accepts classic key
+    /// exchange and TLS 1.2 too.
+    #[arg(long, env = "TLS_ACCEPT_CLASSIC", value_parser = clap::builder::FalseyValueParser::new())]
+    pub tls_accept_classic: bool,
 
     /// Value for the Access-Control-Allow-Origin header.
     /// Set to the frontend origin in production (e.g. "https://app.private_channel.xyz").

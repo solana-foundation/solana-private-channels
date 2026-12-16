@@ -1354,8 +1354,8 @@
       loop_control:
         label: "{{ item }}:{{ _health_probes[item] }}"
 
-    # The container's curl (OpenSSL 3.5) does the post-quantum hybrid, which
-    # tls_inbound_hybrid_only requires and the host's OpenSSL may lack. -k: the certificate
+    # The container's curl (OpenSSL 3.5) does the post-quantum hybrid, which gateway requires
+    # unless tls_inbound_accept_classic is on, and the host's OpenSSL may lack. -k: the certificate
     # names the public IP or domain, not localhost.
     - name: HTTPS probe of the gateway, from inside its container
       when:

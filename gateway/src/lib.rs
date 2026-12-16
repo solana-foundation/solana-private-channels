@@ -169,15 +169,16 @@ pub struct Args {
     #[arg(long, env = "TLS_KEY_FILE")]
     pub tls_key_file: Option<String>,
 
-    /// `1`: the public port accepts only the post-quantum hybrid key exchange
-    /// (X25519MLKEM768, TLS 1.3) and refuses classic-only clients.
-    #[arg(long, env = "TLS_HYBRID_ONLY", value_parser = clap::builder::FalseyValueParser::new())]
-    pub tls_hybrid_only: bool,
+    /// The public port accepts only the post-quantum hybrid key exchange (X25519MLKEM768,
+    /// TLS 1.3) and refuses classic-only clients. `1`: it prefers the hybrid and accepts
+    /// classic key exchange and TLS 1.2 too.
+    #[arg(long, env = "TLS_ACCEPT_CLASSIC", value_parser = clap::builder::FalseyValueParser::new())]
+    pub tls_accept_classic: bool,
 
-    /// `1`: outgoing rustls connections (the whitelist RPC client) offer only X25519MLKEM768,
-    /// so a classic-only server is refused.
-    #[arg(long, env = "TLS_OUTGOING_HYBRID_ONLY", value_parser = clap::builder::FalseyValueParser::new())]
-    pub tls_outgoing_hybrid_only: bool,
+    /// Outgoing rustls connections (the whitelist RPC client) offer only X25519MLKEM768, so a
+    /// classic-only server is refused. `1`: they prefer it and accept classic key exchange.
+    #[arg(long, env = "TLS_OUTGOING_ACCEPT_CLASSIC", value_parser = clap::builder::FalseyValueParser::new())]
+    pub tls_outgoing_accept_classic: bool,
 
     /// Base58 Ed25519 public key that verifies tokens issued by the auth service, the
     /// same value as auth's JWT_PUBLIC_KEY. If absent, auth enforcement is disabled
@@ -2545,15 +2546,15 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         args.tls_cert_file.as_deref(),
         args.tls_key_file.as_deref(),
         private_channel_tls::RELOAD_INTERVAL,
-        args.tls_hybrid_only,
+        !args.tls_accept_classic,
     )?;
     if tls.is_some() {
         info!(
-            "  TLS: on the public port{}",
-            if args.tls_hybrid_only {
-                ", X25519MLKEM768 only"
+            "  TLS: on the public port, {}",
+            if args.tls_accept_classic {
+                "classic key exchange accepted (TLS_ACCEPT_CLASSIC)"
             } else {
-                ""
+                "X25519MLKEM768 only"
             }
         );
     } else {

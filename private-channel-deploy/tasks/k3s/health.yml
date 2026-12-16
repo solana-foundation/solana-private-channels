@@ -33,8 +33,8 @@
     loop: "{{ _k3s_pf.stdout_lines }}"
     loop_control:
       label: "{{ item.split()[0] }}"
-  # The pod's curl (OpenSSL 3.5) does the post-quantum hybrid, which tls_inbound_hybrid_only
-  # requires and the control node's OpenSSL may lack. -k: the certificate names the public IP
+  # The pod's curl (OpenSSL 3.5) does the post-quantum hybrid, which gateway requires unless
+  # tls_inbound_accept_classic is on, and the control node's OpenSSL may lack. -k: the certificate names the public IP
   # or domain, not localhost.
   - name: GET /health on the gateway over TLS, from inside its pod
     when: _pc_public_scheme == 'https'

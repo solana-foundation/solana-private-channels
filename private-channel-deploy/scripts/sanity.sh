@@ -112,7 +112,8 @@ probe_http() {
 }
 
 # With TLS the gateway is probed from inside its container: that curl (OpenSSL 3.5) does the
-# post-quantum hybrid tls_inbound_hybrid_only requires, which the host's may not. -k: the
+# post-quantum hybrid gateway requires (unless tls_inbound_accept_classic), which the host's
+# may not. -k: the
 # certificate names the public IP or domain, not localhost.
 if [[ "$GATEWAY_URL" == https://* ]]; then
   gw_port="${GATEWAY_PORT:-8899}"

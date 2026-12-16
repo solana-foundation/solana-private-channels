@@ -233,13 +233,15 @@ tls_acme_server: https://acme-v02.api.letsencrypt.org/directory
 tls_acme_ca_file: ""
 # ACME profile for a domain; empty takes the CA's default. An IP always uses shortlived.
 tls_acme_profile: ""
-# Post-quantum switches, off by default; docs/PQC_TRACKER.md says when each can flip.
-# gateway and auth accept only X25519MLKEM768 (TLS 1.3): classic-only clients are refused.
-tls_inbound_hybrid_only: false
-# rustls clients (the gateway's whitelist RPC client, Yellowstone) offer only X25519MLKEM768.
-tls_outgoing_rustls_hybrid_only: false
-# OpenSSL clients (signers, Solana RPC, webhooks, curl) offer only X25519MLKEM768.
-tls_outgoing_openssl_hybrid_only: false
+# Post-quantum key exchange: by default every TLS link offers or accepts only X25519MLKEM768
+# and refuses a classic-only peer. Each switch accepts classic key exchange again in one
+# direction, for a peer that cannot do the hybrid; see docs/PQC_TRACKER.md.
+# gateway and auth also accept classic-only clients and TLS 1.2.
+tls_inbound_accept_classic: false
+# rustls clients (the gateway's whitelist RPC client, Yellowstone) also accept classic servers.
+tls_outgoing_rustls_accept_classic: false
+# OpenSSL clients (signers, Solana RPC, webhooks, curl) also accept classic servers.
+tls_outgoing_openssl_accept_classic: false
 
 # --- Health phase tuning ---
 # Per-service probe budget. With backoff inside the retry loop this gives

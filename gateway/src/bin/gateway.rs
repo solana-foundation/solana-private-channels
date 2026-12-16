@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
     // aws-lc-rs offers the post-quantum hybrid key exchange (X25519MLKEM768); ring does not.
-    private_channel_tls::client_provider(args.tls_outgoing_hybrid_only)
+    private_channel_tls::client_provider(!args.tls_outgoing_accept_classic)
         .install_default()
         .expect("install default crypto provider");
 

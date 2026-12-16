@@ -28,12 +28,13 @@ auth:
 # Both mount the pc-tls Secret at /run/tls and re-read it, so a renewal needs no restart.
 tls:
   enabled: false
-  # gateway and auth accept only X25519MLKEM768 (TLS 1.3).
-  inboundHybridOnly: false
-  # rustls clients (gateway whitelist RPC, Yellowstone) offer only X25519MLKEM768.
-  outgoingRustlsHybridOnly: false
-  # OpenSSL clients (signers, Solana RPC, webhooks, curl) offer only X25519MLKEM768.
-  outgoingOpensslHybridOnly: false
+  # Off: only X25519MLKEM768 in that direction. On: classic key exchange is accepted too.
+  # gateway and auth (also TLS 1.2).
+  inboundAcceptClassic: false
+  # rustls clients (gateway whitelist RPC, Yellowstone).
+  outgoingRustlsAcceptClassic: false
+  # OpenSSL clients (signers, Solana RPC, webhooks, curl).
+  outgoingOpensslAcceptClassic: false
 
 # Localnet only and off by default, as in the compose deploy.
 streamer:

@@ -139,11 +139,12 @@ struct Args {
     #[arg(short = 'v', long, env = "PRIVATE_CHANNEL_INDEXER_VERBOSE")]
     verbose: bool,
 
-    /// `1`: Yellowstone's rustls client offers only the post-quantum hybrid (X25519MLKEM768),
-    /// so a classic-only server is refused. Same values as the gateway's switch.
-    #[arg(long, env = "TLS_OUTGOING_HYBRID_ONLY", value_parser = clap::builder::FalseyValueParser::new())]
+    /// Yellowstone's rustls client offers only the post-quantum hybrid (X25519MLKEM768), so a
+    /// classic-only server is refused. `1`: it prefers the hybrid and accepts classic key
+    /// exchange. Same values as the gateway's switch.
+    #[arg(long, env = "TLS_OUTGOING_ACCEPT_CLASSIC", value_parser = clap::builder::FalseyValueParser::new())]
     #[cfg_attr(not(feature = "datasource-yellowstone"), allow(dead_code))]
-    tls_outgoing_hybrid_only: bool,
+    tls_outgoing_accept_classic: bool,
 
     #[command(subcommand)]
     mode: Mode,
@@ -267,10 +268,11 @@ fn map_env_to_config_path(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    // Yellowstone's rustls client: aws-lc-rs offers the post-quantum hybrid (X25519MLKEM768),
-    // and TLS_OUTGOING_HYBRID_ONLY=1 makes it the only key exchange offered.
+    // Yellowstone's rustls client: aws-lc-rs offers only the post-quantum hybrid
+    // (X25519MLKEM768), unless TLS_OUTGOING_ACCEPT_CLASSIC=1 adds the classic groups.
     #[cfg(feature = "datasource-yellowstone")]
-    let _ = private_channel_tls::client_provider(args.tls_outgoing_hybrid_only).install_default();
+    let _ =
+        private_channel_tls::client_provider(!args.tls_outgoing_accept_classic).install_default();
 
     // Load configuration with figment: TOML file -> env vars
     // Environment variables override TOML config values

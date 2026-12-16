@@ -1,7 +1,7 @@
-# Selected by OPENSSL_CONF when the deploy sets tls_outgoing_openssl_hybrid_only: every
-# OpenSSL client in the app image (reqwest's native-tls, curl) offers only the post-quantum
-# hybrid key exchange, so a classic-only server is refused instead of used. Copied to
-# /etc/ssl/pc-hybrid-only.cnf by the Dockerfile.
+# The app image's OPENSSL_CONF (Dockerfile): every OpenSSL client in it (reqwest's native-tls,
+# curl) offers only the post-quantum hybrid key exchange, so a classic-only server is refused
+# instead of used. tls_outgoing_openssl_accept_classic points OPENSSL_CONF back at
+# /etc/ssl/openssl.cnf. Copied to /etc/ssl/pc-hybrid-only.cnf by the Dockerfile.
 openssl_conf = openssl_init
 
 [openssl_init]

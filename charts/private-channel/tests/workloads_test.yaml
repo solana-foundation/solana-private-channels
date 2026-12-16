@@ -108,20 +108,27 @@ tests:
     asserts:
       - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_CERT_FILE, value: /run/tls/tls.crt } }
       - notContains: { path: "spec.template.spec.containers[0].volumeMounts", content: { name: tls, mountPath: /run/tls, readOnly: true } }
-  - it: gives the gateway all three post-quantum switches
-    set: { tls: { enabled: true, inboundHybridOnly: true, outgoingRustlsHybridOnly: true, outgoingOpensslHybridOnly: true } }
+  - it: gives the gateway all three accept-classic switches
+    set: { tls: { enabled: true, inboundAcceptClassic: true, outgoingRustlsAcceptClassic: true, outgoingOpensslAcceptClassic: true } }
     documentSelector: { path: metadata.name, value: gateway }
     asserts:
-      - contains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_HYBRID_ONLY, value: "1" } }
-      - contains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_OUTGOING_HYBRID_ONLY, value: "1" } }
-      - contains: { path: "spec.template.spec.containers[0].env", content: { name: OPENSSL_CONF, value: /etc/ssl/pc-hybrid-only.cnf } }
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_ACCEPT_CLASSIC, value: "1" } }
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_OUTGOING_ACCEPT_CLASSIC, value: "1" } }
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: OPENSSL_CONF, value: /etc/ssl/openssl.cnf } }
   - it: gives the write-node only the OpenSSL switch
-    set: { tls: { enabled: true, inboundHybridOnly: true, outgoingRustlsHybridOnly: true, outgoingOpensslHybridOnly: true } }
+    set: { tls: { enabled: true, inboundAcceptClassic: true, outgoingRustlsAcceptClassic: true, outgoingOpensslAcceptClassic: true } }
     documentSelector: { path: metadata.name, value: write-node }
     asserts:
-      - contains: { path: "spec.template.spec.containers[0].env", content: { name: OPENSSL_CONF, value: /etc/ssl/pc-hybrid-only.cnf } }
-      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_OUTGOING_HYBRID_ONLY, value: "1" } }
-      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_HYBRID_ONLY, value: "1" } }
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: OPENSSL_CONF, value: /etc/ssl/openssl.cnf } }
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_OUTGOING_ACCEPT_CLASSIC, value: "1" } }
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_ACCEPT_CLASSIC, value: "1" } }
+  - it: sets no accept-classic switch by default
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: gateway }
+    asserts:
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_ACCEPT_CLASSIC, value: "1" } }
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_OUTGOING_ACCEPT_CLASSIC, value: "1" } }
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: OPENSSL_CONF, value: /etc/ssl/openssl.cnf } }
   - it: pins the digest when one is given
     set: { image.digest: "sha256:abc" }
     documentSelector: { path: metadata.name, value: gateway }

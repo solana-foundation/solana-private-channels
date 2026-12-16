@@ -10,8 +10,9 @@ set -euo pipefail
 #   E2E_STEPS="1 2 ..."     steps to run (state is kept in E2E_WORK between runs)
 #   E2E_OLD_IMAGE           an app image without the with-secrets entrypoint (step 8)
 #   E2E_TEARDOWN_ARGS       extra args for teardown.yml (step 12)
-# Step 11 runs hashicorp/vault:1.17 with -dev-tls and builds an e2e-only app image that
-# trusts its throwaway CA.
+# Step 11 runs hashicorp/vault:1.21 with -dev-tls and builds an e2e-only app image that
+# trusts its throwaway CA. The image's OpenSSL offers only X25519MLKEM768, which Vault accepts
+# from 1.19 (1.17 is classic-only).
 # Usage: E2E_REGISTRY=127.0.0.1:5000/me E2E_TAG=dev scripts/e2e/deploy-secrets-e2e.sh
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -354,7 +355,7 @@ step11() {
   docker rm -f pc-e2e-vault >/dev/null 2>&1 || true
   # -dev-tls signs the listener with a throwaway CA; the SAN lets the app containers use its name.
   VAULT_DEV_ROOT_TOKEN_ID="$VT" docker run -d --name pc-e2e-vault --network "$net" -p 127.0.0.1:18200:8200 \
-    --cap-add IPC_LOCK -e VAULT_DEV_ROOT_TOKEN_ID hashicorp/vault:1.17 server -dev -dev-tls \
+    --cap-add IPC_LOCK -e VAULT_DEV_ROOT_TOKEN_ID hashicorp/vault:1.21 server -dev -dev-tls \
     -dev-tls-san=pc-e2e-vault -dev-tls-cert-dir=/tmp -dev-listen-address=0.0.0.0:8200 >/dev/null
   wait_for 60 "vault up (https)" vault_cli status
   docker cp pc-e2e-vault:/tmp/vault-ca.pem "$ca"

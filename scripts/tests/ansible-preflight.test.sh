@@ -537,15 +537,13 @@ test_tls_pair() {
   # A registry other than ghcr.io skips the GHCR token check, which would call GitHub.
   expect_pass tls_pair_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
     -e "{\"tls_cert\": \"$cert\", \"tls_key\": \"$key\"}"
-  # ACME takes an IP or a domain, never alongside a supplied pair; hybrid-only inbound needs TLS.
+  # ACME takes an IP or a domain, never alongside a supplied pair.
   expect_refused tls_acme_with_cert "not both" "${SIG_BASE[@]}" --tags secret_asserts \
     -e tls_acme_name=203.0.113.7 -e "{\"tls_cert\": \"$cert\", \"tls_key\": \"$key\"}"
   expect_refused tls_acme_bad_name "neither an IP address nor a domain" "${SIG_BASE[@]}" --tags secret_asserts \
     -e 'tls_acme_name=not a name'
-  expect_refused tls_hybrid_only_without_tls "needs TLS" "${SIG_BASE[@]}" --tags secret_asserts \
-    -e tls_inbound_hybrid_only=true
   expect_pass tls_acme_ip_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
-    -e tls_acme_name=203.0.113.7 -e tls_inbound_hybrid_only=true
+    -e tls_acme_name=203.0.113.7
   expect_pass tls_acme_domain_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
     -e tls_acme_name=rpc.example.com
 }

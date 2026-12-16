@@ -11,8 +11,13 @@ inst_args=(-e reset_state=false -e validator_reset=false)
 [[ -n "${INSTANCE:-}" ]] && inst_args+=(-e "escrow_instance_id=$INSTANCE")
 deploy() { local name="$1"; shift; sync_repo; playbook "$STEP-$name" k3s.yml "${inst_args[@]}" "$@" || die "deploy $name failed (logs/$STEP-$name.log)"; }
 code() { ctl "curl -s -m 5 -o /dev/null -w '%{http_code}' $*" || true; }
-# Issuer and serial of the certificate a port serves (no hybrid needed: the switches are off).
-served() { ctl "echo | openssl s_client -connect $E2E_HOST_IP:$1 2>/dev/null | openssl x509 -noout -issuer -serial" || true; }
+# Issuer and serial of the certificate port $1 serves, read in its own pod: the image's openssl
+# (3.5) does the hybrid both ports require by default, which the control node's may not.
+served() {
+  local svc=gateway
+  [[ "$1" == 8903 ]] && svc=auth
+  hk -n $NS exec "deploy/$svc" -c "$svc" -- sh -c "echo | openssl s_client -connect localhost:$1 2>/dev/null | openssl x509 -noout -issuer -serial" || true
+}
 pods() { hk -n $NS get pods -l 'app.kubernetes.io/name in (gateway,auth)' -o jsonpath='{range .items[*]}{.metadata.uid} {.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort; }
 trap 'hk delete namespace pc-e2e-acme --ignore-not-found --wait=false >/dev/null 2>&1 || true' EXIT
 
