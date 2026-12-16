@@ -10,7 +10,7 @@ ARG SOLANA_VERSION
 ARG PNPM_VERSION
 
 # Stage 1: Builder
-FROM --platform=linux/amd64 rust:bookworm AS builder
+FROM --platform=linux/amd64 rust:trixie AS builder
 ARG SOLANA_VERSION
 ARG PNPM_VERSION
 
@@ -88,6 +88,7 @@ COPY integration/Cargo.toml ./integration/
 COPY test_utils/Cargo.toml ./test_utils/
 COPY scripts/devnet/Cargo.toml ./scripts/devnet/
 COPY metrics/Cargo.toml ./metrics/
+COPY tls/Cargo.toml ./tls/
 COPY confidential/Cargo.toml ./confidential/
 COPY bench-tps/Cargo.toml ./bench-tps/
 
@@ -100,7 +101,7 @@ RUN mkdir -p private-channel-escrow-program/program/src private-channel-escrow-p
     integration/src gateway/src indexer/src test_utils/src scripts/devnet/src \
     private-channel-escrow-program/clients/rust/src private-channel-withdraw-program/clients/rust/src \
     dvp-swap-program/clients/rust/src \
-    core/src metrics/src auth/src auth/src/bin bench-tps/src confidential/src
+    core/src metrics/src tls/src auth/src auth/src/bin bench-tps/src confidential/src
 RUN touch private-channel-escrow-program/program/src/lib.rs private-channel-escrow-program/tests/integration-tests/src/lib.rs \
     private-channel-escrow-program/tests/transfer-hook-fixture/src/lib.rs \
     private-channel-escrow-program/tests/cpi-forwarder-fixture/src/lib.rs \
@@ -110,7 +111,7 @@ RUN touch private-channel-escrow-program/program/src/lib.rs private-channel-escr
     test_utils/src/lib.rs scripts/devnet/src/lib.rs \
     private-channel-escrow-program/clients/rust/src/lib.rs private-channel-withdraw-program/clients/rust/src/lib.rs \
     dvp-swap-program/clients/rust/src/lib.rs \
-    core/src/lib.rs metrics/src/lib.rs auth/src/lib.rs confidential/src/lib.rs && \
+    core/src/lib.rs metrics/src/lib.rs tls/src/lib.rs auth/src/lib.rs confidential/src/lib.rs && \
     printf 'fn main() {}\n' > bench-tps/src/main.rs && \
     printf 'fn main() {}\n' > auth/src/main.rs && \
     printf 'fn main() {}\n' > auth/src/bin/admin.rs
@@ -143,6 +144,7 @@ COPY core ./core
 COPY gateway ./gateway
 COPY indexer ./indexer
 COPY metrics ./metrics
+COPY tls ./tls
 COPY confidential ./confidential
 COPY auth ./auth
 
@@ -174,7 +176,9 @@ RUN --mount=type=cache,target=/usr/src/private_channel/target,sharing=locked \
     && cp target/release/auth-admin /out/auth-admin
 
 # Stage 2: Runtime
-FROM --platform=linux/amd64 debian:bookworm-slim
+# Debian 13: its OpenSSL 3.5 offers the post-quantum hybrid key exchange (X25519MLKEM768)
+# on every outgoing reqwest call.
+FROM --platform=linux/amd64 debian:trixie-slim
 
 # Disable the base image's apt auto-clean so the cache mount below persists downloaded .debs.
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -188,7 +192,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && apt-get upgrade -y && apt-get install -y \
     ca-certificates \
     curl \
-    libssl3
+    libssl3t64
 
 # Create a non-root user to run the application
 RUN useradd -m -u 1000 -s /bin/bash private_channel
@@ -209,6 +213,11 @@ COPY indexer/config /etc/private_channel/config
 # Entrypoint: turns NAME_FILE=/run/secrets/NAME into NAME, then execs the command,
 # so secrets reach the binaries without sitting in the container config.
 COPY --chmod=0755 scripts/with-secrets.sh /usr/local/bin/with-secrets
+
+# OpenSSL clients offer only X25519MLKEM768. tls_outgoing_openssl_accept_classic sets
+# OPENSSL_CONF=/etc/ssl/openssl.cnf, Debian's own, to accept classic key exchange again.
+COPY --chmod=0644 scripts/openssl-hybrid-only.cnf /etc/ssl/pc-hybrid-only.cnf
+ENV OPENSSL_CONF=/etc/ssl/pc-hybrid-only.cnf
 
 # Create data directory for RocksDB
 RUN mkdir -p /data && chown private_channel:private_channel /data

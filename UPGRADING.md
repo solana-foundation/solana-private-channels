@@ -207,6 +207,60 @@ them with its public key. `JWT_SECRET` and `JWT_SECRET_PREVIOUS` are no longer r
 Every issued token stops verifying, so users log in again. Internal services carry no
 token and are unaffected.
 
+## Post-quantum SSH
+
+Every deploy, compose and k3s, limits the host's sshd to post-quantum hybrid key
+exchanges. It writes `/etc/ssh/sshd_config.d/01-pc-kex.conf`, checks it, reloads sshd and
+logs in again from the control node. If any of that fails, it removes the file and stops.
+
+- The host needs OpenSSH 8.5 or later. The control node and every client need 8.9 or
+  later, or 8.5 to 8.8 with `KexAlgorithms +sntrup761x25519-sha512@openssh.com` in
+  `~/.ssh/config`, since those know the hybrid but do not offer it by default. Check with
+  `ssh -G <host> | grep kexalgorithms`. The deploy refuses a host or control node without a
+  shared hybrid before touching sshd.
+- Once it applies, these clients can no longer log in: OpenSSH on Debian 11 (8.4) and
+  Ubuntu 20.04 (8.2); OpenSSH on RHEL or Rocky 9 (8.7) and macOS 12 (8.6) until the line
+  above is added; and clients that are not OpenSSH, such as Paramiko (including Ansible's
+  `paramiko` connection), libssh2, PuTTY before 0.78 and some cloud browser SSH consoles.
+  They fail with `no matching key exchange method found`.
+- `scripts/k3s-migrate-from-compose.sh` asks for the same hybrids, so the compose host it
+  reads from needs OpenSSH 8.5 or later too.
+- Teardown keeps the file. To undo it, delete it and run `systemctl reload ssh`.
+
+## TLS on gateway and auth
+
+Opt-in. 8899 and 8903 stay on plain HTTP until `tls_acme_name` (automatic, Let's Encrypt) or
+`tls_cert` and `tls_key` (supplied) are set; until then the deploy warns off localnet. Once
+set, the next deploy switches 8899 and 8903 to https, and clients still on `http://` get
+connection errors until they switch.
+
+1. Tell users and integrators the date, and that the URLs become `https://<ip or domain>:8899`
+   and `https://<ip or domain>:8903`.
+2. For `tls_acme_name`, open port 80 to the internet in the cloud firewall first: the first
+   deploy gets the certificate during bootstrap and stops if Let's Encrypt cannot reach it.
+3. Set it, see [TLS](private-channel-deploy/README.md#tls), and redeploy.
+
+To go back, empty it and redeploy; ACME mode also removes lego's units from the host.
+
+Every TLS link accepts only the post-quantum hybrid key exchange (X25519MLKEM768) by default.
+With TLS on, 8899 and 8903 refuse classic-only clients and TLS 1.2. Even without it, the app's
+outgoing connections (Solana RPC, Yellowstone, signers, `notify_webhook`) refuse a classic-only
+server from this upgrade on. Before upgrading, check each outgoing peer with the new image; a
+completed handshake means it accepts the hybrid:
+
+```bash
+docker run --rm --entrypoint openssl <new app image> s_client -connect <host>:<port> -servername <host> -groups X25519MLKEM768 -tls1_3 -brief </dev/null
+```
+
+On 2026-12-16 PagerDuty (`events.pagerduty.com`) and Vault before 1.19 did not;
+[docs/PQC_TRACKER.md](docs/PQC_TRACKER.md) lists the peers checked. For one that does not,
+set `tls_outgoing_openssl_accept_classic` (signers, Solana RPC, webhooks) and
+`tls_outgoing_rustls_accept_classic` (Yellowstone, the gateway's whitelist RPC client) before
+upgrading. For clients of 8899 and 8903 without the hybrid (OpenSSL before 3.5, so Node.js whose
+`node -p process.versions.openssl` is older; Rust on rustls's ring provider), set
+`tls_inbound_accept_classic`; with it on, the gateway's
+`private_channel_gateway_tls_handshakes_total{group}` shows when it can go off again.
+
 ## Rehearsal
 
 Before the first upgrade on a shared environment, rehearse on devnet: deploy N, run a

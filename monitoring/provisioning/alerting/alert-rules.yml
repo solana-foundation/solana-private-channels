@@ -221,10 +221,12 @@ groups:
             model:
               # Series seen in the last 24h minus series present now, for the
               # blackbox probes and the service scrape jobs (job regex kept in
-              # sync with service-down-scrape). The `or vector(0)` on every
+              # sync with service-down-scrape). Probes count by instance, so a label
+              # that changes on the same target (tls_profile) is not a lost series.
+              # The `or vector(0)` on every
               # operand keeps the expression defined, so this rule itself can
               # never sit in NoData while Prometheus is reachable.
-              expr: ((count(last_over_time(probe_success{job="blackbox-http"}[24h])) or vector(0)) - (count(probe_success{job="blackbox-http"}) or vector(0))) + ((count(last_over_time(up{job=~"private-channel-(indexer|operator)-.*|gateway|(indexer|operator)-(solana|private-channel)|node-exporter"}[24h])) or vector(0)) - (count(up{job=~"private-channel-(indexer|operator)-.*|gateway|(indexer|operator)-(solana|private-channel)|node-exporter"}) or vector(0)))
+              expr: ((count(count by (instance) (last_over_time(probe_success{job="blackbox-http"}[24h]))) or vector(0)) - (count(count by (instance) (probe_success{job="blackbox-http"})) or vector(0))) + ((count(last_over_time(up{job=~"private-channel-(indexer|operator)-.*|gateway|(indexer|operator)-(solana|private-channel)|node-exporter"}[24h])) or vector(0)) - (count(up{job=~"private-channel-(indexer|operator)-.*|gateway|(indexer|operator)-(solana|private-channel)|node-exporter"}) or vector(0)))
               instant: true
               refId: A
           - refId: C
@@ -275,6 +277,83 @@ groups:
                 - evaluator:
                     type: gt
                     params: [0]
+              refId: C
+
+  - orgId: 1
+    name: tls-alerts
+    folder: Solana Private Channels Alerts
+    interval: 1m
+    rules:
+      # The certificate gateway and auth share. Without TLS there is no series, so no data is OK.
+      # A long-lived one: manual (tls_cert) or an ACME domain certificate on the CA's default profile.
+      - uid: tls-cert-expiring
+        title: "TLS certificate expires in under 14 days"
+        condition: C
+        for: 1h
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "The TLS certificate of {{ $labels.instance }} expires in {{ $values.A }} days. Manual: replace tls_cert and tls_key, then redeploy (docs/runbooks/secret_rotation.md). ACME: journalctl -u pc-acme.service on the host shows why renewal fails."
+        labels:
+          severity: warning
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 60
+              to: 0
+            datasourceUid: prometheus
+            model:
+              # Days left on the earliest-expiring certificate in the chain the probe saw.
+              expr: (min by (instance) (probe_ssl_earliest_cert_expiry{job="blackbox-http", tls_profile="long"}) - time()) / 86400
+              instant: true
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [14]
+              refId: C
+
+      # An ACME 6-day certificate renews with about 3 days left, so under 2 means renewals fail.
+      - uid: tls-cert-renewal-failing
+        title: "ACME TLS certificate expires in under 2 days"
+        condition: C
+        for: 1h
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "The ACME certificate of {{ $labels.instance }} expires in {{ $values.A }} days, so its renewal is failing. journalctl -u pc-acme.service on the host shows why (port 80 must be reachable from the internet)."
+        labels:
+          severity: critical
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 60
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: (min by (instance) (probe_ssl_earliest_cert_expiry{job="blackbox-http", tls_profile="shortlived"}) - time()) / 86400
+              instant: true
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [2]
               refId: C
 
   - orgId: 1

@@ -47,6 +47,9 @@ world-readable file:
   named by `KEY_FILE` (only under `/run/secrets/`), unsets `KEY_FILE`, and execs the
   command. A missing or empty file stops the container, naming `KEY` but never the
   value. The deploy refuses an app image without this entrypoint.
+- The TLS pair of gateway and auth is not a secret file: it sits in `{{ host_data_dir }}/tls/live`
+  (compose) or the `pc-tls` Secret (k3s), mounted at `/run/tls`, and `TLS_CERT_FILE` and
+  `TLS_KEY_FILE` name it there. Both re-read it, so a renewal (manual or ACME) needs no restart.
 - Postgres reads `POSTGRES_PASSWORD_FILE` natively, the init SQL and the replica command
   read `X_FILE` when set and `X` otherwise (so raw compose still works), Grafana uses
   `__FILE` and `$__file{}`, and the exporters `DATA_SOURCE_PASS_FILE`.
@@ -55,7 +58,8 @@ world-readable file:
   signer secrets (`*_PRIVATE_KEY`, `*_VAULT_TOKEN`, `*_TURNKEY_API_PRIVATE_KEY`),
   `INDEXER_YELLOWSTONE_TOKEN`, `ESCROW_CONFIDENTIAL_KEYS`, and off localnet the provider RPC
   URLs (`COMMON_RPC_URL`, `COMMON_SOURCE_RPC_URL`, `COMMON_FALLBACK_RPC_URL`,
-  `INDEXER_BACKFILL_RPC_URL`) and `GATEWAY_WHITELIST_RPC_URL`.
+  `INDEXER_BACKFILL_RPC_URL`) and `GATEWAY_WHITELIST_RPC_URL`. Only the Ansible deploys set
+  the TLS pair; raw compose stays on plain HTTP.
 
 To read what a container sees, use `sudo` on the host, not `.env`:
 `sudo cat {{ host_data_dir }}/secrets/<service>/<KEY>`.

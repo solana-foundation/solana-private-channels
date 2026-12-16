@@ -8,7 +8,8 @@ set -euo pipefail
 #      for each of the 4 backends;
 #   4. raw compose (no override) still matches the config from before secret files,
 #      apart from the listed, intended changes;
-#   5. the replica command parses and carries no secret.
+#   5. the replica command parses and carries no secret;
+#   6. with a TLS certificate, gateway and auth read it from files and probe over https.
 # The .env and override are rendered from the real templates with sentinel secrets.
 # Needs ansible-playbook, docker compose and jq; skips without them, except in CI.
 # Run from the repo root: ./scripts/tests/compose-secrets.test.sh
@@ -124,6 +125,67 @@ for backend in memory vault turnkey; do
 done
 render_setup localnet localnet && check_setup localnet
 echo "ok: rendered compose (1, 2, 3, 5)"
+
+# TLS: manual or ACME, gateway and auth read the pair from /run/tls, mounted read-only from the
+# host's TLS dir and never from their secrets, and their healthchecks speak https. Without TLS
+# (every setup above), none of that.
+check_tls() {
+  local name="$1" config="$TMP/$1/config.json"
+  for svc in gateway auth; do
+    [[ "$(jq -r ".services.$svc.environment.TLS_CERT_FILE" "$config")" == /run/tls/tls.crt ]] \
+      || fail "$name: $svc TLS_CERT_FILE is not /run/tls/tls.crt"
+    [[ "$(jq -r ".services.$svc.environment.TLS_KEY_FILE" "$config")" == /run/tls/tls.key ]] \
+      || fail "$name: $svc TLS_KEY_FILE is not /run/tls/tls.key"
+    jq -e --arg src "$TMP/host/tls/live" ".services.$svc.volumes[] | select(.target == \"/run/tls\" and .source == \$src and .read_only)" \
+      "$config" >/dev/null || fail "$name: $svc does not mount the TLS dir read-only at /run/tls"
+    jq -r ".services.$svc.healthcheck.test[1]" "$config" | grep -q 'https://localhost' \
+      || fail "$name: $svc healthcheck is not https"
+  done
+  if jq -e '[.[][] | .key] | any(startswith("TLS_"))' "$TMP/$name/secret_files.json" >/dev/null; then
+    fail "$name: the TLS pair is in secret_files"
+  fi
+}
+tls_vars="$(jq -cn '{tls_cert: "-----BEGIN CERTIFICATE-----\nSNTLtlscert\n-----END CERTIFICATE-----",
+  tls_key: "-----BEGIN PRIVATE KEY-----\nSNTLtlskey\n-----END PRIVATE KEY-----"}')"
+printf 'SNTLtlscert\nSNTLtlskey\n' >>"$TMP/sentinels.txt"
+render_setup devnet-tls devnet -e "$tls_vars" && check_setup devnet-tls && check_tls devnet-tls
+render_setup devnet-acme devnet -e tls_acme_name=203.0.113.7 && check_setup devnet-acme && check_tls devnet-acme
+for svc in gateway auth; do
+  if jq -e ".services.$svc.environment | has(\"TLS_CERT_FILE\") or has(\"TLS_KEY_FILE\")" "$TMP/localnet/config.json" >/dev/null; then
+    fail "localnet: $svc reads TLS files without a certificate"
+  fi
+  if jq -e ".services.$svc.volumes[]? | select(.target == \"/run/tls\")" "$TMP/localnet/config.json" >/dev/null; then
+    fail "localnet: $svc mounts /run/tls without a certificate"
+  fi
+  if jq -r ".services.$svc.healthcheck.test[1]" "$TMP/localnet/config.json" | grep -q 'https://'; then
+    fail "localnet: $svc healthcheck is https without a certificate"
+  fi
+done
+echo "ok: TLS files and healthchecks"
+
+# The three accept-classic switches reach exactly the services they govern, and are off by
+# default: the binaries and the image's OPENSSL_CONF then offer only the hybrid.
+if render_setup devnet-classic devnet -e tls_acme_name=203.0.113.7 -e tls_inbound_accept_classic=true \
+  -e tls_outgoing_rustls_accept_classic=true -e tls_outgoing_openssl_accept_classic=true; then
+  config="$TMP/devnet-classic/config.json"
+  has_env() { [[ "$(jq -r ".services[\"$1\"].environment[\"$2\"] // empty" "$config")" == "$3" ]]; }
+  for svc in gateway auth; do
+    has_env "$svc" TLS_ACCEPT_CLASSIC 1 || fail "devnet-classic: $svc lacks TLS_ACCEPT_CLASSIC=1"
+  done
+  for svc in gateway indexer-solana indexer-private-channel operator-solana operator-private-channel; do
+    has_env "$svc" TLS_OUTGOING_ACCEPT_CLASSIC 1 || fail "devnet-classic: $svc lacks TLS_OUTGOING_ACCEPT_CLASSIC=1"
+  done
+  has_env write-node TLS_OUTGOING_ACCEPT_CLASSIC "" || fail "devnet-classic: write-node has TLS_OUTGOING_ACCEPT_CLASSIC"
+  for svc in write-node read-node gateway auth indexer-solana operator-private-channel; do
+    has_env "$svc" OPENSSL_CONF /etc/ssl/openssl.cnf || fail "devnet-classic: $svc lacks the stock OPENSSL_CONF"
+  done
+  has_env postgres-primary OPENSSL_CONF "" || fail "devnet-classic: postgres-primary has OPENSSL_CONF"
+fi
+if jq -e '[.services[].environment // {} | keys[]] | any(. == "TLS_ACCEPT_CLASSIC" or . == "TLS_OUTGOING_ACCEPT_CLASSIC" or . == "OPENSSL_CONF")' \
+  "$TMP/devnet-acme/config.json" >/dev/null; then
+  fail "devnet-acme: an accept-classic switch is on by default"
+fi
+echo "ok: accept-classic switches"
 
 # 4. Raw compose dual mode against the golden config from before secret files.
 # The intended changes are dropped from both sides and checked on their own.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs `admin truncate` on k3s as a Job: pg_dump 16 (postgres:16-bookworm) next to the CLI copied from
+# Runs `admin truncate` on k3s as a Job: pg_dump 16 (postgres:16-trixie) next to the CLI copied from
 # the app image. DB URLs are built inside the pod from the CNPG superuser Secrets, never argv.
 #   KUBECONFIG=... scripts/k3s-truncate.sh <keep-slots> [--dry-run] [--no-withdraw-url]
 # Exit 0 cut done, 1 cut failed, 2 refused (bad args or a cut already running), 3 API lost mid-cut.
@@ -19,8 +19,8 @@ done
 ns="${K8S_NAMESPACE:-private-channel}"
 img="$(kubectl -n "$ns" get deploy write-node -o jsonpath='{.spec.template.spec.containers[0].image}')"
 pull="$(kubectl -n "$ns" get deploy write-node -o jsonpath='{.spec.template.spec.imagePullSecrets[0].name}')"
-# Debian bookworm like the app image: the CLI needs glibc 2.34, the CNPG image is bullseye.
-pg="${PG_IMAGE:-postgres:16-bookworm}"
+# Debian trixie like the app image: the CLI needs its glibc and OpenSSL 3.5, the CNPG image is bullseye.
+pg="${PG_IMAGE:-postgres:16-trixie}"
 job="pc-truncate-$(date +%s)"
 # A cut whose watcher lost API access keeps running; never start a second one beside it.
 running="$(kubectl -n "$ns" get job -l app.kubernetes.io/name=pc-truncate -o jsonpath='{range .items[?(@.status.active)]}{.metadata.name} {end}')"

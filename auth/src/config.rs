@@ -34,6 +34,22 @@ pub struct Config {
     #[arg(long, env = "JWT_PUBLIC_KEY_PREVIOUS")]
     pub jwt_public_key_previous: Option<String>,
 
+    /// Path of the PEM certificate chain, leaf first, for TLS on AUTH_PORT. Set together with
+    /// TLS_KEY_FILE; both blank means plain HTTP. Re-read while running, so a renewal needs
+    /// no restart.
+    #[arg(long, env = "TLS_CERT_FILE")]
+    pub tls_cert_file: Option<String>,
+
+    /// Path of the PEM private key of TLS_CERT_FILE.
+    #[arg(long, env = "TLS_KEY_FILE")]
+    pub tls_key_file: Option<String>,
+
+    /// AUTH_PORT accepts only the post-quantum hybrid key exchange (X25519MLKEM768, TLS 1.3)
+    /// and refuses classic-only clients. `1`: it prefers the hybrid and accepts classic key
+    /// exchange and TLS 1.2 too.
+    #[arg(long, env = "TLS_ACCEPT_CLASSIC", value_parser = clap::builder::FalseyValueParser::new())]
+    pub tls_accept_classic: bool,
+
     /// Value for the Access-Control-Allow-Origin header.
     /// Set to the frontend origin in production (e.g. "https://app.private_channel.xyz").
     /// Defaults to "*" so local dev works without extra config, but should be

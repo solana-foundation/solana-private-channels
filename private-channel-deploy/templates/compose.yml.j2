@@ -55,7 +55,23 @@ services:
 {% endfor %}
 {% endfor %}
 {% set _files = secret_files.get(svc, []) | selectattr('value') | map(attribute='key') | list %}
-{% if _env or _files %}
+{# TLS files and the accept-classic switches: paths and flags, never secrets. #}
+{% set _plain = {} %}
+{% set _tls = svc in ['gateway', 'auth'] and _pc_tls_mode != 'off' %}
+{% if _tls %}
+{% set _ = _plain.update({'TLS_CERT_FILE': '/run/tls/tls.crt', 'TLS_KEY_FILE': '/run/tls/tls.key'}) %}
+{% if tls_inbound_accept_classic | bool %}
+{% set _ = _plain.update({'TLS_ACCEPT_CLASSIC': '1'}) %}
+{% endif %}
+{% endif %}
+{% if tls_outgoing_rustls_accept_classic | bool and svc in ['gateway', 'indexer-solana', 'indexer-private-channel', 'operator-solana', 'operator-private-channel'] %}
+{% set _ = _plain.update({'TLS_OUTGOING_ACCEPT_CLASSIC': '1'}) %}
+{% endif %}
+{# The image's OPENSSL_CONF offers only the hybrid; Debian's own config accepts classic too. #}
+{% if tls_outgoing_openssl_accept_classic | bool and svc in app_services %}
+{% set _ = _plain.update({'OPENSSL_CONF': '/etc/ssl/openssl.cnf'}) %}
+{% endif %}
+{% if _env or _files or _plain %}
     environment:
 {% for k in _env if k not in signer_secret_env %}
       {{ k }}: ${{ '{' }}{{ k }}{{ '}' }}
@@ -63,14 +79,30 @@ services:
 {% for k in _files %}
       {{ k }}_FILE: /run/secrets/{{ k }}
 {% endfor %}
+{% for k, v in _plain.items() %}
+      {{ k }}: "{{ v }}"
+{% endfor %}
+{% endif %}
+{% if svc in secret_services or _tls %}
+    # Only this service's own secrets, read-only (the parent dir is root 0700), and with TLS
+    # the certificate directory gateway and auth re-read, so a renewal needs no restart.
+    volumes:
+{% if svc in secret_services %}
+      - {{ host_data_dir }}/secrets/{{ svc }}:/run/secrets:ro
+{% endif %}
+{% if _tls %}
+      - {{ _pc_tls_dir }}/live:/run/tls:ro
+{% endif %}
 {% endif %}
 {% if svc in secret_services %}
-    # Only this service's own secrets, read-only. The parent dir is root 0700.
-    volumes:
-      - {{ host_data_dir }}/secrets/{{ svc }}:/run/secrets:ro
     # Changes when this service's secrets change, so compose recreates exactly it.
     labels:
       secrets-rev: "{{ _secrets_rev[svc] | default('none') }}"
+{% endif %}
+{% if svc in ['gateway', 'auth'] and _pc_public_scheme == 'https' %}
+    # TLS on the public port. -k: the certificate names the domain, not localhost.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsSk https://localhost:{{ '${GATEWAY_PORT}' if svc == 'gateway' else '${AUTH_PORT}' }}/health || exit 1"]
 {% endif %}
 {% endif %}
 {% endfor %}

@@ -42,7 +42,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
-use tracing::{error, info, warn};
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 /// Error type of every response body the gateway returns.
@@ -65,6 +66,9 @@ const BLOCK_LIST_METHODS: &[&str] = &["getBlocks", "getBlocksWithLimit"];
 
 /// Metric label for a public block listing shed because every block listing slot was taken.
 const BLOCK_LIST_CAPACITY: &str = "block_list_capacity";
+
+/// Metric label for a public connection whose TLS handshake failed or timed out.
+const TLS_HANDSHAKE: &str = "tls_handshake";
 
 /// The read node's default and maximum Postgres pool size, which the gateway must mirror.
 const DEFAULT_READ_POOL_SIZE: u32 = 32;
@@ -154,6 +158,27 @@ pub struct Args {
     /// CORS Access-Control-Allow-Origin header value
     #[arg(long, default_value = "*", env = "GATEWAY_CORS_ALLOWED_ORIGIN")]
     pub cors_allowed_origin: String,
+
+    /// Path of the PEM certificate chain, leaf first, for TLS on the public port. Set together
+    /// with TLS_KEY_FILE; both blank means plain HTTP. Re-read while running, so a renewal
+    /// needs no restart. The internal port always stays plain.
+    #[arg(long, env = "TLS_CERT_FILE")]
+    pub tls_cert_file: Option<String>,
+
+    /// Path of the PEM private key of TLS_CERT_FILE.
+    #[arg(long, env = "TLS_KEY_FILE")]
+    pub tls_key_file: Option<String>,
+
+    /// The public port accepts only the post-quantum hybrid key exchange (X25519MLKEM768,
+    /// TLS 1.3) and refuses classic-only clients. `1`: it prefers the hybrid and accepts
+    /// classic key exchange and TLS 1.2 too.
+    #[arg(long, env = "TLS_ACCEPT_CLASSIC", value_parser = clap::builder::FalseyValueParser::new())]
+    pub tls_accept_classic: bool,
+
+    /// Outgoing rustls connections (the whitelist RPC client) offer only X25519MLKEM768, so a
+    /// classic-only server is refused. `1`: they prefer it and accept classic key exchange.
+    #[arg(long, env = "TLS_OUTGOING_ACCEPT_CLASSIC", value_parser = clap::builder::FalseyValueParser::new())]
+    pub tls_outgoing_accept_classic: bool,
 
     /// Base58 Ed25519 public key that verifies tokens issued by the auth service, the
     /// same value as auth's JWT_PUBLIC_KEY. If absent, auth enforcement is disabled
@@ -2287,13 +2312,17 @@ impl Gateway {
     }
 }
 
+/// Serves `gateway` on `listener`. With `tls`, every connection is a TLS one; the per-IP
+/// slot is still taken at accept, before the handshake.
 pub async fn serve(
     listener: TcpListener,
     gateway: Arc<Gateway>,
     access: Access,
+    tls: Option<TlsAcceptor>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     info!(
-        "Gateway listening on http://{} ({:?})",
+        "Gateway listening on {}://{} ({:?})",
+        if tls.is_some() { "https" } else { "http" },
         listener.local_addr()?,
         access
     );
@@ -2386,9 +2415,10 @@ pub async fn serve(
         }
 
         let write_deadline: WriteDeadline = Arc::new(Mutex::new(None));
-        let io = TokioIo::new(DeadlineIo::new(stream, Arc::clone(&write_deadline)));
+        let io = DeadlineIo::new(stream, Arc::clone(&write_deadline));
         let gateway = Arc::clone(&gateway);
         let rate_limiter = Arc::clone(&rate_limiter);
+        let tls = tls.clone();
 
         tokio::spawn(async move {
             // Hold both slots for the connection's lifetime; released on drop.
@@ -2408,11 +2438,55 @@ pub async fn serve(
 
             // The timer is required for header_read_timeout to take effect; it
             // closes clients that trickle their headers (slowloris).
-            let conn = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(header_timeout)
-                .serve_connection(io, service);
-            if let Err(err) = conn.await {
+            let mut http = http1::Builder::new();
+            http.timer(TokioTimer::new())
+                .header_read_timeout(header_timeout);
+            let served = match tls {
+                None => http.serve_connection(TokioIo::new(io), service).await,
+                Some(tls) => {
+                    // The handshake gets the header timeout too, so a client that stalls in
+                    // it is closed like one that trickles its headers. Plain-HTTP clients and
+                    // scanners fail here on every connection: counted, logged at debug only. A
+                    // probe or port check that closes without sending a byte is not counted.
+                    let handshake = tokio::time::timeout(header_timeout, async {
+                        if io.inner.peek(&mut [0u8; 1]).await? == 0 {
+                            return Ok(None);
+                        }
+                        tls.accept(io).await.map(Some)
+                    })
+                    .await;
+                    let stream = match handshake {
+                        Ok(Ok(Some(stream))) => {
+                            metrics::GATEWAY_TLS_HANDSHAKES_TOTAL
+                                .with_label_values(&[private_channel_tls::key_exchange_group(
+                                    stream.get_ref().1,
+                                )])
+                                .inc();
+                            stream
+                        }
+                        Ok(Ok(None)) => {
+                            debug!("{ip} closed before the TLS handshake");
+                            return;
+                        }
+                        Ok(Err(e)) => {
+                            debug!("TLS handshake with {ip} failed: {e}");
+                            metrics::GATEWAY_REJECTED_TOTAL
+                                .with_label_values(&[TLS_HANDSHAKE])
+                                .inc();
+                            return;
+                        }
+                        Err(_) => {
+                            debug!("TLS handshake with {ip} timed out");
+                            metrics::GATEWAY_REJECTED_TOTAL
+                                .with_label_values(&[TLS_HANDSHAKE])
+                                .inc();
+                            return;
+                        }
+                    };
+                    http.serve_connection(TokioIo::new(stream), service).await
+                }
+            };
+            if let Err(err) = served {
                 error!("Error serving connection: {:?}", err);
             }
         });
@@ -2467,6 +2541,28 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         rate_limit_burst: args.rate_limit_burst,
     };
     check_limits(&limits)?;
+
+    let tls = private_channel_tls::acceptor(
+        args.tls_cert_file.as_deref(),
+        args.tls_key_file.as_deref(),
+        private_channel_tls::RELOAD_INTERVAL,
+        !args.tls_accept_classic,
+    )?;
+    if tls.is_some() {
+        info!(
+            "  TLS: on the public port, {}",
+            if args.tls_accept_classic {
+                "classic key exchange accepted (TLS_ACCEPT_CLASSIC)"
+            } else {
+                "X25519MLKEM768 only"
+            }
+        );
+    } else {
+        warn!(
+            "TLS_CERT_FILE and TLS_KEY_FILE are blank: the public port serves plain HTTP, \
+             so tokens, reads and transactions cross in clear text"
+        );
+    }
 
     // Refuse to start if JWT_PUBLIC_KEY is set without AUTH_DATABASE_URL.
     //
@@ -2542,13 +2638,14 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let public = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], args.port))).await?;
 
     let Some(internal_port) = internal_port else {
-        return serve(public, gateway, Access::Public).await;
+        return serve(public, gateway, Access::Public, tls).await;
     };
 
+    // The internal listener stays plain: it never leaves the stack's network.
     let internal = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], internal_port))).await?;
     tokio::try_join!(
-        serve(public, Arc::clone(&gateway), Access::Public),
-        serve(internal, gateway, Access::Internal),
+        serve(public, Arc::clone(&gateway), Access::Public, tls),
+        serve(internal, gateway, Access::Internal, None),
     )?;
     Ok(())
 }
@@ -2561,6 +2658,11 @@ mod tests {
     use private_channel_auth::jwt::encoding_key;
     use private_channel_escrow_program_client::PRIVATE_CHANNEL_ESCROW_PROGRAM_ID;
     use private_channel_withdraw_program_client::instructions::WithdrawFundsBuilder;
+    use rustls::crypto::aws_lc_rs::kx_group;
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::NamedGroup;
     use serde_json::json;
     use solana_pubkey::Pubkey;
     use solana_sdk::{
@@ -2569,6 +2671,7 @@ mod tests {
         transaction::{Transaction, VersionedTransaction},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -2606,7 +2709,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            let _ = serve(listener, gateway, Access::Public).await;
+            let _ = serve(listener, gateway, Access::Public, None).await;
         });
 
         addr
@@ -2881,7 +2984,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            let _ = serve(listener, gateway, access).await;
+            let _ = serve(listener, gateway, access, None).await;
         });
 
         addr
@@ -3269,7 +3372,7 @@ mod tests {
             None,
         ));
         let handle = tokio::spawn(async move {
-            let _ = serve(listener, gateway, Access::Public).await;
+            let _ = serve(listener, gateway, Access::Public, None).await;
         });
 
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#;
@@ -3598,6 +3701,211 @@ mod tests {
         assert_second_connection_refused(addr).await;
     }
 
+    /// Self-signed, not a CA, for localhost and 127.0.0.1, valid until 2126.
+    const TEST_TLS_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBmzCCAUKgAwIBAgIULNFgLp7DBci7gda0hLZbbQzV/4QwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxMDE3MDQxNFoYDzIxMjYxMTE2
+MTcwNDE0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQ3EYTEcIJrHGL09ADOxTf1R4G2f2BO4QkmBXbmQOPbu24XbdWVDmBH
+XwV51g/RJ4288JaTFsJE7JmsvrfRwhiBo3AwbjAaBgNVHREEEzARgglsb2NhbGhv
+c3SHBH8AAAEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAww
+CgYIKwYBBQUHAwEwHQYDVR0OBBYEFJsTQzEJx1X+Taq8DHwNfMar0PfNMAoGCCqG
+SM49BAMCA0cAMEQCICsnKYfJ384GC3Ll45C6kjFs/8GDmT1KgtYz5OQJ4dPZAiAd
+Ok/H1sDupi2FlvRoHEF5IL58hr/hwm3hBqJ0+pglKw==
+-----END CERTIFICATE-----
+";
+
+    /// The key of `TEST_TLS_CERT`.
+    const TEST_TLS_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHFtDOYyIPImXgCGX
+8RO2dRjjFnv8KGnQ1JCpVcjTEdqhRANCAAQ3EYTEcIJrHGL09ADOxTf1R4G2f2BO
+4QkmBXbmQOPbu24XbdWVDmBHXwV51g/RJ4288JaTFsJE7JmsvrfRwhiB
+-----END PRIVATE KEY-----
+";
+
+    /// The test pair's files, written once per test process; no test changes them.
+    fn test_tls_files() -> &'static (String, String) {
+        static FILES: OnceLock<(String, String)> = OnceLock::new();
+        FILES.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("pc-gateway-tls-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("tls.crt"), TEST_TLS_CERT).unwrap();
+            std::fs::write(dir.join("tls.key"), TEST_TLS_KEY).unwrap();
+            (
+                dir.join("tls.crt").display().to_string(),
+                dir.join("tls.key").display().to_string(),
+            )
+        })
+    }
+
+    /// A gateway whose public listener serves TLS with the test certificate.
+    async fn start_tls_gateway(limits: Limits) -> SocketAddr {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+
+        let gateway = Arc::new(
+            Gateway::new(
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:1".to_string(),
+                "*".to_string(),
+                None,
+                None,
+            )
+            .with_limits(limits),
+        );
+        let (cert_file, key_file) = test_tls_files();
+        let acceptor = private_channel_tls::acceptor(
+            Some(cert_file),
+            Some(key_file),
+            private_channel_tls::RELOAD_INTERVAL,
+            false,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(listener, gateway, Access::Public, acceptor).await;
+        });
+        addr
+    }
+
+    /// A TLS client that offers only `group`, so its handshake fails against a server
+    /// that does not offer it.
+    async fn connect_offering(
+        addr: SocketAddr,
+        group: &'static dyn SupportedKxGroup,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(TEST_TLS_CERT.as_bytes()).unwrap())
+            .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await?;
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+    }
+
+    #[tokio::test]
+    async fn tls_listener_serves_a_hybrid_only_client() {
+        let addr = start_tls_gateway(Limits::default()).await;
+
+        let mut conn = connect_offering(addr, kx_group::X25519MLKEM768)
+            .await
+            .expect("hybrid-only handshake failed");
+        let group = conn.get_ref().1.negotiated_key_exchange_group().unwrap();
+        assert_eq!(group.name(), NamedGroup::X25519MLKEM768);
+
+        conn.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let n = conn.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+    }
+
+    #[tokio::test]
+    async fn tls_handshakes_are_counted_by_key_exchange_group() {
+        let addr = start_tls_gateway(Limits::default()).await;
+
+        for (group, label) in [
+            (kx_group::X25519MLKEM768, "X25519MLKEM768"),
+            (kx_group::X25519, "X25519"),
+        ] {
+            let counter = metrics::GATEWAY_TLS_HANDSHAKES_TOTAL.with_label_values(&[label]);
+            let before = counter.get();
+
+            let mut conn = connect_offering(addr, group).await.unwrap();
+            // The server counts once its side of the handshake ends, which can be after the
+            // client's; the response proves it has.
+            conn.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+
+            // Other tests share the counter, so at least one rather than exactly one.
+            assert!(
+                counter.get() - before >= 1.0,
+                "a {label} handshake was not counted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_per_ip_connection_cap_refuses_over_limit() {
+        let addr = start_tls_gateway(Limits {
+            max_connections_per_ip: NonZeroUsize::new(1).unwrap(),
+            ..Default::default()
+        })
+        .await;
+
+        // Reading the 200 back proves the first connection holds its slot.
+        let mut held = connect_offering(addr, kx_group::X25519MLKEM768)
+            .await
+            .unwrap();
+        held.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let n = held.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+
+        // The slot is taken at accept, before the handshake, so the second connection
+        // is dropped and never completes one.
+        let over = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_offering(addr, kx_group::X25519MLKEM768),
+        )
+        .await
+        .expect("over-cap connection should resolve promptly, not hang");
+        assert!(
+            over.is_err(),
+            "a connection over the per-IP cap completed a TLS handshake"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_never_started_is_closed_at_the_header_timeout() {
+        let addr = start_tls_gateway(Limits {
+            header_read_timeout: Duration::from_millis(200),
+            ..Default::default()
+        })
+        .await;
+        let failed = metrics::GATEWAY_REJECTED_TOTAL.with_label_values(&[TLS_HANDSHAKE]);
+        let before = failed.get();
+
+        // A probe connects and closes without a byte: not a failed handshake.
+        drop(TcpStream::connect(addr).await.unwrap());
+
+        // Connect and send nothing, not even a ClientHello.
+        let started = Instant::now();
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf)).await;
+        assert!(
+            closed.is_ok(),
+            "server should close a client that never starts the handshake, not hang"
+        );
+        // Not before the timeout: a zero or wrong one would close at once.
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "closed after {:?}, before the 200ms header timeout",
+            started.elapsed()
+        );
+
+        // Only the stall counts. No other test fails a handshake, as the counter is shared.
+        assert_eq!(failed.get() - before, 1.0, "the probe's close was counted");
+    }
+
     #[test]
     fn rate_limit_key_masks_ipv6_to_64() {
         use std::net::Ipv4Addr;
@@ -3912,7 +4220,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = serve(listener, gateway, Access::Public).await;
+            let _ = serve(listener, gateway, Access::Public, None).await;
         });
 
         addr
@@ -4639,7 +4947,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = serve(listener, gateway, access).await;
+            let _ = serve(listener, gateway, access, None).await;
         });
         (addr, all_reads)
     }
@@ -4695,7 +5003,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = serve(listener, gateway, access).await;
+            let _ = serve(listener, gateway, access, None).await;
         });
         (addr, all_block_lists)
     }
@@ -4793,7 +5101,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = serve(listener, gateway, Access::Public).await;
+            let _ = serve(listener, gateway, Access::Public, None).await;
         });
 
         // The listing has its headers back and its body never finishes.

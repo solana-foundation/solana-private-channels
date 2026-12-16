@@ -35,6 +35,13 @@ counter_vec!(
     &["outcome"]
 );
 
+counter_vec!(
+    GATEWAY_TLS_HANDSHAKES_TOTAL,
+    "private_channel_gateway_tls_handshakes_total",
+    "Completed TLS handshakes on the public port, by key exchange group. Includes our own probes, which are all X25519MLKEM768",
+    &["group"]
+);
+
 pub fn init() {
     private_channel_metrics::init_metrics!(
         GATEWAY_REQUESTS_TOTAL,
@@ -42,5 +49,6 @@ pub fn init() {
         GATEWAY_ERRORS_TOTAL,
         GATEWAY_REJECTED_TOTAL,
         GATEWAY_HISTORY_SCOPED_TOTAL,
+        GATEWAY_TLS_HANDSHAKES_TOTAL,
     );
 }

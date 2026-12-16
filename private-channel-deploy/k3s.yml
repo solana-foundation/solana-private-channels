@@ -82,6 +82,14 @@
     tags: [ bootstrap ]
     become: true
     block:
+    - name: Enforce hybrid SSH key exchange on the host
+      ansible.builtin.import_tasks: tasks/ssh_kex.yml
+
+    - name: ACME certificate renewal
+      ansible.builtin.import_tasks: tasks/tls_acme.yml
+      vars:
+        _acme_target: k3s
+
     - name: Run the k3s bootstrap
       ansible.builtin.import_tasks: tasks/k3s/bootstrap.yml
 

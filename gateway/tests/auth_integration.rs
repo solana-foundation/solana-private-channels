@@ -261,7 +261,7 @@ async fn start_gateway(auth_db: PgPool, write_url: String, read_url: String) -> 
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {
-        let _ = serve(listener, gateway, Access::Public).await;
+        let _ = serve(listener, gateway, Access::Public, None).await;
     });
 
     addr
@@ -292,7 +292,7 @@ async fn start_gateway_with_previous(
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {
-        let _ = serve(listener, gateway, Access::Public).await;
+        let _ = serve(listener, gateway, Access::Public, None).await;
     });
 
     addr
@@ -321,7 +321,7 @@ async fn start_internal_gateway(
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {
-        let _ = serve(listener, gateway, Access::Internal).await;
+        let _ = serve(listener, gateway, Access::Internal, None).await;
     });
 
     addr
@@ -2397,7 +2397,7 @@ async fn test_empty_jwt_public_key_disables_auth() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = serve(listener, gateway, Access::Public).await;
+        let _ = serve(listener, gateway, Access::Public, None).await;
     });
 
     // A gated method with no token should get 200 (auth disabled, proxied to backend).

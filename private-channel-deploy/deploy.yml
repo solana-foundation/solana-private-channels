@@ -363,6 +363,24 @@
         content: "bootstrapped {{ ansible_date_time.iso8601 }}\n"
         mode: "0644"
 
+  # Every run, outside the marker block, so hosts bootstrapped before it get it too.
+  - name: Enforce hybrid SSH key exchange on the host
+    tags: [ bootstrap ]
+    become: true
+    block:
+    - name: Run the SSH key exchange task
+      ansible.builtin.import_tasks: tasks/ssh_kex.yml
+
+  # Every run too: ACME mode installs lego and gets the certificate, any other mode removes it.
+  - name: ACME certificate renewal
+    tags: [ bootstrap ]
+    become: true
+    block:
+    - name: Run the ACME task
+      ansible.builtin.import_tasks: tasks/tls_acme.yml
+      vars:
+        _acme_target: compose
+
   # =========================================================================
   # PHASE 2.5: RESET_STATE — wipe data volumes in lockstep with the validator.
   #
@@ -599,6 +617,67 @@
         _secrets_rev: >-
           {% set d = {} %}{% for svc, items in secret_files.items() %}{% set kv = [] %}{% for i in items if i.value and i.key in secrets_rev_keys.get(svc, [i.key]) %}{% set _ = kv.append(i.key ~ '=' ~ i.value) %}{% endfor %}{% set _ = d.update({svc: ((_secrets_salt.content | b64decode) ~ '\n' ~ (kv | join('\n'))) | hash('sha256')}) %}{% endfor %}{{ d }}
       no_log: true
+
+  # gateway and auth re-read the pair from {{ _pc_tls_dir }}/live, mounted at /run/tls, so a
+  # renewal never restarts them. Manual mode writes it here; ACME mode leaves it to
+  # pc-acme-install (tasks/tls_acme.yml); off removes it.
+  - name: Render the TLS pair
+    tags: [ render, secrets_render, deploy ]
+    become: true
+    block:
+    - name: Create the TLS dirs (root 0700 above a 0755 live/)
+      when: _pc_tls_mode != 'off'
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+        follow: false
+      loop:
+      - { path: "{{ _pc_tls_dir }}", mode: "0700" }
+      - { path: "{{ _pc_tls_dir }}/live", mode: "0755" }
+
+    # Key before certificate, so a reader never pairs a new certificate with the old key.
+    - name: Write the TLS pair (root, 0444)
+      when: _pc_tls_mode == 'manual'
+      ansible.builtin.copy:
+        content: "{{ item.value | trim }}\n"
+        dest: "{{ _pc_tls_dir }}/live/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "0444"
+        follow: false
+      loop:
+      - { name: tls.key, value: "{{ tls_key | default('') }}" }
+      - { name: tls.crt, value: "{{ tls_cert | default('') }}" }
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Check the ACME pair is installed
+      when: _pc_tls_mode == 'acme'
+      ansible.builtin.stat:
+        path: "{{ _pc_tls_dir }}/live/tls.crt"
+      register: _acme_live
+
+    # Check mode gets no certificate, so there is nothing to find.
+    - name: Refuse to start gateway and auth without the ACME pair
+      when:
+      - _pc_tls_mode == 'acme'
+      - not ansible_check_mode
+      ansible.builtin.assert:
+        that: _acme_live.stat.exists
+        fail_msg: >-
+          No certificate in {{ _pc_tls_dir }}/live yet. Run the bootstrap phase, which gets it with
+          lego (journalctl -u pc-acme.service shows why it failed).
+        quiet: true
+
+    - name: Remove the TLS pair when TLS is off
+      when: _pc_tls_mode == 'off'
+      ansible.builtin.file:
+        path: "{{ _pc_tls_dir }}"
+        state: absent
 
   - name: Render templates
     tags: [ render ]
@@ -1260,7 +1339,9 @@
         {{ _health_probes.keys() | list if (compose_services | trim) == ''
            else _health_probes.keys() | list | select('in', compose_services.split()) | list }}
     block:
+    # With TLS the gateway is probed below, from inside its container.
     - name: HTTP probe
+      when: item != 'gateway' or _pc_public_scheme == 'http'
       ansible.builtin.uri:
         url: "http://127.0.0.1:{{ _health_probes[item] }}/health"
         status_code: [ 200 ]
@@ -1272,6 +1353,32 @@
       loop: "{{ _enabled }}"
       loop_control:
         label: "{{ item }}:{{ _health_probes[item] }}"
+
+    # The container's curl (OpenSSL 3.5) does the post-quantum hybrid, which gateway requires
+    # unless tls_inbound_accept_classic is on, and the host's OpenSSL may lack. -k: the certificate
+    # names the public IP or domain, not localhost.
+    - name: HTTPS probe of the gateway, from inside its container
+      when:
+      - _pc_public_scheme == 'https'
+      - "'gateway' in _enabled"
+      ansible.builtin.command: >-
+        docker exec private-channel-gateway
+        curl -sSk -m 5 -o /dev/null -w '%{http_code}' https://localhost:{{ gateway_port }}/health
+      register: _gw_tls_probe
+      until: _gw_tls_probe.stdout | trim == '200'
+      retries: "{{ health_retries }}"
+      delay: "{{ health_delay }}"
+      changed_when: false
+
+    - name: Gateway public port is published on the host
+      when:
+      - _pc_public_scheme == 'https'
+      - "'gateway' in _enabled"
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ gateway_port }}"
+        state: started
+        timeout: 5
 
     # Sanity check 5 counts gateway errors from here on, after this deploy's own recreates.
     - name: Start the sanity error window
@@ -1338,6 +1445,7 @@
       when:
       - gateway_enforce_jwt | default(true) | bool
       - "'gateway' in compose_services or compose_services | trim == ''"
+      - _pc_public_scheme == 'http'
       ansible.builtin.uri:
         url: "http://127.0.0.1:{{ gateway_port }}"
         method: POST
@@ -1349,6 +1457,22 @@
           params: [ 1 ]
         status_code: [ 401 ]
         timeout: 5
+
+    # With TLS, from inside the container like the HTTPS probe above.
+    - name: Gated read is rejected on the gateway public port without a token (TLS)
+      when:
+      - gateway_enforce_jwt | default(true) | bool
+      - "'gateway' in compose_services or compose_services | trim == ''"
+      - _pc_public_scheme == 'https'
+      ansible.builtin.command: >-
+        docker exec private-channel-gateway
+        curl -sSk -m 5 -o /dev/null -w '%{http_code}'
+        -X POST https://localhost:{{ gateway_port }}
+        -H 'Content-Type: application/json'
+        -d '{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[1]}'
+      register: _gw_public_tls
+      changed_when: false
+      failed_when: _gw_public_tls.stdout | trim != '401'
 
     # The pair above proves the internal port works from inside the network. This
     # proves it is only reachable there. The one thing keeping it internal is
@@ -1422,12 +1546,14 @@
         src: "{{ repo_root }}/monitoring/prometheus.yml.j2"
         dest: "{{ monitoring_dir }}/prometheus/prometheus.yml"
         mode: "0644"
+      register: _prom_cfg
 
     - name: Copy blackbox.yml
       ansible.builtin.copy:
         src: "{{ repo_root }}/monitoring/blackbox.yml"
         dest: "{{ monitoring_dir }}/blackbox/blackbox.yml"
         mode: "0644"
+      register: _blackbox_cfg
 
     # Whole-tree copies replace what used to be per-file render tasks. This
     # is the merge point: the same provisioning/ + dashboards/ trees ship
@@ -1461,6 +1587,19 @@
       changed_when: true
       register: _mon_up
 
+    # The exporter reads its config only at start, and the copy replaces the file with a
+    # new inode its single-file mount does not see, so a change needs a restart.
+    - name: Restart blackbox-exporter on a config change
+      when: _blackbox_cfg.changed
+      ansible.builtin.shell: "{{ mon_compose_cmd }} restart blackbox-exporter"
+      changed_when: true
+
+    # Same for prometheus.yml: /-/reload would re-read the old file through the mount.
+    - name: Restart Prometheus on a config change
+      when: _prom_cfg.changed
+      ansible.builtin.shell: "{{ mon_compose_cmd }} restart prometheus"
+      changed_when: true
+
     # Grafana applies GF_SECURITY_ADMIN_PASSWORD only when it first creates the
     # admin user, so on an existing grafana volume a rotated
     # `grafana_admin_password` would otherwise never take effect.
@@ -1483,20 +1622,6 @@
       retries: 30
       delay: 2
 
-    # Pick up scrape-config edits without losing in-memory scrape state.
-    # Requires --web.enable-lifecycle on the prometheus service (set in
-    # monitoring.compose.yml.j2). 200 = config reloaded, 204 = same config
-    # (no-op, harmless), 403 = lifecycle endpoint not enabled (older
-    # template — the up -d --wait above already restarted the container in
-    # that case, so config is fresh anyway).
-    - name: Reload Prometheus config (picks up scrape-job changes)
-      ansible.builtin.uri:
-        url: "http://127.0.0.1:{{ monitoring_prometheus_port }}/-/reload"
-        method: POST
-        status_code: [ 200, 204, 403 ]
-      register: _prom_reload
-      changed_when: _prom_reload.status in [200, 204]
-
     - name: Verify Grafana is healthy
       ansible.builtin.uri:
         url: "http://127.0.0.1:{{ monitoring_grafana_port }}/api/health"
@@ -1505,6 +1630,25 @@
       until: _graf_health.status == 200
       retries: 30
       delay: 2
+
+    # Grafana reads provisioned alert rules only at start, and up -d keeps a running container,
+    # so changed rules (the copy above) would wait for a restart. Reloading is safe to repeat.
+    - name: Reload Grafana's provisioned alert rules
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ monitoring_grafana_port }}/api/admin/provisioning/alerting/reload"
+        method: POST
+        user: admin
+        password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        status_code: [ 200 ]
+
+    - name: Verify the current alert rules are loaded
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ monitoring_grafana_port }}/api/v1/provisioning/alert-rules/tls-cert-renewal-failing"
+        user: admin
+        password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        status_code: [ 200 ]
 
     # Confirm blackbox is reporting at least one successful probe — proves
     # both the scrape config and the target list are wired correctly.
@@ -1564,7 +1708,8 @@
     ansible.builtin.script:
       cmd: "{{ playbook_dir }}/scripts/sanity.sh"
     environment:
-      GATEWAY_URL: "http://127.0.0.1:{{ gateway_port }}"
+      GATEWAY_URL: "{{ _pc_public_scheme }}://127.0.0.1:{{ gateway_port }}"
+      GATEWAY_PORT: "{{ gateway_port }}"
       WRITE_URL: "http://127.0.0.1:{{ write_port }}"
       READ_URL: "http://127.0.0.1:{{ read_port }}"
       POSTGRES_USER: "{{ postgres_user }}"
@@ -1614,6 +1759,7 @@
         host_data_dir  : {{ host_data_dir }}
         reset_state    : {{ reset_state | default(false) }}
         services       : {{ compose_services if (compose_services | trim) else '(all)' }}
+        tls            : {{ 'on, ' ~ _pc_tls_mode ~ ' (gateway ' ~ gateway_port ~ ', auth ' ~ auth_port ~ ')' if _pc_public_scheme == 'https' else 'OFF: gateway and auth serve plain HTTP' }}
         started_at     : {{ deploy_start_ts }}
         elapsed        : {{ (ansible_date_time.epoch | int) - (deploy_start_epoch | int) }}s
         ============================================================

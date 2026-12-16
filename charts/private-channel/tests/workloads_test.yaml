@@ -74,6 +74,61 @@ tests:
       - equal: { path: "spec.template.spec.containers[0].livenessProbe.tcpSocket.port", value: 9102 }
       - notExists: { path: "spec.template.spec.containers[0].livenessProbe.httpGet" }
       - exists: { path: "spec.template.spec.containers[0].startupProbe" }
+  - it: probes the gateway over HTTPS with TLS on
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: gateway }
+    asserts:
+      - equal: { path: "spec.template.spec.containers[0].readinessProbe.httpGet.scheme", value: HTTPS }
+  - it: probes auth over HTTPS with TLS on
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: auth }
+    asserts:
+      - equal: { path: "spec.template.spec.containers[0].readinessProbe.httpGet.scheme", value: HTTPS }
+  - it: keeps the other probes plain with TLS on
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: read-node }
+    asserts:
+      - notExists: { path: "spec.template.spec.containers[0].readinessProbe.httpGet.scheme" }
+  - it: probes the gateway plainly with TLS off
+    documentSelector: { path: metadata.name, value: gateway }
+    asserts:
+      - notExists: { path: "spec.template.spec.containers[0].readinessProbe.httpGet.scheme" }
+  - it: reads the TLS pair from pc-tls at /run/tls with TLS on
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: auth }
+    asserts:
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_CERT_FILE, value: /run/tls/tls.crt } }
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_KEY_FILE, value: /run/tls/tls.key } }
+      - contains: { path: "spec.template.spec.containers[0].volumeMounts", content: { name: tls, mountPath: /run/tls, readOnly: true } }
+      - contains:
+          path: "spec.template.spec.volumes"
+          content: { name: tls, secret: { secretName: pc-tls, defaultMode: 288, items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ] } }
+  - it: mounts no TLS pair with TLS off
+    documentSelector: { path: metadata.name, value: gateway }
+    asserts:
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_CERT_FILE, value: /run/tls/tls.crt } }
+      - notContains: { path: "spec.template.spec.containers[0].volumeMounts", content: { name: tls, mountPath: /run/tls, readOnly: true } }
+  - it: gives the gateway all three accept-classic switches
+    set: { tls: { enabled: true, inboundAcceptClassic: true, outgoingRustlsAcceptClassic: true, outgoingOpensslAcceptClassic: true } }
+    documentSelector: { path: metadata.name, value: gateway }
+    asserts:
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_ACCEPT_CLASSIC, value: "1" } }
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_OUTGOING_ACCEPT_CLASSIC, value: "1" } }
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: OPENSSL_CONF, value: /etc/ssl/openssl.cnf } }
+  - it: gives the write-node only the OpenSSL switch
+    set: { tls: { enabled: true, inboundAcceptClassic: true, outgoingRustlsAcceptClassic: true, outgoingOpensslAcceptClassic: true } }
+    documentSelector: { path: metadata.name, value: write-node }
+    asserts:
+      - contains: { path: "spec.template.spec.containers[0].env", content: { name: OPENSSL_CONF, value: /etc/ssl/openssl.cnf } }
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_OUTGOING_ACCEPT_CLASSIC, value: "1" } }
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_ACCEPT_CLASSIC, value: "1" } }
+  - it: sets no accept-classic switch by default
+    set: { tls.enabled: true }
+    documentSelector: { path: metadata.name, value: gateway }
+    asserts:
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_ACCEPT_CLASSIC, value: "1" } }
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: TLS_OUTGOING_ACCEPT_CLASSIC, value: "1" } }
+      - notContains: { path: "spec.template.spec.containers[0].env", content: { name: OPENSSL_CONF, value: /etc/ssl/openssl.cnf } }
   - it: pins the digest when one is given
     set: { image.digest: "sha256:abc" }
     documentSelector: { path: metadata.name, value: gateway }

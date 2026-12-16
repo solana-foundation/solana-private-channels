@@ -93,6 +93,7 @@ read -rs NEW && printf '%s' "$NEW" | scripts/rotate-secret.sh ghcr_token --value
 | `yellowstone_token` | supplied | indexer-solana | Off localnet only |
 | `admin_vault_token`, `operator_vault_token` | supplied | operators | See [Signer secrets](#signer-secrets) |
 | `admin_turnkey_api_private_key`, `operator_turnkey_api_private_key` | supplied | operators | |
+| `tls_cert`, `tls_key` (`TLS_CERT`, `TLS_KEY`) | supplied, not in the script | gateway, auth | See [TLS certificate](#tls-certificate) |
 | `escrow_confidential_keys` (`ESCROW_CONFIDENTIAL_KEYS`) | supplied, not in the script | indexer-solana, both operators | Never rotate once an escrow account is configured: deposits would become unreadable. See [confidential_transfers.md](confidential_transfers.md) |
 
 `ghcr_user` is not rotated by the script: change it by hand together with the token.
@@ -218,6 +219,24 @@ cd private-channel-deploy && ansible-playbook deploy.yml -l <group>
 
 Grafana applies its admin password only when it creates the admin user, so the monitoring
 phase resets the stored password on every deploy. Log in as `admin` with the new value.
+
+## TLS certificate
+
+With `tls_acme_name`, lego renews on its own and nothing here applies. After a key leak, force a
+new key and certificate on the host: `sudo rm -rf /var/lib/pc-acme/certificates`, then
+`sudo systemctl start pc-acme.service`. If `tls-cert-renewal-failing` fires,
+`journalctl -u pc-acme.service` says why; port 80 must be reachable from the internet.
+
+With `tls_cert` and `tls_key`, renew before the `tls-cert-expiring` alert (14 days left), or
+after a key leak:
+
+1. Get the new chain and key: PEM, chain leaf first, key unencrypted.
+2. Replace `tls_cert` and `tls_key` together, by hand (YAML blocks in `secrets.yml`, or
+   Doppler `TLS_CERT` and `TLS_KEY`). The script does not handle them.
+3. Redeploy. Nothing restarts: gateway and auth serve the new pair to new connections within
+   about a minute (a few on k3s). A pair that does not load is refused with a warning in
+   their logs, and the old one stays.
+4. Check: `openssl s_client -connect <domain>:8899 </dev/null | openssl x509 -noout -enddate`.
 
 ## GHCR PAT
 

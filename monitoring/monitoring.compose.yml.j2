@@ -31,10 +31,9 @@ services:
     image: prom/prometheus:v2.55.1
     container_name: private-channel-mon-prometheus
     restart: unless-stopped
-    # --web.enable-lifecycle exposes /-/reload, so the deploy phase can
-    # pick up scrape-config edits via `curl -X POST .../-/reload` without
-    # a restart (which would lose the in-memory scrape state). See the
-    # "Reload prometheus config" task in deploy.yml.
+    # --web.enable-lifecycle exposes /-/reload. It cannot pick up a re-rendered
+    # prometheus.yml (the single-file mount keeps the old one), so the deploy
+    # restarts Prometheus when its render changes.
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
@@ -104,7 +103,7 @@ services:
   # blackbox_exporter probes external endpoints (HTTP /health on each Solana Private Channels service).
   # Spec §7 calls this out as the recommended mechanism for ongoing healthz monitoring.
   blackbox-exporter:
-    image: prom/blackbox-exporter:v0.25.0
+    image: prom/blackbox-exporter:v0.29.1
     container_name: private-channel-mon-blackbox
     restart: unless-stopped
     volumes:

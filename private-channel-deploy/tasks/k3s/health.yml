@@ -19,7 +19,9 @@
     register: _k3s_pf
     changed_when: false
 
+  # With TLS the gateway is probed below, from inside its pod.
   - name: GET /health on each
+    when: item.split()[0] != 'gateway' or _pc_public_scheme == 'http'
     ansible.builtin.uri:
       url: "http://127.0.0.1:{{ item.split()[1] }}/health"
       status_code: [ 200 ]
@@ -31,6 +33,21 @@
     loop: "{{ _k3s_pf.stdout_lines }}"
     loop_control:
       label: "{{ item.split()[0] }}"
+  # The pod's curl (OpenSSL 3.5) does the post-quantum hybrid, which gateway requires unless
+  # tls_inbound_accept_classic is on, and the control node's OpenSSL may lack. -k: the certificate names the public IP
+  # or domain, not localhost.
+  - name: GET /health on the gateway over TLS, from inside its pod
+    when: _pc_public_scheme == 'https'
+    ansible.builtin.command:
+      argv: [ kubectl, -n, "{{ k3s_namespace }}", exec, deploy/gateway, -c, gateway, --,
+              curl, -sSk, -m, "5", -o, /dev/null, -w, "%{http_code}", "https://localhost:{{ gateway_port }}/health" ]
+    environment:
+      KUBECONFIG: "{{ pc_kubeconfig }}"
+    register: _k3s_gw_tls
+    until: _k3s_gw_tls.stdout | trim == '200'
+    retries: "{{ health_retries }}"
+    delay: "{{ health_delay }}"
+    changed_when: false
   always:
   - name: Stop the health port-forwards
     ansible.builtin.shell: |
@@ -59,7 +76,9 @@
   failed_when: _k3s_gated.stdout | trim != '200'
 
 - name: Gated read is rejected on the node's public 8899 without a token
-  when: gateway_enforce_jwt | default(true) | bool
+  when:
+  - gateway_enforce_jwt | default(true) | bool
+  - _pc_public_scheme == 'http'
   delegate_to: localhost
   run_once: true
   ansible.builtin.uri:
@@ -73,6 +92,30 @@
   until: _k3s_public.status == 401
   retries: 10
   delay: 3
+
+# With TLS, from a gateway pod (OpenSSL 3.5, as above) to the node's published 8899, so the
+# request still crosses ServiceLB like a client's. -k: the certificate need not name the node IP.
+- name: Gated read is rejected on the node's public 8899 without a token (TLS)
+  when:
+  - gateway_enforce_jwt | default(true) | bool
+  - _pc_public_scheme == 'https'
+  delegate_to: localhost
+  run_once: true
+  ansible.builtin.shell: |
+    set -euo pipefail
+    node_ip=$(kubectl -n {{ k3s_namespace }} get pod -l app.kubernetes.io/name=gateway -o jsonpath='{.items[0].status.hostIP}')
+    kubectl -n {{ k3s_namespace }} exec deploy/gateway -c gateway -- curl -sSk -m 5 -o /dev/null -w '%{http_code}' \
+      -X POST "https://$node_ip:{{ gateway_port }}" -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[1]}'
+  args:
+    executable: /bin/bash
+  environment:
+    KUBECONFIG: "{{ pc_kubeconfig }}"
+  register: _k3s_public_tls
+  until: _k3s_public_tls.stdout | trim == '401'
+  retries: 10
+  delay: 3
+  changed_when: false
 
 - name: The gateway internal port is not reachable on the node
   delegate_to: localhost

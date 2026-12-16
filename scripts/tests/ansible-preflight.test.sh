@@ -515,6 +515,37 @@ test_jwt_previous() {
   echo "ok: jwt previous render"
 }
 
+# tls_cert and tls_key: both or neither, each PEM, and never an encrypted key, which
+# gateway and auth would refuse at boot.
+test_tls_pair() {
+  if ! command -v solana-keygen >/dev/null; then
+    skip "TLS pair cases (solana-keygen missing)"
+    return
+  fi
+  signer_setup
+  local cert='-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----'
+  local key='-----BEGIN PRIVATE KEY-----\nMIGH\n-----END PRIVATE KEY-----'
+  local encrypted='-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIGH\n-----END ENCRYPTED PRIVATE KEY-----'
+  expect_refused tls_cert_without_key "must both be set" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e "{\"tls_cert\": \"$cert\"}"
+  expect_refused tls_key_not_pem "must both be set" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e "{\"tls_cert\": \"$cert\", \"tls_key\": \"not a key\"}"
+  expect_refused tls_key_encrypted "is encrypted" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e "{\"tls_cert\": \"$cert\", \"tls_key\": \"$encrypted\"}"
+  # A registry other than ghcr.io skips the GHCR token check, which would call GitHub.
+  expect_pass tls_pair_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
+    -e "{\"tls_cert\": \"$cert\", \"tls_key\": \"$key\"}"
+  # ACME takes an IP or a domain, never alongside a supplied pair.
+  expect_refused tls_acme_with_cert "not both" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e tls_acme_name=203.0.113.7 -e "{\"tls_cert\": \"$cert\", \"tls_key\": \"$key\"}"
+  expect_refused tls_acme_bad_name "neither an IP address nor a domain" "${SIG_BASE[@]}" --tags secret_asserts \
+    -e 'tls_acme_name=not a name'
+  expect_pass tls_acme_ip_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
+    -e tls_acme_name=203.0.113.7
+  expect_pass tls_acme_domain_ok "${SIG_BASE[@]}" --tags secret_asserts -e image_registry=reg.invalid/o \
+    -e tls_acme_name=rpc.example.com
+}
+
 # Secret files: right value, right owner and mode, exact set, stale files removed,
 # secrets-rev changes only where values changed, nothing leaks into logs, and the
 # Doppler backend renders the same tree.
@@ -690,6 +721,15 @@ EOF
   rev_case rev_superuser ""
   sed -i -E "s/^postgres_indexer_password: (.*)/postgres_indexer_password: \1new/" "$D/secrets.yml"
   rev_case rev_indexer_superuser "indexer-private-channel indexer-solana operator-private-channel operator-solana pg-backup-indexer "
+  # gateway and auth re-read their TLS files, so a renewal changes no label. Turning TLS on
+  # restarts them anyway, through their new TLS_*_FILE variables. The pair lives outside the
+  # secrets, in the TLS dir mounted at /run/tls.
+  printf 'tls_cert: SNTLtlscert\ntls_key: SNTLtlskey\n' >>"$D/secrets.yml"
+  rev_case rev_tls_on ""
+  asroot grep -q SNTLtlskey "$host/tls/live/tls.key" || fail "manual TLS did not write the key to the TLS dir"
+  asroot test -e "$host/secrets/gateway/TLS_CERT" && fail "the TLS pair is still a gateway secret file"
+  sed -i -E "s/^(tls_(cert|key)): (.*)/\1: \3new/" "$D/secrets.yml"
+  rev_case rev_tls_renewal ""
 
   # A standalone --tags deploy renders the tree, labels and override from the same tasks.
   playbook "$TMP/deploy-tasks.log" "$D/deploy.yml" --list-tasks --tags deploy "${args[@]}"
@@ -752,7 +792,7 @@ PY2
 }
 
 # PC_TEST_ONLY=<regex> runs only the matching test functions.
-for t in test_syntax test_preflight_cases test_env_render test_ghcr_scope test_signers test_operator_pda test_render_signers test_jwt_previous test_secrets_render test_secrets_mode; do
+for t in test_syntax test_preflight_cases test_env_render test_ghcr_scope test_signers test_operator_pda test_render_signers test_jwt_previous test_tls_pair test_secrets_render test_secrets_mode; do
   if [[ -z "${PC_TEST_ONLY:-}" || "$t" =~ $PC_TEST_ONLY ]]; then "$t"; fi
 done
 

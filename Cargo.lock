@@ -1062,7 +1062,9 @@ dependencies = [
  "hyper 1.11.1",
  "hyper-util",
  "jsonwebtoken",
+ "private-channel-tls",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "socket2 0.6.3",
@@ -1072,6 +1074,7 @@ dependencies = [
  "testcontainers-modules",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-rustls",
  "tower 0.5.2",
  "tower-http",
  "tracing",
@@ -6339,6 +6342,7 @@ dependencies = [
  "jsonwebtoken",
  "private-channel-escrow-program-client",
  "private-channel-metrics",
+ "private-channel-tls",
  "private-channel-withdraw-program-client",
  "reqwest 0.12.28",
  "rustls",
@@ -6352,6 +6356,7 @@ dependencies = [
  "testcontainers",
  "testcontainers-modules",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -6378,6 +6383,7 @@ dependencies = [
  "private-channel-core",
  "private-channel-escrow-program-client",
  "private-channel-metrics",
+ "private-channel-tls",
  "private-channel-withdraw-program-client",
  "reqwest 0.12.28",
  "rustls",
@@ -6489,6 +6495,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower 0.5.2",
+ "tracing",
+]
+
+[[package]]
+name = "private-channel-tls"
+version = "1.0.0"
+dependencies = [
+ "rustls",
+ "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

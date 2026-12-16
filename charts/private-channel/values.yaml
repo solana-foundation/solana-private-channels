@@ -24,6 +24,18 @@ auth:
   enabled: true
   corsAllowedOrigin: "*"
 
+# TLS on the gateway and auth public ports, on when the deploy has tls_cert or tls_acme_name.
+# Both mount the pc-tls Secret at /run/tls and re-read it, so a renewal needs no restart.
+tls:
+  enabled: false
+  # Off: only X25519MLKEM768 in that direction. On: classic key exchange is accepted too.
+  # gateway and auth (also TLS 1.2).
+  inboundAcceptClassic: false
+  # rustls clients (gateway whitelist RPC, Yellowstone).
+  outgoingRustlsAcceptClassic: false
+  # OpenSSL clients (signers, Solana RPC, webhooks, curl).
+  outgoingOpensslAcceptClassic: false
+
 # Localnet only and off by default, as in the compose deploy.
 streamer:
   enabled: false
@@ -122,7 +134,7 @@ probes:
 
 # Monitoring helpers that live next to the app (compose parity).
 blackbox:
-  image: prom/blackbox-exporter:v0.25.0
+  image: prom/blackbox-exporter:v0.29.1
 postgresExporter:
   image: prometheuscommunity/postgres-exporter:v0.16.0
   primary: { user: private_channel_monitoring, database: private_channel, host: postgres-primary }

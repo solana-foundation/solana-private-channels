@@ -41,8 +41,12 @@ argon2 = { workspace = true }
 governor = { workspace = true }
 solana-sdk = { workspace = true }
 bs58 = { workspace = true }
+# TLS on the listener.
+private-channel-tls = { path = "../tls" }
+tokio-rustls = { workspace = true }
 
 [dev-dependencies]
+rustls = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }

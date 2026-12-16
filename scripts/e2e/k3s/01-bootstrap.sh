@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Step 1: fresh host to running stack, then the host proofs (API from a pod, kubelet scrape,
-# add-ons, Secrets encrypted at rest, off-host ports, nofile, idempotent rerun, version
-# bump with BUMP_TO=<version>, reboot unless SKIP_REBOOT=1).
+# add-ons, Secrets encrypted at rest, off-host ports, hybrid-only sshd, nofile, idempotent
+# rerun, version bump with BUMP_TO=<version>, reboot unless SKIP_REBOOT=1).
 . "$(dirname "$0")/lib.sh"
 progress "STEP $STEP ($E2E_PROFILE) bootstrap"
 prepare_host
@@ -44,6 +44,16 @@ open=$(ctl "nmap -Pn -p 1-65535 --min-rate 2000 -oG - $E2E_HOST_IP | grep -o '[0
 say "open ports from control node: $open"
 for p in $open; do [[ "$p" =~ ^(22|8899|8903)$ ]] || die "unexpected open port $p"; done
 ok "only 22, 8899, 8903 reachable off-host"
+
+kex=$(onhost "sshd -T" | awk '$1 == "kexalgorithms" {print $2}')
+[[ -n "$kex" ]] || die "sshd -T shows no kexalgorithms"
+for alg in ${kex//,/ }; do
+  [[ "$alg" =~ ^(mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\.com)?)$ ]] || die "sshd offers classic key exchange $alg"
+done
+err=$(ctl "ssh -o ControlPath=none -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o KexAlgorithms=curve25519-sha256 -i /root/.ssh/id_ed25519 root@$E2E_HOST_IP true 2>&1") \
+  && die "a classic-only SSH login succeeded"
+grep -q 'no matching key exchange method' <<<"$err" || die "classic-only SSH login failed for another reason: $err"
+ok "sshd offers only hybrid key exchange ($kex); a classic-only login is refused"
 
 nofile=$(hk -n $NS exec deploy/gateway -c gateway -- sh -c 'ulimit -n')
 (( nofile >= 65536 )) || die "nofile in a pod is $nofile"

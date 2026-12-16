@@ -36,6 +36,9 @@ uuid = { workspace = true }
 rustls = { workspace = true }
 socket2 = { workspace = true }
 tokio = { workspace = true }
+# TLS on the public listener.
+private-channel-tls = { path = "../tls" }
+tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

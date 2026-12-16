@@ -1,0 +1,386 @@
+---
+# ACME (tls_acme_name): lego on the host gets and renews the gateway and auth certificate from
+# tls_acme_server, proving control of the IP or domain over HTTP-01 on port 80. Imported at
+# bootstrap with become and _acme_target (compose or k3s).
+#
+# Two units, so the part that faces the internet holds no privilege:
+# - pc-acme.service runs lego as the unprivileged pc-acme user, sandboxed, with only the right to
+#   bind port 80 and to write /var/lib/pc-acme. Port 80 has a listener only while a check runs.
+#   Its deploy hook stages the new pair under /var/lib/pc-acme/staged.
+# - pc-acme-install.service (root, started by pc-acme-install.path on each staged pair, and
+#   hourly by pc-acme-install.timer to retry a failed one) puts it where gateway and auth re-read
+#   it: {{ _pc_tls_dir }}/live on compose, the pc-tls Secret on k3s.
+# pc-acme.timer runs lego twice a day; it renews only when due (half the life of a 6-day
+# certificate). Outside ACME mode the units are removed.
+- name: ACME certificate renewal (lego)
+  vars:
+    _acme_units: [ pc-acme.service, pc-acme.timer, pc-acme-install.service, pc-acme-install.path, pc-acme-install.timer ]
+    _acme_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}"
+    _acme_issuer_content: |
+      server={{ tls_acme_server }}
+      profile={{ _pc_acme_profile }}
+      name={{ tls_acme_name | trim }}
+      ca={{ (lookup('file', tls_acme_ca_file) | hash('sha256')) if tls_acme_ca_file | default('') | length > 0 else '' }}
+  block:
+  - name: Stop and remove the ACME units outside ACME mode
+    when: _pc_tls_mode != 'acme'
+    block:
+    # Triggers first, so nothing starts a run, then any run in progress: lego still running
+    # would keep pc-acme from being removed below.
+    - name: Stop the ACME units
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: "{{ false if item.endswith(('.timer', '.path')) else omit }}"
+      loop: [ pc-acme.timer, pc-acme-install.timer, pc-acme-install.path, pc-acme.service, pc-acme-install.service ]
+      failed_when: false
+
+    - name: Remove the ACME unit files
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}"
+        state: absent
+      loop: "{{ _acme_units }}"
+      register: _acme_removed
+
+    - name: Reload systemd without them
+      when: _acme_removed.changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    # The account key and the certificate key go with the rest.
+    - name: Remove lego, its state, scripts and config
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: [ /var/lib/pc-acme, /etc/pc-acme, /usr/local/lib/pc-acme, /usr/local/bin/lego ]
+
+    - name: Remove the pc-acme user
+      ansible.builtin.user:
+        name: pc-acme
+        state: absent
+
+  - name: Set up lego and its units
+    when: _pc_tls_mode == 'acme'
+    block:
+    - name: Create the pc-acme system user
+      ansible.builtin.user:
+        name: pc-acme
+        system: true
+        shell: /usr/sbin/nologin
+        home: /var/lib/pc-acme
+        create_home: false
+
+    - name: Read the installed lego version
+      ansible.builtin.command: /usr/local/bin/lego --version
+      register: _lego_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Check mode downloads nothing, so there would be nothing to unpack.
+    - name: Install the pinned lego, checksum-verified
+      when:
+      - not ansible_check_mode
+      - (lego_version | regex_replace('^v', '')) not in (_lego_installed.stdout | default(''))
+      block:
+      - name: Download the lego release
+        ansible.builtin.get_url:
+          url: "https://github.com/go-acme/lego/releases/download/{{ lego_version }}/lego_{{ lego_version }}_linux_{{ _acme_arch }}.tar.gz"
+          dest: /root/pc-lego.tar.gz
+          checksum: "sha256:{{ lego_sha256[_acme_arch] }}"
+          mode: "0600"
+          force: true
+
+      - name: Unpack the lego binary
+        ansible.builtin.unarchive:
+          src: /root/pc-lego.tar.gz
+          dest: /usr/local/bin
+          remote_src: true
+          include: [ lego ]
+          owner: root
+          group: root
+          mode: "0755"
+
+      - name: Remove the download
+        ansible.builtin.file:
+          path: /root/pc-lego.tar.gz
+          state: absent
+
+    - name: Create the lego scripts and config dirs
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: [ /usr/local/lib/pc-acme, /etc/pc-acme ]
+
+    - name: Trust the CA of tls_acme_server (tests against Pebble)
+      ansible.builtin.copy:
+        src: "{{ tls_acme_ca_file }}"
+        dest: /etc/pc-acme/ca.pem
+        owner: root
+        group: root
+        mode: "0644"
+      when: tls_acme_ca_file | default('') | length > 0
+
+    - name: Remove a CA no longer configured
+      ansible.builtin.file:
+        path: /etc/pc-acme/ca.pem
+        state: absent
+      when: tls_acme_ca_file | default('') | length == 0
+
+    # lego runs it as pc-acme, without a shell, after a certificate is created or renewed.
+    - name: Write lego's deploy hook (stages the new pair)
+      ansible.builtin.copy:
+        dest: /usr/local/lib/pc-acme/stage
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Rendered by Ansible (private-channel-deploy/tasks/tls_acme.yml). lego's deploy hook,
+          # run as pc-acme: stage the new pair for pc-acme-install, key before certificate, each
+          # by rename, then the stamp that pc-acme-install.path watches.
+          set -eu
+          umask 077
+          staged=/var/lib/pc-acme/staged
+          mkdir -p "$staged"
+          cp "$LEGO_HOOK_CERT_KEY_PATH" "$staged/.tls.key" && mv -f "$staged/.tls.key" "$staged/tls.key"
+          cp "$LEGO_HOOK_CERT_PATH" "$staged/.tls.crt" && mv -f "$staged/.tls.crt" "$staged/tls.crt"
+          date +%s >"$staged/stamp"
+
+    - name: Write the install script (puts the staged pair where gateway and auth read it)
+      ansible.builtin.copy:
+        dest: /usr/local/lib/pc-acme/install
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Rendered by Ansible (private-channel-deploy/tasks/tls_acme.yml). Runs as root from
+          # pc-acme-install.service; gateway and auth re-read the pair, so nothing restarts.
+          set -eu
+          umask 077
+          staged=/var/lib/pc-acme/staged
+          # pc-acme owns the staged files, so they are read as pc-acme: a link it planted
+          # resolves with its own rights and never reaches a file only root can read.
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          for name in tls.key tls.crt; do
+            if ! runuser -u pc-acme -- cat "$staged/$name" >"$tmp/$name" 2>/dev/null || [ ! -s "$tmp/$name" ]; then
+              echo "pc-acme-install: no pair staged yet"
+              exit 0
+            fi
+          done
+          {% if _acme_target == 'k3s' %}
+          ns={{ k3s_namespace }}
+          # Before k3s or its namespace exists (bootstrap), the deploy installs the pair later.
+          # An unreachable API fails the run instead, and pc-acme-install.timer retries it hourly.
+          if ! command -v k3s >/dev/null 2>&1; then
+            echo "pc-acme-install: k3s is not installed yet; the deploy installs the pair"
+            exit 0
+          fi
+          if ! k3s kubectl get --raw=/readyz >/dev/null 2>&1; then
+            echo "pc-acme-install: the k3s API is unreachable; retrying on the next timer run" >&2
+            exit 1
+          fi
+          if ! k3s kubectl get namespace "$ns" >/dev/null 2>&1; then
+            echo "pc-acme-install: namespace $ns does not exist yet; the deploy installs the pair"
+            exit 0
+          fi
+          k3s kubectl -n "$ns" create secret tls pc-tls --cert="$tmp/tls.crt" --key="$tmp/tls.key" \
+            --dry-run=client -o yaml | k3s kubectl apply -f -
+          {% else %}
+          live={{ _pc_tls_dir }}/live
+          install -d -o root -g root -m 0700 {{ _pc_tls_dir }}
+          install -d -o root -g root -m 0755 "$live"
+          # Key before certificate, each by rename, so a reader never sees a half-written file.
+          for name in tls.key tls.crt; do
+            install -o root -g root -m 0444 "$tmp/$name" "$live/.$name"
+            mv -f "$live/.$name" "$live/$name"
+          done
+          {% endif %}
+          echo "pc-acme-install: installed the staged pair"
+
+    - name: Write the ACME units
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+      - name: pc-acme.service
+        content: |
+          # Rendered by Ansible (private-channel-deploy/tasks/tls_acme.yml).
+          [Unit]
+          Description=Get or renew the gateway and auth TLS certificate (lego, HTTP-01 on port 80)
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          TimeoutStartSec=30min
+          User=pc-acme
+          Group=pc-acme
+          StateDirectory=pc-acme
+          StateDirectoryMode=0700
+          {% if tls_acme_ca_file | default('') | length > 0 %}
+          Environment=LEGO_CA_CERTIFICATES=/etc/pc-acme/ca.pem
+          {% endif %}
+          # Present only for a one-off forced run (the deploy, or e2e): PC_ACME_FLAGS="--renew-force --no-random-sleep".
+          EnvironmentFile=-/etc/pc-acme/once.env
+          ExecStart=/usr/local/bin/lego run --accept-tos --server {{ tls_acme_server }} --path /var/lib/pc-acme --domains {{ tls_acme_name | trim }} --key-type EC256 --http --http.address :80{{ ' --profile ' ~ _pc_acme_profile if _pc_acme_profile else '' }}{{ ' --email ' ~ tls_acme_email if tls_acme_email | default('') else '' }} --deploy-hook /usr/local/lib/pc-acme/stage $PC_ACME_FLAGS
+          # Port 80 and its own state directory only: no root, no kubeconfig, no app secrets.
+          AmbientCapabilities=CAP_NET_BIND_SERVICE
+          CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+          PrivateDevices=true
+          ProtectKernelTunables=true
+          ProtectKernelModules=true
+          ProtectKernelLogs=true
+          ProtectControlGroups=true
+          ProtectClock=true
+          ProtectHostname=true
+          RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+          RestrictNamespaces=true
+          RestrictRealtime=true
+          RestrictSUIDSGID=true
+          LockPersonality=true
+          MemoryDenyWriteExecute=true
+          SystemCallArchitectures=native
+          UMask=0077
+      - name: pc-acme.timer
+        content: |
+          # Rendered by Ansible (private-channel-deploy/tasks/tls_acme.yml).
+          [Unit]
+          Description=Renew the gateway and auth TLS certificate when due
+
+          [Timer]
+          OnCalendar=*-*-* 00,12:00:00
+          RandomizedDelaySec=1h
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      - name: pc-acme-install.service
+        content: |
+          # Rendered by Ansible (private-channel-deploy/tasks/tls_acme.yml).
+          [Unit]
+          Description=Install the TLS pair lego staged for gateway and auth
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/lib/pc-acme/install
+      - name: pc-acme-install.path
+        content: |
+          # Rendered by Ansible (private-channel-deploy/tasks/tls_acme.yml).
+          [Unit]
+          Description=Install each TLS pair lego stages
+
+          [Path]
+          PathChanged=/var/lib/pc-acme/staged/stamp
+
+          [Install]
+          WantedBy=multi-user.target
+      # The path unit fires once per staged pair; this retries an install that failed (k3s API
+      # down). Installing an unchanged pair changes nothing.
+      - name: pc-acme-install.timer
+        content: |
+          # Rendered by Ansible (private-channel-deploy/tasks/tls_acme.yml).
+          [Unit]
+          Description=Retry installing the TLS pair lego staged
+
+          [Timer]
+          OnCalendar=hourly
+          RandomizedDelaySec=5min
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      register: _acme_units_written
+
+    # What the certificate must come from. lego renews only when one is due, so a change here
+    # (say, staging to production) forces a new one below rather than keeping the old. Only
+    # compared here; recorded once a certificate came from it, so a failed run retries.
+    - name: Compare the certificate's issuer, profile and name with the recorded ones
+      ansible.builtin.copy:
+        dest: /etc/pc-acme/issuer
+        content: "{{ _acme_issuer_content }}"
+        owner: root
+        group: root
+        mode: "0644"
+      check_mode: true
+      register: _acme_issuer
+
+    # Check mode writes no units, so there is nothing to start.
+    - name: Start lego and install its certificate
+      when: not ansible_check_mode
+      block:
+      - name: Load the ACME units
+        when: _acme_units_written.changed
+        ansible.builtin.systemd:
+          daemon_reload: true
+
+      - name: Enable the renewal timer and the install triggers
+        ansible.builtin.systemd:
+          name: "{{ item }}"
+          enabled: true
+          state: started
+        loop: [ pc-acme.timer, pc-acme-install.path, pc-acme-install.timer ]
+
+      - name: Check for a staged pair
+        ansible.builtin.stat:
+          path: /var/lib/pc-acme/staged/tls.crt
+        register: _acme_staged
+
+      # lego contacts the CA only when a certificate is missing or due. A failure here means the
+      # check on port 80 did not reach this host: open it to the internet (see the README).
+      - name: Get the first certificate
+        when: not _acme_staged.stat.exists
+        ansible.builtin.systemd:
+          name: pc-acme.service
+          state: started
+
+      - name: Get a new certificate after the issuer, profile or name changed
+        when: _acme_staged.stat.exists and _acme_issuer.changed
+        block:
+        - name: Ask the next run to renew now
+          ansible.builtin.copy:
+            dest: /etc/pc-acme/once.env
+            owner: root
+            group: root
+            mode: "0644"
+            content: "PC_ACME_FLAGS=--renew-force --no-random-sleep\n"
+
+        - name: Renew now
+          ansible.builtin.systemd:
+            name: pc-acme.service
+            state: started
+        always:
+        - name: Go back to renewing when due
+          ansible.builtin.file:
+            path: /etc/pc-acme/once.env
+            state: absent
+
+      # On k3s, tasks/k3s/secrets.yml installs it once the namespace exists: this runs before
+      # k3s is installed.
+      - name: Install the staged pair now
+        when: _acme_target == 'compose'
+        ansible.builtin.systemd:
+          name: pc-acme-install.service
+          state: started
+
+      - name: Record the issuer, profile and name the certificate came from
+        ansible.builtin.copy:
+          dest: /etc/pc-acme/issuer
+          content: "{{ _acme_issuer_content }}"
+          owner: root
+          group: root
+          mode: "0644"
