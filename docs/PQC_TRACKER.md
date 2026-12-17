@@ -19,7 +19,7 @@ started, because the signature scheme is not final.
 | Watch | State (2026-12-16) | What we do when it lands | Next check |
 |---|---|---|---|
 | **Key registry**: an existing address registers backup post-quantum keys | [v1 spec and demo program](https://github.com/solana-program/pq-key-registry) published. Not audited, no program ID | Register every mainnet key early: after a break, an attacker could register their own keys for an unregistered wallet (see [Remote signer keys](#remote-signer-keys)) | 2027-01-15 |
-| **Typed signers**, [SIMD-0759](https://github.com/solana-foundation/solana-improvement-documents/pull/759): a new v2 transaction, up to 8,192 B, signed with ML-DSA-44 from a new address | Open proposal | Add v2 to the operator and the channel, then move each role to a new address ([key_rotation.md](runbooks/key_rotation.md)) | 2027-01-15 |
+| **Typed signers**, [SIMD-0759](https://github.com/solana-foundation/solana-improvement-documents/pull/759): a new v2 transaction, up to 8,192 B, signed with ML-DSA-44 from a new address | Open proposal | **Before it activates on mainnet:** make the indexer read v2. RPC polling and backfill accept version 1 at most, so one v2 transaction from anyone fails the whole block and the indexer stops at that slot. Check the Yellowstone path too. **Then:** add v2 to the operator and the channel, and move each role to a new address ([key_rotation.md](runbooks/key_rotation.md)) | 2027-01-15 |
 | **v1 size limit**, [SIMD-0742](https://github.com/solana-foundation/solana-improvement-documents/pull/742): v1 transactions grow from 4,096 B to 8,192 B | Merged, not active | Raise our v1 limits | 2027-01-15 |
 | **Transaction ID**, [discussion #763](https://github.com/solana-foundation/solana-improvement-documents/discussions/763): a hash of the message replaces the first signature | Under discussion. May apply to every transaction, even with Ed25519 | Stop using the first signature as the ID in the operator, indexer and channel RPC | 2027-01-15 |
 | **Confidential transfers** | No official plan; [token-2022#1691](https://github.com/solana-program/token-2022/issues/1691) has a community prototype. [Not for production right now](runbooks/confidential_transfers.md) | Decide whether to keep or deprecate the feature | 2027-03-31 |
@@ -33,7 +33,8 @@ started, because the signature scheme is not final.
      the key and a proof. Index the roots from mainnet, and fetch a missing one once.
    - Code: `core/src/stages/sigverify.rs`, and wallet linking in `auth/src/routes/verify_wallet.rs`.
 2. **Operator transactions.** Most still use the legacy format (1,232 B), and one ML-DSA-44 signature
-   is 2,420 B. Move them to v1 or v2, public releases first.
+   is 2,420 B. Move them to v2, public releases first. v1 has more room, but it accepts only Ed25519
+   signatures.
 3. **One-signer releases.** Two ML-DSA-44 signers leave too little room, so the operator pays the fee
    and its account must hold SOL.
 4. **Storage forecast.** We store each transaction in full, about 520 B today. An ML-DSA-44 signature
