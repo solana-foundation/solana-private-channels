@@ -56,8 +56,10 @@ the resync will fail the same way.
 
 1. Do not retry the resync. The inputs are on-chain and will not change.
 2. Inspect the channel transaction:
-   `solana confirm -v <channel_signature> --url <private-channel-rpc-url>`.
-   Note the `MintTo` mint, destination and amount.
+   ```bash
+   curl -s <private-channel-rpc-url> -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["<channel_signature>",{"encoding":"jsonParsed","commitment":"finalized","maxSupportedTransactionVersion":1}]}' | jq '.result'
+   ```
+   Note the `mintTo` instruction's `mint`, `account` and `amount`.
 3. Find the live row by its source transaction:
    ```sql
    SELECT id, transaction_type, status, recipient, initiator, mint, amount,

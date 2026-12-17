@@ -219,9 +219,9 @@ swap with no schema or program change, so rolling back is an image swap too.
 - Anything outside the stack that reads the operator's transactions (monitoring, block
   explorers, scripts) must ask for `maxSupportedTransactionVersion: 1`, or its
   `getTransaction` and `getBlock` fail with -32015.
-- The `solana` CLI used with the runbooks must read v1 transactions. One that cannot shows
-  `solana confirm -v` with the status but no transaction details; read those with
-  `getTransaction` and `"maxSupportedTransactionVersion": 1`.
+- The runbooks read a transaction's contents with `getTransaction` and
+  `"maxSupportedTransactionVersion": 1`, since `solana confirm -v` may not show a v1
+  transaction; they use `solana confirm` only for its status.
 - Transfer-hook withdrawals parked `hook_unresolvable` whose reason says
   `the release is N bytes > 1232` fit now: re-arm them, as in
   [withdrawal_manual_review.md](docs/runbooks/withdrawal_manual_review.md).

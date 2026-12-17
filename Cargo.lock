@@ -6394,7 +6394,6 @@ dependencies = [
  "solana-address 2.6.1",
  "solana-client",
  "solana-commitment-config",
- "solana-compute-budget-interface",
  "solana-keychain",
  "solana-rpc",
  "solana-rpc-client",
