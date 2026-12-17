@@ -1,5 +1,17 @@
 # Runbook - Confidential transfers
 
+> **Not for production right now.** Do not configure a mint for confidential transfers on mainnet.
+>
+> - **Amounts may not stay hidden.** They are encrypted with ElGamal, which a large quantum
+>   computer could break. Amounts already on chain would become readable.
+> - **It cannot be undone.** A configured mint has no switch back; `block_mint` stops its public
+>   deposits too.
+> - **The way out depends on Solana.** Moving funds back to public needs the ZK ElGamal proof
+>   program, which Solana disabled in June 2025 and could disable again. A `ConfidentialMintBurn`
+>   mint has no public balance to move to.
+>
+> [PQC_TRACKER.md](../PQC_TRACKER.md#waiting-on-solana) says what we are waiting for.
+
 Covers the escrow instance's confidential keys, every park label a confidential
 withdrawal can end in, and every confidential alert. Reconciliation outcomes
 (mismatch, lagging, held) are in

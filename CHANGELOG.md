@@ -16,6 +16,9 @@
 - Accept-classic switches, off by default, for a peer without the hybrid: `tls_inbound_accept_classic`, `tls_outgoing_rustls_accept_classic`, `tls_outgoing_openssl_accept_classic`. New [docs/PQC_TRACKER.md](docs/PQC_TRACKER.md) lists what is still classic and when to look again. `scripts/e2e/deploy-secrets-e2e.sh` runs Vault 1.21 (1.17 is classic-only)
 - Blackbox exporter v0.29.1 (from v0.25.0): its Go 1.26 TLS client offers X25519MLKEM768, so it can probe the hybrid-only gateway
 
+### Docs
+- Confidential transfers are marked not for production right now: amounts may become readable after a quantum break, and a configured mint cannot be turned back. See [confidential_transfers.md](docs/runbooks/confidential_transfers.md)
+
 ### Upgrade notes
 - Post-quantum SSH: clients without a hybrid key exchange lose SSH access to deployed hosts. See [UPGRADING.md](UPGRADING.md#post-quantum-ssh)
 - A custom `PG_IMAGE` for `scripts/k3s-truncate.sh` must be Debian 13 based: the `admin` CLI it runs is now built against Debian 13's glibc and OpenSSL

@@ -152,7 +152,7 @@ sequenceDiagram
         Bank->>BobWallet: 5d. Distribute $1,000 TD
         Note right of BobWallet: No direct link<br/>to channel account
 
-    else Confidential Transfer (Token-2022)
+    else Confidential Transfer (Token-2022, not for production yet)
         Bank->>Mainnet: 5a. Initiate Confidential Transfer
         Note over Mainnet: Amount encrypted<br/>with ZK proof
         Mainnet->>BobWallet: 5b. Encrypted $1,000 TD

@@ -185,7 +185,7 @@ The runbooks call this out at every relevant site.
   database records a completed or failed withdrawal or an observed release.
   Log-discovered, not paged; fails closed before deleting anything, so the
   database is intact. The supported path is a fresh instance, not a resync.
-- [`confidential_transfers.md`](confidential_transfers.md) - the escrow instance's
+- [`confidential_transfers.md`](confidential_transfers.md) - not for production right now; the escrow instance's
   confidential keys and setup ceremony, one entry per confidential park label
   (re-arm, release publicly, or remint) and per confidential alert: poisoned mint,
   custody mismatch and lagging, hold age, AES repair deferred, pending credit counter,

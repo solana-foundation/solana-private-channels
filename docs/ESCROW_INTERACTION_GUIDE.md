@@ -401,6 +401,8 @@ Check out the [Architecture Overview](./ARCHITECTURE.md) for more details on how
 
 ## Confidential deposits
 
+> **Not for production right now.** See [why](runbooks/confidential_transfers.md) before using confidential transfers.
+
 On a Token-2022 mint with confidential transfers, a deposit can hide its amount on Solana. The channel still mints it publicly, net of any transfer fee.
 
 **Admin setup, once.** Generate the instance keys (`confidential_keygen`), back them up and verify every copy (`confidential_verify`), set them as `ESCROW_CONFIDENTIAL_KEYS` and the printed pubkey as `ESCROW_CONFIDENTIAL_PUBKEY` for `indexer-solana` and both operators and restart them, then per mint: `BlockMint` its deposits, run `ConfigureConfidentialAccount` (`configure_confidential`), confirm the indexer logged the instance's ElGamal key for the mint, on the first mint verify every copy against the chain, and `AllowMint` again. The keys can never be rotated once an account is configured, and losing them strands the confidential balance. Details: [confidential_transfers.md](runbooks/confidential_transfers.md#setup-ceremony).
