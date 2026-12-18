@@ -490,13 +490,23 @@ impl RpcClientWithRetry {
     /// For operations that can duplicate side effects (for example mint sends), use
     /// `RetryPolicy::None` at send time and add an external idempotency check before resubmission.
     /// Only use retry for operations that are safe to execute multiple times.
+    ///
+    /// Preflight runs at the client's commitment. The encoding is base64 explicitly, since
+    /// a v1 transaction can pass the 1,232 bytes a base58 submission is held to.
     pub async fn send_transaction(
         &self,
-        transaction: &solana_sdk::transaction::Transaction,
+        transaction: &solana_sdk::transaction::VersionedTransaction,
         retry_policy: RetryPolicy,
     ) -> Result<solana_sdk::signature::Signature, Box<client_error::Error>> {
+        let config = solana_rpc_client_api::config::RpcSendTransactionConfig {
+            encoding: Some(solana_transaction_status::UiTransactionEncoding::Base64),
+            preflight_commitment: Some(self.rpc_client.commitment().commitment),
+            ..Default::default()
+        };
         self.with_retry("send_transaction", retry_policy, || async {
-            self.rpc_client.send_transaction(transaction).await
+            self.rpc_client
+                .send_transaction_with_config(transaction, config)
+                .await
         })
         .await
     }

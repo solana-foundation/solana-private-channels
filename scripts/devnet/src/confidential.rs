@@ -1,6 +1,7 @@
 //! Shared pieces of the confidential devnet tools: key files, account checks and the
 //! channel's confidential withdraw instruction.
 
+use crate::v1::send_v1;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use private_channel_confidential::Keys;
 use private_channel_escrow_program_client::{
@@ -13,11 +14,9 @@ use private_channel_withdraw_program_client::instructions::{
 use solana_client::rpc_client::RpcClient;
 use solana_sdk::{
     instruction::Instruction,
-    message::{v1, VersionedMessage},
     pubkey::Pubkey,
     signature::{Keypair, Signature},
     signer::Signer,
-    transaction::{Transaction, VersionedTransaction},
 };
 use solana_zk_elgamal_proof_interface::instruction::ProofInstruction;
 use solana_zk_sdk::encryption::{
@@ -310,37 +309,6 @@ pub fn confidential_withdraw_instruction(
     )
 }
 
-/// Sign and send a v1 transaction, so inline proofs fit in 4,096 bytes.
-pub fn send_v1(
-    client: &RpcClient,
-    payer: &Keypair,
-    instructions: &[Instruction],
-    signers: &[&Keypair],
-) -> Result<Signature> {
-    // Token-2022 alone loads about 1.3 MB; v1 reads a missing limit as zero.
-    let config = v1::TransactionConfig::empty()
-        .with_compute_unit_limit(1_400_000)
-        .with_loaded_accounts_data_size_limit(4_000_000);
-    let message = v1::Message::try_compile_with_config(
-        &payer.pubkey(),
-        instructions,
-        client.get_latest_blockhash()?,
-        config,
-    )?;
-    let mut all: Vec<&Keypair> = vec![payer];
-    all.extend(signers.iter().filter(|s| s.pubkey() != payer.pubkey()));
-    let transaction = VersionedTransaction::try_new(VersionedMessage::V1(message), &all)?;
-    let size = transaction.message.serialize().len() + 64 * transaction.signatures.len();
-    if size > v1::MAX_TRANSACTION_SIZE {
-        return Err(format!(
-            "transaction is {size} bytes, over {}",
-            v1::MAX_TRANSACTION_SIZE
-        )
-        .into());
-    }
-    Ok(client.send_and_confirm_transaction(&transaction)?)
-}
-
 /// Whether `configure_escrow` sent a transaction or found the account already configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Configured {
@@ -414,15 +382,12 @@ pub fn configure_escrow(
     let proof = ProofInstruction::VerifyPubkeyValidity
         .encode_verify_proof(None, &build_pubkey_validity_proof_data(&keys.elgamal)?);
 
-    let transaction = Transaction::new_signed_with_payer(
+    Ok(Configured::Sent(send_v1(
+        client,
+        admin,
         &[configure, proof],
-        Some(&admin.pubkey()),
-        &[admin],
-        client.get_latest_blockhash()?,
-    );
-    Ok(Configured::Sent(
-        client.send_and_confirm_transaction(&transaction)?,
-    ))
+        &[],
+    )?))
 }
 
 /// The escrow PDAs the confidential instructions take.

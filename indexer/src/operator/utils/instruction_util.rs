@@ -204,13 +204,12 @@ impl TransactionBuilder {
         }
     }
 
-    /// Get optional compute budget for this transaction type (in compute units)
-    /// Returns None if default compute budget (200k CU) is sufficient
-    pub fn compute_budget(&self) -> Option<u32> {
+    /// The compute-unit limit the v1 message carries for this transaction type.
+    pub fn compute_budget(&self) -> u32 {
         match self {
             Self::ReleaseFunds(_) => DEFAULT_CU_RELEASE_FUNDS,
             Self::ConfidentialReleaseFunds(_) => {
-                Some(crate::operator::confidential_constants::CU_CONFIDENTIAL_RELEASE)
+                crate::operator::confidential_constants::CU_CONFIDENTIAL_RELEASE
             }
             Self::InitializeMint(_) | Self::Mint(_) | Self::RotateBitmap(_) => DEFAULT_CU_MINT,
         }

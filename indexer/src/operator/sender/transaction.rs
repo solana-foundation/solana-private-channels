@@ -20,6 +20,7 @@ use crate::operator::utils::transaction_util::{
 };
 use crate::operator::{
     sign_and_send_transaction, ExtraErrorCheckPolicy, RetryPolicy, RpcClientWithRetry,
+    DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
 };
 use crate::storage::common::models::TransactionStatus;
 use crate::storage::common::storage::{RequeueOutcome, Storage};
@@ -657,11 +658,17 @@ pub(super) async fn send_and_confirm(
     // Build and sign before broadcasting so the signature can be persisted write-ahead.
     let (transaction, signature, last_valid_block_height, blockhash_slot) = match build_and_sign(
         &state.rpc_client,
-        instruction.clone(),
+        &instruction,
+        DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
     )
     .await
     {
-        Ok(signed) => signed,
+        Ok(signed) => (
+            signed.transaction,
+            signed.signature,
+            signed.last_valid_block_height,
+            signed.blockhash_slot,
+        ),
         Err(e) => {
             metrics::OPERATOR_RPC_SEND_DURATION
                 .with_label_values(&[pt, "error"])
@@ -2149,11 +2156,17 @@ pub(super) async fn fire_and_store_task(
 
     let (transaction, signature, last_valid_block_height, blockhash_slot) = match build_and_sign(
         &rpc_client,
-        instruction.clone(),
+        &instruction,
+        DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
     )
     .await
     {
-        Ok(signed) => signed,
+        Ok(signed) => (
+            signed.transaction,
+            signed.signature,
+            signed.last_valid_block_height,
+            signed.blockhash_slot,
+        ),
         Err(e) => {
             drop(permit);
             metrics::OPERATOR_RPC_SEND_DURATION
@@ -2783,11 +2796,12 @@ mod tests {
     use super::*;
     use crate::config::ProgramType;
     use crate::operator::sender::test_support::{
-        black_hole_rpc, dummy_instruction, ensure_test_signer, mock_bitmap_account,
-        mock_bitmap_account_counted, mock_bitmap_read_failure, mock_finalized_anchor,
-        mock_initialized_mint, mock_with_processing_row, push_processing_deposit_row,
-        push_processing_row, push_withdrawal_with_nonce, requeue_attempts, row_status,
-        row_updated_at, sender_state as make_sender_state_with_server, sender_state_with_storage,
+        black_hole_rpc, dummy_instruction, echo_sent_signature, ensure_test_signer,
+        mock_bitmap_account, mock_bitmap_account_counted, mock_bitmap_read_failure,
+        mock_finalized_anchor, mock_initialized_mint, mock_with_processing_row,
+        push_processing_deposit_row, push_processing_row, push_withdrawal_with_nonce,
+        requeue_attempts, row_status, row_updated_at,
+        sender_state as make_sender_state_with_server, sender_state_with_storage, sent_signature,
     };
     use crate::operator::utils::instruction_util::MintToBuilder;
     use crate::operator::utils::instruction_util::{SourceEventId, WithdrawalRemintInfo};
@@ -3948,21 +3962,7 @@ mod tests {
     async fn release_persists_signature_before_send() {
         let mut server = mockito::Server::new_async().await;
         let _hash = mock_blockhash(&mut server);
-        let _send = server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
-                "method": "sendTransaction"
-            })))
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": Signature::default().to_string()
-                })
-                .to_string(),
-            )
-            .create();
+        let (_send, sent) = mock_send_captured(&mut server);
         // Confirmation polls return null (Retry), but the persist already happened.
         let _status = mock_get_signature_statuses_null(&mut server);
 
@@ -3987,8 +3987,8 @@ mod tests {
         let stored = mock.get_release_signatures(10).await.unwrap();
         assert_eq!(stored.len(), 1, "exactly one release signature persisted");
         assert_eq!(
-            stored[0].signature,
-            Signature::default().to_string(),
+            Some(stored[0].signature.clone()),
+            sent.lock().unwrap().map(|signature| signature.to_string()),
             "persisted signature must be the signed transaction's signature"
         );
         assert_eq!(
@@ -4083,15 +4083,29 @@ mod tests {
                 "method": "sendTransaction"
             })))
             .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": Signature::default().to_string()
-                })
-                .to_string(),
-            )
+            .with_body_from_request(echo_sent_signature)
             .create()
+    }
+
+    /// `mock_send_ok` that also keeps the signature it echoed.
+    fn mock_send_captured(
+        server: &mut mockito::ServerGuard,
+    ) -> (mockito::Mock, Arc<std::sync::Mutex<Option<Signature>>>) {
+        let sent = Arc::new(std::sync::Mutex::new(None));
+        let seen = sent.clone();
+        let mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "method": "sendTransaction"
+            })))
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                *seen.lock().unwrap() = Some(sent_signature(request));
+                echo_sent_signature(request)
+            })
+            .expect(1)
+            .create();
+        (mock, sent)
     }
 
     /// How a release's claim is taken away before it broadcasts.
@@ -4205,19 +4219,13 @@ mod tests {
                 "method": "sendTransaction"
             })))
             .with_status(200)
-            .with_body_from_request(move |_| {
+            .with_body_from_request(move |request| {
                 *halting.reconciliation_halt.lock().unwrap() = Some(HaltInfo {
                     reason: "test halt".to_string(),
                     halted_at: Utc::now(),
                     insolvency: true,
                 });
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": Signature::default().to_string()
-                })
-                .to_string()
-                .into_bytes()
+                echo_sent_signature(request)
             })
             .expect(1)
             .create();
@@ -6654,8 +6662,6 @@ mod tests {
     async fn fire_and_store_success_pushes_to_in_flight() {
         let mut server = mockito::Server::new_async().await;
 
-        let expected_sig = Signature::default().to_string();
-
         let _m_hash = server
             .mock("POST", "/")
             .match_body(mockito::Matcher::PartialJson(serde_json::json!({
@@ -6678,21 +6684,7 @@ mod tests {
             )
             .create();
 
-        let _m_send = server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
-                "method": "sendTransaction"
-            })))
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": expected_sig
-                })
-                .to_string(),
-            )
-            .create();
+        let (_m_send, sent) = mock_send_captured(&mut server);
 
         let mut state = {
             SenderState {
@@ -6737,7 +6729,7 @@ mod tests {
         assert_eq!(state.in_flight.len(), 1);
         let guard = state.in_flight.entries.lock().unwrap();
         let entry = &guard[0];
-        assert_eq!(entry.signature.to_string(), expected_sig);
+        assert_eq!(Some(entry.signature), *sent.lock().unwrap());
         assert_eq!(entry.ctx.transaction_id, Some(42));
         assert_eq!(entry.poll_attempts, 0);
     }
@@ -7904,22 +7896,7 @@ mod tests {
     async fn mint_persists_signature_before_send() {
         let mut server = mockito::Server::new_async().await;
         let _hash = mock_blockhash(&mut server);
-        let send = server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
-                "method": "sendTransaction"
-            })))
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": Signature::default().to_string()
-                })
-                .to_string(),
-            )
-            .expect(1)
-            .create();
+        let (send, sent) = mock_send_captured(&mut server);
 
         let (state, lease) = mint_state_with_lease(&server.url(), 77);
         let permit = state.semaphore.clone().try_acquire_owned().unwrap();
@@ -7951,8 +7928,8 @@ mod tests {
         let stored = mock.get_release_signatures(77).await.unwrap();
         assert_eq!(stored.len(), 1, "exactly one mint signature persisted");
         assert_eq!(
-            stored[0].signature,
-            Signature::default().to_string(),
+            Some(stored[0].signature.clone()),
+            sent.lock().unwrap().map(|signature| signature.to_string()),
             "persisted signature must be the broadcast signature"
         );
         assert_eq!(
@@ -8352,21 +8329,7 @@ mod tests {
     async fn initialize_mint_does_not_persist() {
         let mut server = mockito::Server::new_async().await;
         let _hash = mock_blockhash(&mut server);
-        let _send = server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
-                "method": "sendTransaction"
-            })))
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": Signature::default().to_string()
-                })
-                .to_string(),
-            )
-            .create();
+        let _send = mock_send_ok(&mut server);
 
         let state = make_sender_state_with_server(&server.url());
         let permit = state.semaphore.clone().try_acquire_owned().unwrap();
@@ -9095,14 +9058,9 @@ mod tests {
                 r#""method"\s*:\s*"sendTransaction""#.into(),
             ))
             .with_status(200)
-            .with_body_from_request(move |_| {
+            .with_body_from_request(move |request| {
                 sends.fetch_add(1, Ordering::SeqCst);
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1,
-                    "result": Signature::default().to_string()
-                })
-                .to_string()
-                .into_bytes()
+                echo_sent_signature(request)
             })
             .expect_at_least(1)
             .create()

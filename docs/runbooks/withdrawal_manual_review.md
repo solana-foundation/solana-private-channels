@@ -108,6 +108,7 @@ have prefixes.
 | `(freshness)` or `freshness unproven` | J - RPC behind the slot the gate proved (use this, not I) | no | processor requeue cap |
 | `transfer-hook validation account invalid for mint` | A.non-halting | no | hook resolution |
 | `transfer-hook accounts exceed the per-transfer cap` | A.non-halting | no | hook resolution |
+| `does not compile with its transfer-hook accounts` | A.non-halting | no | hook resolution |
 | `escrow ATA frozen for mint:` | A.non-halting | no | pre-flight |
 | `refuses non-confidential credits` | A.non-halting | no | pre-flight |
 | `withdrawals blocked for mint:` | A.non-halting | no | allowlist gate |
@@ -333,13 +334,17 @@ Before re-arming or refunding out of band, check the burn as in [Path L](#path-l
      too, treat it as the first case. [Escalate](_escalation.md) (Tier 2).
    - `transfer-hook accounts exceed the per-transfer cap` - the mint's
      `ExtraAccountMetaList` resolves to more accounts than a release can carry.
-     The message gives the count and the program's cap, or the release's size
-     and the packet's. The escrow still holds the funds and the row is intact,
-     but the release cannot be sent until the hook authority shortens the list,
-     so contact the mint issuer. Its deposits fail client-side too, and most of
-     its withdrawals park here (one to the withdrawer's own wallet may fit). A
-     versioned transaction with a lookup table would raise the limit toward 32.
+     The message gives the count and the program's cap of 32, or why the release
+     does not fit one v1 transaction. The escrow still holds the funds and the row
+     is intact, but the release cannot be sent until the hook authority shortens
+     the list, so contact the mint issuer. Its deposits fail client-side too.
      [Escalate](_escalation.md) (Tier 2).
+     Rows parked before releases moved to v1 say `the release is N bytes > 1232`.
+     Those fit now (up to the 32 cap): re-arm them.
+   - `does not compile with its transfer-hook accounts` - the release could not be
+     built as a v1 transaction with the mint's hook accounts. No mint within the
+     program's 32-account cap causes this, so it is an operator bug: leave the row
+     parked and [escalate](_escalation.md) (Tier 2).
    - `no longer matches its reviewed profile:` - the mint is missing an extension
      the `AllowedMint` account pinned at allow time, which is what a close and
      recreate at the same address looks like. The escrow still holds the funds and

@@ -1,12 +1,12 @@
 //! Minimal helpers for generate_transactions_test
 
+use private_channel_core::client::signed_v1;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_commitment_config::CommitmentConfig;
 use solana_sdk::{
     instruction::Instruction,
     pubkey::Pubkey,
     signature::{Keypair, Signature, Signer},
-    transaction::Transaction,
 };
 use spl_associated_token_account::get_associated_token_address_with_program_id;
 use spl_token::ID as TOKEN_PROGRAM_ID;
@@ -44,8 +44,7 @@ pub async fn send_and_confirm_instructions(
     _label: &str,
 ) -> Result<Signature, Box<dyn std::error::Error>> {
     let blockhash = client.get_latest_blockhash().await?;
-    let transaction =
-        Transaction::new_signed_with_payer(instructions, Some(&payer.pubkey()), signers, blockhash);
+    let transaction = signed_v1(instructions, &payer.pubkey(), signers, blockhash);
 
     let signature = client
         .send_and_confirm_transaction_with_spinner(&transaction)

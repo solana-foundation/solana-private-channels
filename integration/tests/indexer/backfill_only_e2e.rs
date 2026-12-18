@@ -184,7 +184,8 @@ async fn wait_for_block_available(rpc_url: &str, slot: u64) {
         transaction_details: Some(solana_transaction_status::TransactionDetails::Full),
         rewards: Some(false),
         commitment: Some(CommitmentConfig::finalized()),
-        max_supported_transaction_version: Some(0),
+        // The operator's transactions are v1.
+        max_supported_transaction_version: Some(1),
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {

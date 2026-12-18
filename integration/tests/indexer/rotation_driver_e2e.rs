@@ -369,23 +369,28 @@ struct FakeChain {
 }
 
 /// The one argument of the `RotateBitmap` instruction in a signed transaction,
-/// little-endian after the one-byte discriminator. Compute-budget instructions
-/// share that shape, so the program id is what picks the rotation out.
+/// little-endian after the one-byte discriminator. A v1 message carries its compute
+/// budget in its own fields, so the rotation is the only instruction.
 fn signed_generation(encoded_tx: &str) -> u64 {
     let bytes = STANDARD
         .decode(encoded_tx)
         .expect("valid base64 transaction");
-    let tx: solana_sdk::transaction::VersionedTransaction =
-        bincode::deserialize(&bytes).expect("valid wire transaction");
-    let keys = tx.message.static_account_keys();
-    let data = tx
+    let tx = wincode::deserialize::<solana_sdk::transaction::VersionedTransaction>(&bytes)
+        .expect("valid wire transaction");
+    let data = &tx
         .message
         .instructions()
-        .iter()
-        .find(|ix| keys[ix.program_id_index as usize] != solana_compute_budget_interface::id())
-        .map(|ix| ix.data.clone())
-        .expect("the transaction must carry a rotation instruction");
+        .first()
+        .expect("the transaction must carry a rotation instruction")
+        .data;
     u64::from_le_bytes(data[1..9].try_into().unwrap())
+}
+
+/// The first signature of a v1 transaction: the signatures follow the message, one per
+/// required signer, whose count is the header's first byte.
+fn first_signature(bytes: &[u8]) -> &[u8] {
+    let first = bytes.len() - usize::from(bytes[1]) * 64;
+    &bytes[first..first + 64]
 }
 
 /// Script the whole send path against `chain`, enough times for two dispatches
@@ -448,7 +453,7 @@ fn script_chain(rpc: &MockRpcServer, chain: &FakeChain) {
                     .is_ok();
                 chain.last_refused.store(!accepted, Ordering::SeqCst);
                 let bytes = STANDARD.decode(encoded).unwrap();
-                json!(bs58::encode(&bytes[1..65]).into_string())
+                json!(bs58::encode(first_signature(&bytes)).into_string())
             })
         })
         .take(ROUNDS),

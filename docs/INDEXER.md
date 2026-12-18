@@ -291,6 +291,7 @@ Validates transactions and builds Solana instructions that are managed by the So
 #### 3. Sender
 
 Submits transactions to the respective cluster with:
+- Every transaction as v1 (up to 4,096 bytes and 64 accounts), signed per signer with `sign_message` and sent base64, with its compute-unit limit and a loaded-data limit stated in the message (64 MiB, the legacy default; 4 MB for confidential sends)
 - Exponential backoff retry (configurable max attempts)
 - Transaction confirmation polling
 - Status updates to database (processing → completed/failed)

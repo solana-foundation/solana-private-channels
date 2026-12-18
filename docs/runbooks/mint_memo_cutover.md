@@ -45,23 +45,24 @@ So the enumeration fails closed on the first memo it cannot parse.
 
 ### 1. Confirm the scheme boundary
 
-Take the signature from the error and read its memo:
+Take the signature from the error and read its memo, the `spl-memo` instruction's
+`parsed`:
 
 ```
-solana confirm -v <SIG> --url <CHANNEL_RPC>
+curl -s <CHANNEL_RPC> -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["<SIG>",{"encoding":"jsonParsed","commitment":"finalized","maxSupportedTransactionVersion":1}]}' | jq '.result'
 ```
 
 Then find where the schemes change over. List the authority's mints newest
-first and note the newest signature whose memo still fails to parse:
+first, each with its memo, and note the newest signature whose memo still fails
+to parse:
 
 ```
-solana transaction-history <CHANNEL_AUTHORITY> --url <CHANNEL_RPC> --show-transactions
+curl -s <CHANNEL_RPC> -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getSignaturesForAddress","params":["<CHANNEL_AUTHORITY>",{"limit":1000}]}' | jq -r '.result[] | "\(.signature) \(.memo)"'
 ```
 
 After a channel admin rotation, a legacy memo can also come from an old key, and
 resync reads each receipt mint's history too. So also list each receipt mint's
-history the same way (`solana transaction-history <RECEIPT_MINT> ...`), not only
-the current authority's.
+history (the same call with `<RECEIPT_MINT>`), not only the current authority's.
 
 Everything at or older than that point predates the cutover.
 

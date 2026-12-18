@@ -54,8 +54,10 @@ that were stashed before the failure; if non-NULL it is the fastest path.
 For each signature in `remint_signatures`:
 
 ```bash
-solana confirm -v <signature> --url <rpc-url>
+solana confirm <signature> --url <rpc-url>
 ```
+
+This step reads only the status.
 
 Possible outcomes:
 - One reports `Finalized` and **no error** → output `LANDED <signature>`.
@@ -78,8 +80,12 @@ whether it is a `release_funds` carrying `transaction_nonce =
 <withdrawal_nonce>`:
 
 ```bash
-solana confirm -v <signature> --url <rpc-url>
+curl -s <rpc-url> -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["<signature>",{"encoding":"jsonParsed","commitment":"finalized","maxSupportedTransactionVersion":1}]}' | jq '.result'
 ```
+
+Do not use `solana confirm -v` here: it may not show a v1 transaction's
+instructions, and a release it cannot show looks like no match. `null` means not
+found or not finalized yet: the verdict is `AMBIGUOUS`, not a non-match.
 
 The instruction data for `release_funds` includes the nonce as a `u64` -
 match against `withdrawal_nonce` from Step 1.

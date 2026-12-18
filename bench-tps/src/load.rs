@@ -25,10 +25,11 @@ use {
         bench_metrics::{BENCH_SENT_TOTAL, FLOW_TRANSFER},
         types::{channel_ata, BenchConfig, BenchState, TRANSFER_AMOUNT},
     },
+    private_channel_core::client::signed_v1,
     solana_client::nonblocking::rpc_client::RpcClient,
     solana_sdk::{
         hash::Hash, instruction::Instruction, pubkey::Pubkey, signature::Keypair, signer::Signer,
-        transaction::Transaction,
+        transaction::VersionedTransaction,
     },
     std::sync::{
         atomic::{AtomicU64, Ordering},
@@ -58,7 +59,7 @@ fn build_transfer(
     amount: u64,
     blockhash: Hash,
     nonce: u64,
-) -> Transaction {
+) -> VersionedTransaction {
     let from_pubkey = from.pubkey();
     let from_ata = channel_ata(&from_pubkey, mint);
     let to_ata = channel_ata(to, mint);
@@ -81,12 +82,7 @@ fn build_transfer(
         data: nonce.to_string().into_bytes(),
     };
 
-    Transaction::new_signed_with_payer(
-        &[transfer_ix, memo_ix],
-        Some(&from_pubkey),
-        &[from],
-        blockhash,
-    )
+    signed_v1(&[transfer_ix, memo_ix], &from_pubkey, &[from], blockhash)
 }
 
 /// Split funded accounts into sender and receiver pools for the load phase.
@@ -131,7 +127,7 @@ pub fn build_destinations(
 pub async fn run_generator(
     config: Arc<BenchConfig>,
     state: Arc<BenchState>,
-    batch_tx: async_channel::Sender<Vec<Transaction>>,
+    batch_tx: async_channel::Sender<Vec<VersionedTransaction>>,
     batch_size: usize,
     cancel: CancellationToken,
 ) {
@@ -192,7 +188,7 @@ pub async fn run_generator(
 /// (batch length), matching the BENCH_SENT_TOTAL metric.
 pub async fn run_sender_task(
     rpc_url: String,
-    batch_rx: async_channel::Receiver<Vec<Transaction>>,
+    batch_rx: async_channel::Receiver<Vec<VersionedTransaction>>,
     cancel: CancellationToken,
     sent_count: Arc<AtomicU64>,
     sleep_ms: u64,

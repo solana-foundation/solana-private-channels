@@ -26,23 +26,24 @@ use crate::operator::utils::mint_util::{
 use crate::operator::utils::storage_util::{
     fenced_terminal_write, with_storage_backoff, FencedWrite,
 };
-use crate::operator::utils::transaction_util::legacy_wire_len;
+use crate::operator::utils::transaction_util::{compile_v1, V1BuildError};
 use crate::operator::{
     find_allowed_mint_pda, find_allowed_wallet_pda, find_event_authority_pda, find_operator_pda,
     find_withdrawal_bitmap_pda, MintToBuilderWithTxnId, ReleaseFundsBuilderWithNonce, SignerUtil,
+    DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
 };
 use crate::storage::common::models::{DbTransaction, TransactionStatus};
 use crate::storage::common::storage::RequeueOutcome;
 use crate::storage::Storage;
 use crate::ProgramType;
 use chrono::Utc;
-use private_channel_core::rpc::constants::PACKET_DATA_SIZE;
 use private_channel_escrow_program_client::instructions::{
     ConfidentialReleaseFundsBuilder, ReleaseFundsBuilder,
 };
 use private_channel_escrow_program_client::programs::PRIVATE_CHANNEL_ESCROW_PROGRAM_ID;
 use private_channel_escrow_program_client::AllowedMint;
 use private_channel_metrics::MetricLabel;
+use solana_sdk::hash::Hash;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
 use spl_associated_token_account::get_associated_token_address_with_program_id;
@@ -1386,13 +1387,9 @@ async fn confidential_preflights(
 }
 
 /// The program's cap on extras (`MAX_HOOK_REMAINING_ACCOUNTS` in its `token_utils`,
-/// which codama does not export), checked before the list is resolved.
-///
-/// The legacy packet binds first, at 12 new accounts, or 15 when the operator key is
-/// the fee payer's, so `attach_hook_extras` also measures the built release. The message
-/// lists a key once, so a withdrawal to the withdrawer's own wallet, whose two whitelist
-/// entries are one account, fits one more. Versioned transactions with a lookup table,
-/// or v1 transactions, would make room for all 32.
+/// which codama does not export), checked before the list is resolved. A v1 release
+/// holds all 32; `attach_hook_extras` still compiles the built release against the v1
+/// caps.
 const MAX_HOOK_EXTRAS: usize = 32;
 
 /// Append the mint's transfer-hook accounts to a built release, so Token-2022
@@ -1400,7 +1397,7 @@ const MAX_HOOK_EXTRAS: usize = 32;
 ///
 /// Returns a bail when the mint's validation account is unparseable, declares
 /// more accounts than the program takes, or makes the release too large for a
-/// legacy packet: no release of that withdrawal can be sent, so the row parks
+/// v1 transaction: no release of that withdrawal can be sent, so the row parks
 /// rather than the task restarting on a transient forever. A failed read stays
 /// an error, since that is a node problem and not a row problem.
 async fn attach_hook_extras(
@@ -1493,24 +1490,31 @@ async fn attach_hook_extras(
         release.builder.add_remaining_accounts(&hook_extras);
     }
 
-    // Sized as the sender builds it, since only the compiled message drops a repeated key.
-    let release_len = legacy_wire_len(&InstructionWithSigners {
+    // Compiled as the sender builds it, since only the compiled message drops a repeated key.
+    let sized = InstructionWithSigners {
         instructions: vec![release.builder.instruction()],
         fee_payer: processor_state.admin_pubkey,
         signers: Vec::new(),
         compute_unit_price,
         compute_budget,
-    });
-    if release_len > PACKET_DATA_SIZE {
-        return Ok(Some(BailReason::new(
+    };
+    match compile_v1(
+        &sized,
+        Hash::default(),
+        DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+    ) {
+        Ok(_) => Ok(None),
+        Err(e @ V1BuildError::Compile(_)) => Ok(Some(BailReason::new(
             metrics::BAIL_REASON_HOOK_UNRESOLVABLE,
             format!(
-                "transfer-hook accounts exceed the per-transfer cap for mint {mint}: the release is {release_len} bytes > {PACKET_DATA_SIZE}"
+                "the release for mint {mint} does not compile with its transfer-hook accounts: {e}"
             ),
-        )));
+        ))),
+        Err(e) => Ok(Some(BailReason::new(
+            metrics::BAIL_REASON_HOOK_UNRESOLVABLE,
+            format!("transfer-hook accounts exceed the per-transfer cap for mint {mint}: {e}"),
+        ))),
     }
-
-    Ok(None)
 }
 
 /// Park a release whose burn the channel no longer holds. A channel restored without the
@@ -2096,7 +2100,6 @@ mod tests {
     use crate::operator::find_allowed_mint_pda;
     use crate::operator::rpc_util::RpcClientWithRetry;
     use crate::operator::utils::account_util::bitmap_account_bytes;
-    use crate::operator::utils::transaction_util::build_and_sign;
     use crate::storage::common::amount::TokenAmount;
     use crate::storage::common::models::DbMint;
     use crate::storage::common::models::TransactionType;
@@ -4609,79 +4612,6 @@ mod tests {
         );
     }
 
-    // ── transfer-hook extras wire budget ────────────────────────────
-
-    /// The hook check holds a release to `legacy_wire_len`, so hold that to the wire:
-    /// a release with hook accounts, signed the way the sender signs it, must
-    /// serialize to exactly the size it reports.
-    #[tokio::test]
-    async fn legacy_wire_len_is_the_size_of_the_signed_release() {
-        let hook_accounts = 12;
-        let mint = Pubkey::new_unique();
-        let storage = Arc::new(Storage::Mock(MockStorage::new()));
-        let allowed_mint = AllowedMint::from_bytes(&allowed_mint_bytes(false, false, false))
-            .expect("the SPL allowlist bytes decode");
-
-        let processor_state = ProcessorState {
-            admin_pubkey: Pubkey::new_unique(),
-            release_funds_state: Some(make_release_funds_state()),
-            mint_cache: crate::operator::MintCache::new(storage),
-            consumed: None,
-            confidential_keys: None,
-        };
-        let txn = make_db_transaction(
-            1,
-            &mint.to_string(),
-            &Pubkey::new_unique().to_string(),
-            Some(3),
-            TransactionType::Withdrawal,
-        );
-
-        let mut tx_builder = build_release_funds(&processor_state, &txn, &allowed_mint)
-            .expect("a valid withdrawal row must build");
-        let compute_unit_price = tx_builder.compute_unit_price();
-        let compute_budget = tx_builder.compute_budget();
-        let TransactionBuilder::ReleaseFunds(release) = &mut tx_builder else {
-            unreachable!("build_release_funds returns a release");
-        };
-        let hook_extras: Vec<AccountMeta> = (0..hook_accounts)
-            .map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false))
-            .collect();
-        release.builder.add_remaining_accounts(&hook_extras);
-        let ix_with_signers = InstructionWithSigners {
-            instructions: vec![release.builder.instruction()],
-            fee_payer: processor_state.admin_pubkey,
-            // A signature is fixed-width, so an unsigned transaction weighs
-            // exactly what the signed one the sender broadcasts weighs.
-            signers: vec![],
-            compute_unit_price,
-            compute_budget,
-        };
-        let measured = legacy_wire_len(&ix_with_signers);
-
-        let mut mocks = std::collections::HashMap::new();
-        mocks.insert(
-            RpcRequest::GetLatestBlockhash,
-            serde_json::json!({
-                "context": {"slot": 1},
-                "value": {
-                    "blockhash": Hash::default().to_string(),
-                    "lastValidBlockHeight": 100
-                }
-            }),
-        );
-
-        let (transaction, ..) =
-            build_and_sign(&RpcClientWithRetry::new_mocked(mocks), ix_with_signers)
-                .await
-                .expect("the mocked blockhash read must succeed");
-
-        let signed_len = bincode::serialize(&transaction)
-            .expect("a built transaction serializes")
-            .len();
-        assert_eq!(measured, signed_len);
-    }
-
     // ── transient rescue before the sender handoff ──────────────────
 
     /// Seed `mock` with `txn` as a Processing row, which is the state the
@@ -4904,21 +4834,16 @@ mod tests {
         assert!(accounts.iter().all(|meta| meta.pubkey != validation_pda));
     }
 
-    /// The packet decides, not the number of hook accounts. With separate fee-payer and
-    /// operator keys, 12 hook accounts fit a withdrawal to another wallet and 13 park.
-    /// A withdrawal to the withdrawer's own wallet carries one whitelist entry for both
-    /// wallets, so it fits 13. When the operator key is the fee payer's, 15 fit (16 to the
-    /// withdrawer's own wallet) and 16 to another wallet park.
+    /// A v1 release holds the program's cap of hook accounts whoever pays and wherever it
+    /// goes, so only the cap parks a release.
     #[tokio::test]
-    async fn a_hook_release_parks_only_past_the_packet() {
+    async fn a_hook_release_parks_only_past_the_program_cap() {
         // (hook accounts, to the withdrawer's own wallet, operator key is the fee payer's, released)
         let cases = [
-            (12, false, false, true),
-            (13, false, false, false),
-            (13, true, false, true),
-            (15, false, true, true),
-            (16, false, true, false),
-            (16, true, true, true),
+            (MAX_HOOK_EXTRAS, false, false, true),
+            (MAX_HOOK_EXTRAS, true, false, true),
+            (MAX_HOOK_EXTRAS, false, true, true),
+            (MAX_HOOK_EXTRAS + 1, false, false, false),
         ];
 
         for (hook_accounts, to_own_wallet, shared_key, released) in cases {
@@ -5005,7 +4930,7 @@ mod tests {
                     "{case}: the withdrawal must be dispatched"
                 );
             } else {
-                let update = update.expect("a release past the packet parks");
+                let update = update.expect("a release past the cap parks");
                 assert_eq!(update.status, TransactionStatus::ManualReview, "{case}");
                 assert!(
                     update

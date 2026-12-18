@@ -22,7 +22,8 @@ use crate::{
         utils::instruction_util::{TransactionKind, WithdrawalRemintInfo},
         utils::transaction_util::{build_and_sign, send_signed},
         ConfirmationResult, ExtraErrorCheckPolicy, MintToBuilder, RetryPolicy, RpcClientWithRetry,
-        SignerUtil, TransactionStatusUpdate,
+        SignerUtil, TransactionStatusUpdate, DEFAULT_CU_MINT,
+        DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
     },
     storage::{common::storage::RemintClaim, TransactionStatus},
 };
@@ -278,19 +279,29 @@ async fn attempt_remint(state: &SenderState, info: &WithdrawalRemintInfo) -> Rem
         fee_payer: admin_pubkey,
         signers: vec![SignerUtil::admin_signer()],
         compute_unit_price: None,
-        compute_budget: None,
+        compute_budget: DEFAULT_CU_MINT,
     };
 
-    let (transaction, signature, last_valid_block_height, blockhash_slot) =
-        match build_and_sign(&state.source_rpc_client, ix).await {
-            Ok(signed) => signed,
-            Err(e) => {
-                return RemintAttempt::DeferPreBroadcast(format!(
-                    "failed to build/sign remint for transaction {}: {}; will retry",
-                    info.transaction_id, e
-                ));
-            }
-        };
+    let (transaction, signature, last_valid_block_height, blockhash_slot) = match build_and_sign(
+        &state.source_rpc_client,
+        &ix,
+        DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
+    )
+    .await
+    {
+        Ok(signed) => (
+            signed.transaction,
+            signed.signature,
+            signed.last_valid_block_height,
+            signed.blockhash_slot,
+        ),
+        Err(e) => {
+            return RemintAttempt::DeferPreBroadcast(format!(
+                "failed to build/sign remint for transaction {}: {}; will retry",
+                info.transaction_id, e
+            ));
+        }
+    };
 
     // Write-ahead persist before broadcast, and the exclusive claim in the same
     // step. The checked cast keeps the round trip symmetric with the read-back.
@@ -4150,8 +4161,6 @@ mod tests {
     /// The RPC client rejects any other value, so a fixed one cannot model a
     /// successful broadcast.
     async fn mock_send_echoing_signature(server: &mut mockito::Server) -> mockito::Mock {
-        use base64::engine::general_purpose::STANDARD;
-        use base64::Engine;
         server
             .mock("POST", "/")
             .match_body(mockito::Matcher::Regex(
@@ -4159,17 +4168,7 @@ mod tests {
             ))
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body_from_request(move |req| {
-                let v: serde_json::Value =
-                    serde_json::from_slice(req.body().expect("request body present"))
-                        .expect("request body is json");
-                let raw = STANDARD
-                    .decode(v["params"][0].as_str().expect("encoded transaction"))
-                    .expect("transaction is base64");
-                // Wire layout: a one-byte signature count, then the first signature.
-                let sig = bs58::encode(&raw[1..65]).into_string();
-                format!(r#"{{"jsonrpc":"2.0","result":"{sig}","id":0}}"#).into_bytes()
-            })
+            .with_body_from_request(crate::operator::sender::test_support::echo_sent_signature)
             .create_async()
             .await
     }

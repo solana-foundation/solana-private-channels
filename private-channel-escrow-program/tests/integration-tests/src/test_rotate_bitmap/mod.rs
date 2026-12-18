@@ -212,6 +212,61 @@ fn test_rotate_bitmap_advances_generation() {
     .expect("Second RotateBitmap should succeed");
 }
 
+/// The operator sends its rotations as v1 transactions.
+#[test]
+fn test_rotate_bitmap_as_v1() {
+    // The operator's rotation limit (`DEFAULT_CU_MINT` in indexer/src/operator/constants.rs);
+    // send_v1 itself allows 1.4M.
+    const OPERATOR_ROTATION_COMPUTE_UNITS: u64 = 200_000;
+
+    let mut context = TestContext::new();
+    let admin = Keypair::new();
+    let operator = Keypair::new();
+    let instance_seed = Keypair::new();
+
+    let (instance_pda, _) =
+        assert_get_or_create_instance(&mut context, &admin, &instance_seed, false, false)
+            .expect("CreateInstance should succeed");
+
+    let (operator_pda, _) = assert_get_or_add_operator(
+        &mut context,
+        &admin,
+        &instance_pda,
+        &operator.pubkey(),
+        false,
+        false,
+    )
+    .expect("AddOperator should succeed");
+
+    let (event_authority_pda, _) = find_event_authority_pda();
+    let (withdrawal_bitmap_pda, _) = find_withdrawal_bitmap_pda(&instance_pda);
+    let rotation = RotateBitmapBuilder::new()
+        .payer(context.payer.pubkey())
+        .operator(operator.pubkey())
+        .instance(instance_pda)
+        .withdrawal_bitmap(withdrawal_bitmap_pda)
+        .operator_pda(operator_pda)
+        .event_authority(event_authority_pda)
+        .private_channel_escrow_program(PRIVATE_CHANNEL_ESCROW_PROGRAM_ID)
+        .expected_generation(0)
+        .instruction();
+
+    let metadata = context
+        .send_v1(&[rotation], &[&operator])
+        .expect("RotateBitmap as v1 should succeed");
+    assert!(
+        metadata.compute_units_consumed <= OPERATOR_ROTATION_COMPUTE_UNITS,
+        "the rotation used {} units, over the operator's limit",
+        metadata.compute_units_consumed
+    );
+
+    let account = context
+        .get_account(&withdrawal_bitmap_pda)
+        .expect("Withdrawal bitmap account should exist");
+    let bitmap = WithdrawalBitmap::from_bytes(&account.data).expect("Should deserialize bitmap");
+    assert_eq!(bitmap.generation, 1);
+}
+
 /// A rotation is not idempotent: every success advances the generation. A
 /// replay carrying the now-stale expected generation must be rejected so an
 /// ambiguously-confirmed rotation cannot skip a whole generation of nonces.

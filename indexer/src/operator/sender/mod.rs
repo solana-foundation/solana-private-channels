@@ -673,9 +673,9 @@ mod tests {
     use crate::config::DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
     use crate::config::{PostgresConfig, ProgramType, StorageType};
     use crate::operator::sender::test_support::{
-        black_hole_rpc, dummy_instruction, mock_rejection_logs, mock_with_parked_row,
-        mock_with_processing_row, row_status, row_updated_at, sender_state as make_sender_state,
-        sender_state_with_storage,
+        black_hole_rpc, dummy_instruction, echo_sent_signature, mock_rejection_logs,
+        mock_with_parked_row, mock_with_processing_row, row_status, row_updated_at,
+        sender_state as make_sender_state, sender_state_with_storage,
     };
     use crate::operator::sender::types::{
         InFlightTx, InstructionWithSigners, SendDurability, TransactionContext, MAX_IN_FLIGHT,
@@ -688,7 +688,6 @@ mod tests {
     use crate::PrivateChannelIndexerConfig;
     use private_channel_escrow_program_client::programs::PRIVATE_CHANNEL_ESCROW_PROGRAM_ID;
     use solana_commitment_config::CommitmentLevel;
-    use solana_keychain::Signer;
     use solana_sdk::pubkey::Pubkey;
     use solana_sdk::signature::Signature;
     use std::sync::Arc;
@@ -705,13 +704,7 @@ mod tests {
                 trace_id: None,
                 deposit_claim_lease: None,
             },
-            instruction: InstructionWithSigners {
-                instructions: vec![],
-                fee_payer: Pubkey::default(),
-                signers: Vec::<&'static Signer>::new(),
-                compute_unit_price: None,
-                compute_budget: None,
-            },
+            instruction: dummy_instruction(),
             compute_unit_price: None,
             retry_policy: RetryPolicy::None,
             extra_error_checks_policy: ExtraErrorCheckPolicy::None,
@@ -878,14 +871,8 @@ mod tests {
                 r#""method"\s*:\s*"sendTransaction""#.into(),
             ))
             .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1,
-                    // The client rejects a reply carrying another signature.
-                    "result": Signature::default().to_string()
-                })
-                .to_string(),
-            )
+            // The client rejects a reply carrying another signature.
+            .with_body_from_request(echo_sent_signature)
             .expect(1)
             .create_async()
             .await
@@ -925,13 +912,7 @@ mod tests {
                 r#""method"\s*:\s*"sendTransaction""#.into(),
             ))
             .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1,
-                    "result": Signature::default().to_string()
-                })
-                .to_string(),
-            )
+            .with_body_from_request(echo_sent_signature)
             .expect(0)
             .create_async()
             .await
@@ -946,13 +927,7 @@ mod tests {
                 trace_id: Some("trace-70".to_string()),
                 deposit_claim_lease: None,
             },
-            InstructionWithSigners {
-                instructions: vec![],
-                fee_payer: Pubkey::new_unique(),
-                signers: Vec::<&'static Signer>::new(),
-                compute_unit_price: None,
-                compute_budget: None,
-            },
+            dummy_instruction(),
         )
     }
 

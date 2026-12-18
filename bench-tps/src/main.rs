@@ -135,8 +135,9 @@ async fn run_transfer(args: args::TransferArgs) -> Result<()> {
     // fan-out lets every sender task hold its own cloned receiver, so
     // cancellation interrupts every task immediately without the shared-mutex
     // cascade that `tokio::sync::mpsc` would require.
-    let (batch_tx, batch_rx) =
-        async_channel::bounded::<Vec<solana_sdk::transaction::Transaction>>(types::MAX_QUEUE_DEPTH);
+    let (batch_tx, batch_rx) = async_channel::bounded::<
+        Vec<solana_sdk::transaction::VersionedTransaction>,
+    >(types::MAX_QUEUE_DEPTH);
 
     let cancel = CancellationToken::new();
 

@@ -6,7 +6,11 @@ use solana_keychain::{
     vault::reqwest::{Certificate, Client},
     HttpClientConfig, Signer, SolanaSigner, VaultSigner,
 };
-use solana_sdk::{pubkey::Pubkey, transaction::Transaction};
+use solana_sdk::{
+    message::{v1, VersionedMessage},
+    pubkey::Pubkey,
+    transaction::VersionedTransaction,
+};
 
 /// Where a CLI's signer comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,13 +186,28 @@ pub fn signer_pubkey(signer: &Signer) -> Pubkey {
     SolanaSigner::pubkey(signer)
 }
 
-/// Signs `tx` in place; the signer must be one of its required signers.
-pub async fn sign(signer: &Signer, tx: &mut Transaction) -> Result<(), String> {
-    signer
-        .sign_transaction(tx)
+/// Signs `message` as a v1 transaction with `sign_message`, which every backend implements;
+/// the signer must be the message's only required signer.
+pub async fn sign_v1(
+    signer: &Signer,
+    message: v1::Message,
+) -> Result<VersionedTransaction, String> {
+    let pubkey = signer_pubkey(signer);
+    let required = usize::from(message.header.num_required_signatures);
+    if message.account_keys.get(..required) != Some(&[pubkey][..]) {
+        return Err(format!(
+            "{pubkey} must be the only required signer of the message"
+        ));
+    }
+    let message = VersionedMessage::V1(message);
+    let signature = signer
+        .sign_message(&message.serialize())
         .await
-        .map(|_| ())
-        .map_err(|e| format!("signing with {}: {e}", signer_pubkey(signer)))
+        .map_err(|e| format!("signing with {pubkey}: {e}"))?;
+    Ok(VersionedTransaction {
+        signatures: vec![signature],
+        message,
+    })
 }
 
 #[cfg(test)]
@@ -331,16 +350,31 @@ mod tests {
         };
         assert_eq!(signer_pubkey(&build(spec).unwrap()), kp.pubkey());
 
-        let mut tx = Transaction::new_with_payer(
+        let message = crate::v1::v1_message(
+            &kp.pubkey(),
             &[solana_system_interface::instruction::transfer(
                 &kp.pubkey(),
                 &Pubkey::new_unique(),
                 1,
             )],
-            Some(&kp.pubkey()),
-        );
-        sign(&file, &mut tx).await.unwrap();
-        assert!(tx.is_signed());
+            Default::default(),
+        )
+        .unwrap();
+        let tx = sign_v1(&file, message).await.unwrap();
+        assert!(tx.verify_with_results().into_iter().all(|valid| valid));
+
+        // A second required signer would go out unsigned, so it is refused.
+        let two_signers = crate::v1::v1_message(
+            &kp.pubkey(),
+            &[solana_system_interface::instruction::transfer(
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                1,
+            )],
+            Default::default(),
+        )
+        .unwrap();
+        assert!(sign_v1(&file, two_signers).await.is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

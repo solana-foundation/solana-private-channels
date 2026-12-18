@@ -4,12 +4,13 @@ use private_channel_withdraw_program_client::{
     PRIVATE_CHANNEL_WITHDRAW_PROGRAM_ID, WITHDRAW_CONFIG_SEED,
 };
 use solana_client::rpc_client::RpcClient;
-use solana_sdk::{pubkey::Pubkey, transaction::Transaction};
+use solana_sdk::pubkey::Pubkey;
 use spl_associated_token_account::get_associated_token_address_with_program_id;
 use std::{env, error::Error, str::FromStr};
 
 use crate::confidential::{confidential_withdraw_instruction, destination_not_ready};
-use crate::signer::{load_signer, parse_signer_arg, sign, signer_pubkey};
+use crate::signer::{load_signer, parse_signer_arg, sign_v1, signer_pubkey};
+use crate::v1::v1_message;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -148,9 +149,8 @@ pub fn run(confidential: bool) -> Result<()> {
         accounts.instruction(args)
     };
 
-    let mut transaction = Transaction::new_with_payer(&[instruction], Some(&user));
-    transaction.message.recent_blockhash = client.get_latest_blockhash()?;
-    rt.block_on(sign(&user_signer, &mut transaction))?;
+    let message = v1_message(&user, &[instruction], client.get_latest_blockhash()?)?;
+    let transaction = rt.block_on(sign_v1(&user_signer, message))?;
 
     // Print the locally-derived signature *before* sending so callers (the
     // smoke test in particular) can capture it even if the subsequent

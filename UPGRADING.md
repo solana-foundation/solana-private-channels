@@ -207,6 +207,25 @@ them with its public key. `JWT_SECRET` and `JWT_SECRET_PREVIOUS` are no longer r
 Every issued token stops verifying, so users log in again. Internal services carry no
 token and are unaffected.
 
+## v1 transactions
+
+The operator builds every transaction as v1, on Solana and on the channel. It is an image
+swap with no schema or program change, so rolling back is an image swap too.
+
+- The Solana cluster must accept v1. Mainnet-beta does, and `solana-test-validator` turns
+  on every feature unless started with `--deactivate-feature`.
+- The admin and operator keys sign the raw message (`sign_message`), which memory, Vault
+  and Turnkey all do.
+- Anything outside the stack that reads the operator's transactions (monitoring, block
+  explorers, scripts) must ask for `maxSupportedTransactionVersion: 1`, or its
+  `getTransaction` and `getBlock` fail with -32015.
+- The runbooks read a transaction's contents with `getTransaction` and
+  `"maxSupportedTransactionVersion": 1`, since `solana confirm -v` may not show a v1
+  transaction; they use `solana confirm` only for its status.
+- Transfer-hook withdrawals parked `hook_unresolvable` whose reason says
+  `the release is N bytes > 1232` fit now: re-arm them, as in
+  [withdrawal_manual_review.md](docs/runbooks/withdrawal_manual_review.md).
+
 ## Post-quantum SSH
 
 Every deploy, compose and k3s, limits the host's sshd to post-quantum hybrid key

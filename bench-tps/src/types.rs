@@ -4,7 +4,9 @@
 //! through multiple files.
 
 use {
-    solana_sdk::{hash::Hash, pubkey::Pubkey, signature::Keypair, transaction::Transaction},
+    solana_sdk::{
+        hash::Hash, pubkey::Pubkey, signature::Keypair, transaction::VersionedTransaction,
+    },
     std::{
         collections::VecDeque,
         sync::{Arc, Condvar, Mutex},
@@ -141,7 +143,7 @@ pub struct BenchState {
 /// - The `Mutex` guards the deque.
 /// - The `Condvar` lets sender threads block cheaply when the queue is empty
 ///   instead of spinning, and wakes them when the generator pushes a new batch.
-pub type BatchQueue = Arc<(Mutex<VecDeque<Vec<Transaction>>>, Condvar)>;
+pub type BatchQueue = Arc<(Mutex<VecDeque<Vec<VersionedTransaction>>>, Condvar)>;
 
 // ---------------------------------------------------------------------------
 // Deposit / Withdraw configuration structs

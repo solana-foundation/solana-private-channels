@@ -29,7 +29,7 @@ use {
     },
     anyhow::{Context, Result},
     private_channel_core::client::{
-        create_admin_initialize_mint, create_admin_mint_to, create_ata_transaction,
+        create_admin_initialize_mint, create_admin_mint_to, create_ata_transaction, signed_v1,
     },
     private_channel_escrow_program_client::{
         instructions::{
@@ -39,7 +39,7 @@ use {
     },
     rayon::prelude::*,
     solana_client::{nonblocking::rpc_client::RpcClient, rpc_config::RpcSendTransactionConfig},
-    solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer, transaction::Transaction},
+    solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer},
     solana_system_interface::instruction as system_instruction,
     solana_system_interface::program,
     spl_associated_token_account::get_associated_token_address,
@@ -180,9 +180,9 @@ pub async fn ensure_escrow_instance(
                         bump: instance_bump,
                         bitmap_bump,
                     });
-                    let tx = Transaction::new_signed_with_payer(
+                    let tx = signed_v1(
                         &[create_ix],
-                        Some(&admin_keypair.pubkey()),
+                        &admin_keypair.pubkey(),
                         &[admin_keypair, instance_seed_keypair],
                         blockhash,
                     );
@@ -347,12 +347,7 @@ pub async fn run_setup_deposit_phase(
                             &dest,
                             lamports_per_account,
                         );
-                        let tx = Transaction::new_signed_with_payer(
-                            &[ix],
-                            Some(&admin.pubkey()),
-                            &[admin.as_ref()],
-                            bh,
-                        );
+                        let tx = signed_v1(&[ix], &admin.pubkey(), &[admin.as_ref()], bh);
                         rpc.send_transaction(&tx).await
                     }
                 },
@@ -421,9 +416,9 @@ pub async fn run_setup_deposit_phase(
                         MINT_DECIMALS,
                     )
                     .unwrap();
-                    let init_tx = Transaction::new_signed_with_payer(
+                    let init_tx = signed_v1(
                         &[create_account_ix, init_mint_ix],
-                        Some(&admin_keypair.pubkey()),
+                        &admin_keypair.pubkey(),
                         &[admin_keypair.as_ref(), &mint_keypair],
                         blockhash,
                     );
@@ -558,9 +553,9 @@ pub async fn run_setup_deposit_phase(
                         min_withdraw_amount: BENCH_MIN_WITHDRAW_AMOUNT,
                         min_deposit_amount: BENCH_MIN_DEPOSIT_AMOUNT,
                     });
-                    let tx = Transaction::new_signed_with_payer(
+                    let tx = signed_v1(
                         &[allow_ix],
-                        Some(&admin_keypair.pubkey()),
+                        &admin_keypair.pubkey(),
                         &[admin_keypair.as_ref()],
                         blockhash,
                     );

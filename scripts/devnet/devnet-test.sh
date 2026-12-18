@@ -162,8 +162,8 @@ echo "Withdrawal bitmap PDA: $BITMAP_PDA"
 TX_SIG=$(echo "$OUTPUT" | grep 'Transaction signature:' | awk '{print $NF}')
 echo "Transaction: $TX_SIG"
 
-# Get slot from transaction (format: "Transaction executed in slot 425338786:")
-SLOT=$(solana confirm -u "$RPC_URL" "$TX_SIG" -v 2>/dev/null | grep 'Transaction executed in slot' | sed 's/.*slot \([0-9]*\).*/\1/')
+# create_instance sends v1, which `solana confirm -v` may not show, so read the slot directly.
+SLOT=$(curl -s "$RPC_URL" -H 'content-type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":[\"$TX_SIG\",{\"encoding\":\"json\",\"commitment\":\"confirmed\",\"maxSupportedTransactionVersion\":1}]}" | jq -er '.result.slot')
 echo "Slot: $SLOT"
 
 echo ""

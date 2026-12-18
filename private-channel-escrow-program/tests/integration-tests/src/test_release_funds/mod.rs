@@ -15,13 +15,13 @@ use crate::{
     utils::{
         assert_failed_first, assert_program_error, create_mint_2022_with_transfer_fee,
         custom_error, get_or_create_associated_token_account_2022, get_token_balance,
-        hook_extras_for_mint, malicious_hook_extras, set_mint, set_mint_2022_basic,
-        set_token_2022_with_hook_account, set_token_2022_with_memo_account, setup_hook_mint,
-        setup_malicious_hook_mint, setup_test_balances, TestContext, ATA_PROGRAM_ID,
-        INCORRECT_PROGRAM_ID_ERROR, INSTANCE_V1_LEN, INVALID_ALLOWED_WALLET_PDA_ERROR,
-        INVALID_INSTRUCTION_DATA_ERROR, INVALID_OPERATOR_ERROR, INVALID_RECIPIENT_ERROR,
-        INVALID_WITHDRAWAL_BITMAP_ERROR, MISSING_REQUIRED_SIGNATURE_ERROR, NONCES_PER_GENERATION,
-        NONCE_ALREADY_USED_ERROR, NONCE_OUTSIDE_CURRENT_GENERATION_ERROR,
+        hook_extras_for_mint, malicious_hook_extras, set_extra_account_meta_list, set_mint,
+        set_mint_2022_basic, set_token_2022_with_hook_account, set_token_2022_with_memo_account,
+        setup_hook_mint, setup_malicious_hook_mint, setup_test_balances, TestContext,
+        ATA_PROGRAM_ID, HOOK_FIXTURE_PROGRAM_ID, INCORRECT_PROGRAM_ID_ERROR, INSTANCE_V1_LEN,
+        INVALID_ALLOWED_WALLET_PDA_ERROR, INVALID_INSTRUCTION_DATA_ERROR, INVALID_OPERATOR_ERROR,
+        INVALID_RECIPIENT_ERROR, INVALID_WITHDRAWAL_BITMAP_ERROR, MISSING_REQUIRED_SIGNATURE_ERROR,
+        NONCES_PER_GENERATION, NONCE_ALREADY_USED_ERROR, NONCE_OUTSIDE_CURRENT_GENERATION_ERROR,
         PRIVATE_CHANNEL_ESCROW_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_INSUFFICIENT_FUNDS_ERROR,
         WALLET_NOT_ALLOWED_ERROR,
     },
@@ -34,7 +34,9 @@ use solana_sdk::{
     signature::{Keypair, Signer},
 };
 use spl_associated_token_account::get_associated_token_address_with_program_id;
+use spl_tlv_account_resolution::account::ExtraAccountMeta;
 use spl_token::ID as TOKEN_PROGRAM_ID;
+use spl_transfer_hook_interface::get_extra_account_metas_address;
 
 const DEPOSIT_AMOUNT: u64 = 1_000_000; // 1 token with 6 decimals
 const RELEASE_AMOUNT: u64 = 500_000; // 0.5 tokens with 6 decimals
@@ -1782,6 +1784,141 @@ fn test_release_funds_token_2022_transfer_hook_forwards_extras() {
         get_token_balance(&mut context, &instance_ata),
         DEPOSIT_AMOUNT - RELEASE_AMOUNT
     );
+    assert_nonce_consumed(
+        &mut context,
+        &withdrawal_bitmap_pda,
+        TRANSACTION_NONCE,
+        true,
+    );
+}
+
+// The operator sends releases as v1, which holds the escrow's full
+// MAX_HOOK_REMAINING_ACCOUNTS where a legacy transaction stopped at 12 to 16.
+#[test]
+fn test_release_funds_as_v1_with_the_full_hook_account_cap() {
+    // The hook program, its list, and what the list names.
+    const HOOK_ACCOUNTS: usize = 32;
+    const LISTED_ACCOUNTS: usize = HOOK_ACCOUNTS - 2;
+    // The operator's release limit (`DEFAULT_CU_RELEASE_FUNDS` in
+    // indexer/src/operator/constants.rs); send_v1 itself allows 1.4M.
+    const OPERATOR_RELEASE_COMPUTE_UNITS: u64 = 600_000;
+
+    let mut context = TestContext::new();
+    let admin = Keypair::new();
+    let operator = Keypair::new();
+    let user = Keypair::new();
+    let mint = Keypair::new();
+    let instance_seed = Keypair::new();
+
+    setup_hook_mint(&mut context, &mint.pubkey());
+    let listed_accounts: Vec<Pubkey> = (0..LISTED_ACCOUNTS).map(|_| Pubkey::new_unique()).collect();
+    let listed_metas: Vec<ExtraAccountMeta> = listed_accounts
+        .iter()
+        .map(|account| ExtraAccountMeta::new_with_pubkey(account, false, false).unwrap())
+        .collect();
+    set_extra_account_meta_list(&mut context, &mint.pubkey(), &listed_metas);
+    let mut hook_accounts: Vec<AccountMeta> = listed_accounts
+        .iter()
+        .map(|account| AccountMeta::new_readonly(*account, false))
+        .collect();
+    hook_accounts.push(AccountMeta::new_readonly(HOOK_FIXTURE_PROGRAM_ID, false));
+    hook_accounts.push(AccountMeta::new_readonly(
+        get_extra_account_metas_address(&mint.pubkey(), &HOOK_FIXTURE_PROGRAM_ID),
+        false,
+    ));
+    assert_eq!(hook_accounts.len(), HOOK_ACCOUNTS);
+
+    let (instance_pda, _) =
+        assert_get_or_create_instance(&mut context, &admin, &instance_seed, false, false)
+            .expect("CreateInstance should succeed");
+
+    assert_get_or_allow_mint(
+        &mut context,
+        &admin,
+        &instance_pda,
+        &mint.pubkey(),
+        false,
+        false,
+    )
+    .expect("AllowMint should succeed for a transfer-hook mint");
+
+    let (operator_pda, _) = assert_get_or_add_operator(
+        &mut context,
+        &admin,
+        &instance_pda,
+        &operator.pubkey(),
+        false,
+        false,
+    )
+    .expect("AddOperator should succeed");
+
+    let user_ata = get_associated_token_address_with_program_id(
+        &user.pubkey(),
+        &mint.pubkey(),
+        &TOKEN_2022_PROGRAM_ID,
+    );
+    let instance_ata = get_associated_token_address_with_program_id(
+        &instance_pda,
+        &mint.pubkey(),
+        &TOKEN_2022_PROGRAM_ID,
+    );
+    set_token_2022_with_hook_account(&mut context, &user_ata, &mint.pubkey(), &user.pubkey(), 0);
+    set_token_2022_with_hook_account(
+        &mut context,
+        &instance_ata,
+        &mint.pubkey(),
+        &instance_pda,
+        DEPOSIT_AMOUNT,
+    );
+
+    context
+        .airdrop_if_required(&operator.pubkey(), 1_000_000_000)
+        .unwrap();
+
+    let (allowed_mint_pda, _) = find_allowed_mint_pda(&instance_pda, &mint.pubkey());
+    let (event_authority_pda, _) = find_event_authority_pda();
+    let (user_allowed_wallet_pda, _) = find_allowed_wallet_pda(&instance_pda, &user.pubkey());
+    let (withdrawal_bitmap_pda, _) = find_withdrawal_bitmap_pda(&instance_pda);
+
+    let instruction = ReleaseFundsBuilder::new()
+        .payer(context.payer.pubkey())
+        .operator(operator.pubkey())
+        .instance(instance_pda)
+        .withdrawal_bitmap(withdrawal_bitmap_pda)
+        .operator_pda(operator_pda)
+        .mint(mint.pubkey())
+        .allowed_mint(allowed_mint_pda)
+        .user_ata(user_ata)
+        .instance_ata(instance_ata)
+        .token_program(TOKEN_2022_PROGRAM_ID)
+        .associated_token_program(ATA_PROGRAM_ID)
+        .event_authority(event_authority_pda)
+        .private_channel_escrow_program(PRIVATE_CHANNEL_ESCROW_PROGRAM_ID)
+        .user_allowed_wallet_pda(user_allowed_wallet_pda)
+        .withdrawer_allowed_wallet_pda(user_allowed_wallet_pda)
+        .amount(RELEASE_AMOUNT)
+        .user(user.pubkey())
+        .transaction_nonce(TRANSACTION_NONCE)
+        .withdrawer(user.pubkey())
+        .add_remaining_accounts(&hook_accounts)
+        .instruction();
+
+    let metadata = context
+        .send_v1(&[instruction], &[&operator])
+        .expect("ReleaseFunds as v1 with the full hook cap should succeed");
+    assert!(
+        metadata.compute_units_consumed <= OPERATOR_RELEASE_COMPUTE_UNITS,
+        "the release used {} units, over the operator's limit",
+        metadata.compute_units_consumed
+    );
+
+    // Source, mint, destination, authority and the list, then what it names.
+    let hook_log = format!("hook accounts: {}", 5 + LISTED_ACCOUNTS);
+    assert!(
+        metadata.logs.iter().any(|log| log.contains(&hook_log)),
+        "the hook should see every listed account"
+    );
+    assert_eq!(get_token_balance(&mut context, &user_ata), RELEASE_AMOUNT);
     assert_nonce_consumed(
         &mut context,
         &withdrawal_bitmap_pda,

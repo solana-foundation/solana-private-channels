@@ -417,7 +417,8 @@ async fn release_logs(
             RpcTransactionConfig {
                 encoding: Some(UiTransactionEncoding::Json),
                 commitment: Some(CommitmentConfig::confirmed()),
-                max_supported_transaction_version: Some(0),
+                // Releases are v1.
+                max_supported_transaction_version: Some(1),
             },
         )
         .await?;

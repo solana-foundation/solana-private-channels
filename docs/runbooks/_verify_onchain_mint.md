@@ -61,8 +61,10 @@ it is set when the row leaves `processing`, after the mint.
 ### Step 2 - confirm a known signature
 
 ```bash
-solana confirm -v <counterpart_signature> --url <private-channel-rpc-url>
+solana confirm <counterpart_signature> --url <private-channel-rpc-url>
 ```
+
+This step reads only the status.
 
 - `Finalized`, no error → output `LANDED <counterpart_signature>`.
 - `Failed` or `not found` → continue to Step 3 (the recorded sig may have
@@ -125,8 +127,14 @@ solana transaction-history <recipient-ata> --limit 1000 --url <private-channel-r
 For each candidate, fetch and inspect:
 
 ```bash
-solana confirm -v <signature> --url <private-channel-rpc-url>
+curl -s <private-channel-rpc-url> -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["<signature>",{"encoding":"jsonParsed","commitment":"finalized","maxSupportedTransactionVersion":1}]}' | jq '.result'
 ```
+
+Do not use `solana confirm -v` here: it may not show a v1 transaction's
+instructions, and a mint it cannot show looks like no match. `null` means not
+found or not finalized yet: the verdict is `AMBIGUOUS`, not a non-match. The
+`MintTo` is the instruction whose `parsed.type` is `mintTo`; the memo is the
+`spl-memo` instruction's `parsed`.
 
 A match has all of:
 - A `MintTo` instruction for the row's `amount` of the same mint into the

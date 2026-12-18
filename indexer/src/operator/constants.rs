@@ -1,5 +1,10 @@
-pub const DEFAULT_CU_RELEASE_FUNDS: Option<u32> = Some(600_000);
-pub const DEFAULT_CU_MINT: Option<u32> = None;
+pub const DEFAULT_CU_RELEASE_FUNDS: u32 = 600_000;
+/// Mint, InitializeMint, remint and RotateBitmap: what a one-instruction legacy
+/// transaction got implicitly. It binds RotateBitmap on Solana; the channel ignores it.
+pub const DEFAULT_CU_MINT: u32 = 200_000;
+/// The loaded-data limit a legacy transaction gets implicitly. v1 reads a missing limit
+/// as 0, so every non-confidential send states this one.
+pub const DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT: u32 = 64 * 1024 * 1024;
 pub const MINT_IDEMPOTENCY_MEMO_PREFIX: &str = "private_channel:mint-idempotency:";
 /// Per-page signature limit (getSignaturesForAddress max) used when the resync
 /// consumed-set enumeration pages the channel authority's mint history.

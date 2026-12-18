@@ -93,7 +93,7 @@ reference). Use it to inspect the on-chain deposit if you need to confirm
 what was actually deposited:
 
 ```bash
-solana confirm -v <signature> --url <solana-rpc-url>
+curl -s <solana-rpc-url> -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["<signature>",{"encoding":"jsonParsed","commitment":"finalized","maxSupportedTransactionVersion":1}]}' | jq '.result'
 ```
 
 ## Recovery
@@ -435,7 +435,7 @@ something upstream wrote the row in the first place. Identify the cause
 before clearing it:
 
 ```bash
-solana confirm -v <signature> --url <solana-mainnet-rpc-url>
+curl -s <solana-mainnet-rpc-url> -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["<signature>",{"encoding":"jsonParsed","commitment":"finalized","maxSupportedTransactionVersion":1}]}' | jq '.result'
 ```
 
 Decode the instruction against the escrow program IDL. Classify:
