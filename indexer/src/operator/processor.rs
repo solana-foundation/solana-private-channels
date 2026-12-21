@@ -1272,15 +1272,15 @@ async fn short_public_balance(
         .iter()
         .find(|row| row.mint_address == mint_address)
         .map_or(0, ledger_liability);
+    // Logged and sent to the webhook: the custody and liability figures reveal the
+    // confidential balance, so only the verdict is given.
     Ok(if counted >= owed {
-        low(format!(
-            "custody {counted} covers liabilities {owed}; rebalance to public"
-        ))
+        low("custody covers liabilities; rebalance to public".into())
     } else {
         BailReason::new(
             metrics::BAIL_REASON_ESCROW_DRAINED,
             format!(
-                "insufficient escrow balance: public {public} below release {amount} for mint {mint} and custody {counted} below liabilities {owed}; \
+                "insufficient escrow balance: public {public} below release {amount} for mint {mint} and custody below liabilities; \
                  possible drain, do not re-arm"
             ),
         )
@@ -7254,7 +7254,7 @@ mod tests {
                 Option<TransactionBuilder>,
             ),
             label: &str,
-        ) {
+        ) -> String {
             let (outcome, update, builder) = result;
             assert!(outcome.is_ok(), "a park must not end the loop: {outcome:?}");
             let update = update.unwrap_or_else(|| panic!("{label}: row must be parked"));
@@ -7278,6 +7278,7 @@ mod tests {
                     "{message}"
                 );
             }
+            message
         }
 
         #[tokio::test]
@@ -7512,6 +7513,31 @@ mod tests {
                 short_public_release(10_999, false).await,
                 metrics::BAIL_REASON_PUBLIC_BALANCE_LOW,
             );
+        }
+
+        /// The park message goes to the log and the webhook, so it gives the verdict without
+        /// the custody or the liabilities, which reveal the confidential balance.
+        #[tokio::test]
+        async fn a_short_public_balance_parks_without_the_custody_figures() {
+            let custody = 10_999;
+            for (owed, label, verdict) in [
+                (
+                    50_000,
+                    metrics::BAIL_REASON_ESCROW_DRAINED,
+                    "custody below liabilities",
+                ),
+                (
+                    10_500,
+                    metrics::BAIL_REASON_PUBLIC_BALANCE_LOW,
+                    "custody covers liabilities",
+                ),
+            ] {
+                let message = assert_parked(short_public_release(owed, false).await, label);
+                assert!(message.contains(verdict), "{message}");
+                for figure in [custody, owed] {
+                    assert!(!message.contains(&figure.to_string()), "{message}");
+                }
+            }
         }
 
         /// A foreign-key mint is judged on its public balance alone: a drain only when that
