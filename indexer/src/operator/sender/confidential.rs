@@ -1223,7 +1223,7 @@ async fn pending_from_indexed(
     match found {
         Some(pending) => {
             unverified.set(0.0);
-            info!(%mint, pending, "Pending past the search verified from the indexed deposits");
+            info!(%mint, "Pending past the search verified from the indexed deposits");
             Ok(pending)
         }
         None => {
@@ -4519,6 +4519,9 @@ mod tests {
             .without_time()
             .with_writer(move || CapturedLog(writer.clone()))
             .finish();
+        // With one subscriber alive, tracing asks the thread that first reaches a log line
+        // whether it is enabled, so a parallel test could turn it off here. Two avoid that.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let guard = tracing::subscriber::set_default(subscriber);
         let output = f.await;
         drop(guard);
@@ -6563,9 +6566,19 @@ mod tests {
 
         mock.pending_transactions.lock().unwrap().push(deposit(267));
         land_late(&mut server).await;
-        apply_once(&mut state, &mint, ApplyTrigger::Background, None)
-            .await
-            .unwrap();
+        let (applied, log) = captured_log(apply_once(
+            &mut state,
+            &mint,
+            ApplyTrigger::Background,
+            None,
+        ))
+        .await;
+        applied.unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("Pending past the search verified"))
+            .unwrap_or_else(|| panic!("no pending line: {log}"));
+        assert!(!line.contains(&(257 * MAX).to_string()), "{line}");
         let sent = &attempts_of(&mock)[1];
         assert_eq!(sent.applied_pending, Some(257 * MAX));
         assert_eq!(sent.prior_available, Some(5_000));
