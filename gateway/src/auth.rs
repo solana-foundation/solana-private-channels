@@ -757,6 +757,8 @@ pub fn verify_bearer(auth_header: Option<&str>, decoding_keys: &[DecodingKey]) -
     let mut validation = Validation::new(Algorithm::EdDSA);
     validation.set_issuer(&[JWT_ISSUER]);
     validation.set_audience(&[JWT_AUDIENCE]);
+    // Without this a missing or malformed `iss` or `aud` is skipped, not refused.
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     decoding_keys.iter().find_map(|key| {
         decode::<Claims>(token, key, &validation)
             .ok()
@@ -1011,6 +1013,48 @@ mod tests {
                 let token = forge_with(&signing_key, Role::Operator, exp, iss, aud);
                 let header = format!("Bearer {token}");
                 assert!(verify_bearer(Some(&header), &rotation_keys(&previous)).is_none());
+            }
+        }
+    }
+
+    /// A missing or malformed issuer or audience is refused, not skipped.
+    #[test]
+    fn verify_bearer_requires_a_readable_issuer_and_audience() {
+        let previous = Keypair::new();
+        for signing_key in [SIGNING_KEY.to_string(), previous.to_base58_string()] {
+            for claim in ["iss", "aud"] {
+                for bad in [
+                    None,
+                    Some(Value::Null),
+                    Some(json!(7)),
+                    Some(json!({ "not": "a string" })),
+                ] {
+                    let mut claims = json!({
+                        "sub": Uuid::new_v4().to_string(),
+                        "role": "operator",
+                        "exp": Utc::now().timestamp() + 3600,
+                        "iss": JWT_ISSUER,
+                        "aud": JWT_AUDIENCE,
+                    });
+                    let case = format!("{claim} = {bad:?}");
+                    match bad {
+                        Some(value) => claims[claim] = value,
+                        None => {
+                            claims.as_object_mut().unwrap().remove(claim);
+                        }
+                    }
+                    let token = encode(
+                        &Header::new(Algorithm::EdDSA),
+                        &claims,
+                        &encoding_key(&signing_key).unwrap(),
+                    )
+                    .unwrap();
+                    let header = format!("Bearer {token}");
+                    assert!(
+                        verify_bearer(Some(&header), &rotation_keys(&previous)).is_none(),
+                        "{case}"
+                    );
+                }
             }
         }
     }

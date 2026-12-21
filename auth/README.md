@@ -250,7 +250,7 @@ Tokens are signed with HS256. The payload contains:
 }
 ```
 
-The gateway validates `iss`, `aud`, and `exp` on every request. A token issued by any other service, even with the same secret but missing these claims, will be rejected.
+The gateway requires and validates `iss`, `aud`, and `exp` on every gated request. A token missing any of them, or with one it cannot read, is rejected even when signed with the right key.
 
 ### Rotating the secret
 
