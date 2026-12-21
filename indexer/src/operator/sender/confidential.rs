@@ -729,14 +729,11 @@ pub fn rebalance_decision(
     };
     match request.direction {
         RebalanceDirection::ToPublic if verified != request.expected_available => {
-            RebalanceDecision::Refuse(format!(
-                "verified available {verified} differs from expected {}",
-                request.expected_available
-            ))
+            RebalanceDecision::Refuse("available changed since the request".into())
         }
-        RebalanceDirection::ToPublic if request.amount > verified => RebalanceDecision::Refuse(
-            format!("amount {} above available {verified}", request.amount),
-        ),
+        RebalanceDirection::ToPublic if request.amount > verified => {
+            RebalanceDecision::Refuse(format!("amount {} above available", request.amount))
+        }
         RebalanceDirection::ToConfidential if request.amount > public => RebalanceDecision::Refuse(
             format!("amount {} above public balance {public}", request.amount),
         ),
@@ -1418,7 +1415,7 @@ async fn prepare_release(
         return Ok(Prepared::Park(
             metrics::BAIL_REASON_CONFIDENTIAL_BALANCE_LOW,
             format!(
-                "verified confidential available {available} below release {} for {mint}; rebalance to confidential",
+                "verified confidential available below release {} for {mint}; rebalance to confidential",
                 request.amount
             ),
         ));
@@ -1447,7 +1444,7 @@ async fn prepare_release(
         }
         Err(e) => return Err(format!("proof generation: {e}")),
     };
-    info!(%mint, available, ?source, "Built confidential release proofs");
+    info!(%mint, ?source, "Built confidential release proofs");
     Ok(Prepared::Ready {
         instructions: request.instructions(&proofs),
         verified: available,
@@ -4487,7 +4484,7 @@ mod tests {
         mock.pending_transactions.lock().unwrap()[0].confidential = true;
         let (mut state, _server, _) = sender_reading(&spec, 10, mock.clone()).await;
         let lease = row_updated_at(&mock, 1).unwrap();
-        let (tx, _rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
         submit_release(
             &mut state,
             request_for(1, Pubkey::new_unique(), lease),
@@ -4507,6 +4504,49 @@ mod tests {
                 .map(String::as_str),
             Some(metrics::BAIL_REASON_CONFIDENTIAL_BALANCE_LOW)
         );
+        // The message goes to the log and the webhook: the release amount, not the balance.
+        let message = rx.try_recv().unwrap().error_message.unwrap();
+        assert!(message.contains("below release 100"), "{message}");
+        assert!(!message.contains("50"), "{message}");
+    }
+
+    /// Runs `f` under a subscriber and returns what it logged.
+    async fn captured_log<F: std::future::Future>(f: F) -> (F::Output, String) {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || CapturedLog(writer.clone()))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let output = f.await;
+        drop(guard);
+        let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        (output, log)
+    }
+
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn building_release_proofs_does_not_log_the_available_balance() {
+        let (_, log) = captured_log(release_with(SendReply::AcceptedThenStatusFails)).await;
+        let line = log
+            .lines()
+            .find(|line| line.contains("Built confidential release proofs"))
+            .unwrap_or_else(|| panic!("no proof line: {log}"));
+        // `release_with` holds 5,000 available.
+        assert!(!line.contains("5000"), "{line}");
     }
 
     /// A 9-decimal mint: a 5,000-token deposit raced our apply and the operator restarted
@@ -5139,6 +5179,21 @@ mod tests {
             rebalance_decision(&to_confidential, Some(1_000), 49),
             RebalanceDecision::Refuse(_)
         ));
+    }
+
+    /// A refusal is logged and stored on the request, so it never names the balance.
+    #[test]
+    fn a_refused_move_to_public_does_not_name_the_available_balance() {
+        for (amount, expected, verified) in [(300, 1_000, 700), (2_000, 1_000, 1_000)] {
+            let request = rebalance(RebalanceDirection::ToPublic, amount, expected);
+            let RebalanceDecision::Refuse(reason) = rebalance_decision(&request, Some(verified), 0)
+            else {
+                panic!("{amount} against {verified} must be refused");
+            };
+            for balance in [expected, verified] {
+                assert!(!reason.contains(&balance.to_string()), "{reason}");
+            }
+        }
     }
 
     #[tokio::test]
