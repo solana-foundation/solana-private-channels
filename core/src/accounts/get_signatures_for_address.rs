@@ -49,17 +49,22 @@ pub async fn get_signatures_for_address(
 }
 
 // Shared with the test below so it plans the exact production query.
+// OFFSET 0 keeps the two conditions apart, so Postgres finds the signature first, a few
+// rows at most. Together it could walk the address's whole history in the primary key.
 const RESOLVE_CURSOR_SQL: &str = "SELECT slot, signature \
-     FROM address_signatures \
-     WHERE signature = $1 \
-     LIMIT 1";
+     FROM (SELECT address, slot, signature \
+           FROM address_signatures \
+           WHERE signature = $1 \
+           OFFSET 0) AS hit \
+     WHERE address = $2";
 
 /// Resolves a pagination cursor signature to its `(slot, raw_signature_bytes)`
-/// position in `address_signatures`.
+/// position in the history of `address`.
 ///
 /// Returns `Ok(None)` when `sig` is `None` (no cursor supplied by the caller).
 ///
-/// Returns `Err` when the signature is supplied but not found in the table.
+/// Returns `Err` when the signature is supplied but not found for `address`. One from
+/// another address gets the same error, so a caller cannot learn that it exists.
 /// We treat it as an explicit error instead,
 /// since the silent fallback breaks pagination in a non-obvious way.
 ///
@@ -67,6 +72,7 @@ const RESOLVE_CURSOR_SQL: &str = "SELECT slot, signature \
 /// to the main query, avoiding correlated subqueries in the WHERE clause.
 async fn resolve_cursor(
     pool: &PgPool,
+    address: &Pubkey,
     sig: Option<&Signature>,
     label: &str,
 ) -> Result<Option<(i64, Vec<u8>)>> {
@@ -77,6 +83,7 @@ async fn resolve_cursor(
 
     let row = sqlx::query(RESOLVE_CURSOR_SQL)
         .bind(sig.as_ref() as &[u8])
+        .bind(address.as_ref())
         .fetch_optional(pool)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to look up '{}' cursor: {}", label, e))?;
@@ -117,15 +124,15 @@ async fn get_signatures_for_address_postgres(
     // Each cursor is validated and resolved to a (slot, signature) position in
     // one query per cursor. This achieves two things:
     //
-    //   1. Early error on unknown cursor — if the signature isn't in
-    //      address_signatures we return an explicit error rather than silently
+    //   1. Early error on unknown cursor — if the signature isn't in the
+    //      address's history we return an explicit error rather than silently
     //      producing a wrong or empty result set.
     //
     //   2. Simpler main query — the resolved positions are passed as plain bind
     //      parameters so the WHERE clause uses direct row comparisons rather
     //      than correlated subqueries.
-    let before_pos = resolve_cursor(pool.as_ref(), before, "before").await?;
-    let until_pos = resolve_cursor(pool.as_ref(), until, "until").await?;
+    let before_pos = resolve_cursor(pool.as_ref(), address, before, "before").await?;
+    let until_pos = resolve_cursor(pool.as_ref(), address, until, "until").await?;
 
     // Unpack into separate slot / signature components for sqlx binding.
     // sqlx does not support binding tuple types directly.
@@ -299,9 +306,10 @@ mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
-        // A plain EXPLAIN plan does not depend on the bound value, so any signature works.
+        // A plain EXPLAIN plan does not depend on the bound values, so any will do.
         let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {RESOLVE_CURSOR_SQL}"))
             .bind(Signature::new_unique().as_ref() as &[u8])
+            .bind(Pubkey::new_unique().to_bytes().to_vec())
             .fetch_all(&mut *tx)
             .await
             .unwrap();
@@ -309,6 +317,5 @@ mod tests {
 
         assert!(plan.contains("address_signatures_signature_idx"), "{plan}");
         assert!(!plan.contains("address_signatures_pkey"), "{plan}");
-        assert!(plan.contains("Index Only Scan"), "{plan}");
     }
 }

@@ -1459,6 +1459,38 @@ mod tests {
             .contains("'until' is unavailable"));
     }
 
+    /// A cursor from another address gets the same error as an unknown one, so it cannot
+    /// tell a caller that the signature exists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_signatures_for_address_refuses_a_cursor_from_another_address() {
+        let (mut db, _pg) = start_test_postgres().await;
+        let to = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        store_tx_at_slot(&mut db, &to, 10).await;
+        let foreign_sig = store_tx_at_slot(&mut db, &other, 20).await;
+        let ghost_sig = solana_sdk::signature::Signature::new_unique();
+
+        for label in ["before", "until"] {
+            let mut errors = Vec::new();
+            for sig in [&foreign_sig, &ghost_sig] {
+                let (before, until) = match label {
+                    "before" => (Some(sig), None),
+                    _ => (None, Some(sig)),
+                };
+                let err = db
+                    .get_signatures_for_address(&to, 10, before, until, None)
+                    .await
+                    .expect_err("a cursor outside the address must be refused");
+                errors.push(err.to_string());
+            }
+            assert!(
+                errors[0].contains(&format!("'{label}' is unavailable")),
+                "{errors:?}"
+            );
+            assert_eq!(errors[0], errors[1]);
+        }
+    }
+
     /// Address history resolves against Postgres even when the cache holds
     /// nothing. The cached index only carries signatures written since the cache
     /// attached, so a truncated history would read as a complete one.
