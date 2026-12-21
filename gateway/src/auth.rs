@@ -55,6 +55,10 @@ pub struct Claims {
     pub role: Role,
     /// Expiry timestamp (Unix seconds). Validated automatically.
     pub exp: usize,
+    /// Issuer and audience. `String` so an array holding the right value is refused, as
+    /// the auth service refuses it.
+    pub iss: String,
+    pub aud: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -757,7 +761,7 @@ pub fn verify_bearer(auth_header: Option<&str>, decoding_keys: &[DecodingKey]) -
     let mut validation = Validation::new(Algorithm::EdDSA);
     validation.set_issuer(&[JWT_ISSUER]);
     validation.set_audience(&[JWT_AUDIENCE]);
-    // Without this a missing or malformed `iss` or `aud` is skipped, not refused.
+    // By default jsonwebtoken skips a missing or malformed `iss` or `aud`.
     validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     decoding_keys.iter().find_map(|key| {
         decode::<Claims>(token, key, &validation)
@@ -884,16 +888,6 @@ mod tests {
         crate::decode_public_key("JWT_PUBLIC_KEY", PUBLIC_KEY).unwrap()
     }
 
-    /// Full claims struct including `iss`/`aud` so forged tokens pass gateway validation.
-    #[derive(serde::Serialize)]
-    struct FullClaims {
-        sub: String,
-        role: Role,
-        exp: usize,
-        iss: String,
-        aud: String,
-    }
-
     fn forge_token(role: Role, exp_offset_secs: i64) -> String {
         forge_with(SIGNING_KEY, role, exp_offset_secs, JWT_ISSUER, JWT_AUDIENCE)
     }
@@ -905,7 +899,7 @@ mod tests {
         iss: &str,
         aud: &str,
     ) -> String {
-        let claims = FullClaims {
+        let claims = Claims {
             sub: Uuid::new_v4().to_string(),
             role,
             exp: (Utc::now().timestamp() + exp_offset_secs) as usize,
@@ -936,6 +930,8 @@ mod tests {
             sub: Uuid::new_v4().to_string(),
             role,
             exp: (Utc::now().timestamp() + 3600) as usize,
+            iss: JWT_ISSUER.to_string(),
+            aud: JWT_AUDIENCE.to_string(),
         }
     }
 
@@ -1017,43 +1013,44 @@ mod tests {
         }
     }
 
-    /// A missing or malformed issuer or audience is refused, not skipped.
+    /// A missing issuer or audience, or one that is not a string, is refused, not skipped.
     #[test]
-    fn verify_bearer_requires_a_readable_issuer_and_audience() {
+    fn verify_bearer_requires_a_string_issuer_and_audience() {
         let previous = Keypair::new();
         for signing_key in [SIGNING_KEY.to_string(), previous.to_base58_string()] {
+            let accepts = |claims: &Value| {
+                let token = encode(
+                    &Header::new(Algorithm::EdDSA),
+                    claims,
+                    &encoding_key(&signing_key).unwrap(),
+                )
+                .unwrap();
+                let header = format!("Bearer {token}");
+                verify_bearer(Some(&header), &rotation_keys(&previous)).is_some()
+            };
+            let valid = json!({
+                "sub": Uuid::new_v4().to_string(),
+                "role": "operator",
+                "exp": Utc::now().timestamp() + 3600,
+                "iss": JWT_ISSUER,
+                "aud": JWT_AUDIENCE,
+            });
+            assert!(accepts(&valid), "only the changed claim may refuse a token");
+
             for claim in ["iss", "aud"] {
+                let mut missing = valid.clone();
+                missing.as_object_mut().unwrap().remove(claim);
+                assert!(!accepts(&missing), "missing {claim}");
+
                 for bad in [
-                    None,
-                    Some(Value::Null),
-                    Some(json!(7)),
-                    Some(json!({ "not": "a string" })),
+                    Value::Null,
+                    json!(7),
+                    json!({ "not": "a string" }),
+                    json!([valid[claim], "evil"]),
                 ] {
-                    let mut claims = json!({
-                        "sub": Uuid::new_v4().to_string(),
-                        "role": "operator",
-                        "exp": Utc::now().timestamp() + 3600,
-                        "iss": JWT_ISSUER,
-                        "aud": JWT_AUDIENCE,
-                    });
-                    let case = format!("{claim} = {bad:?}");
-                    match bad {
-                        Some(value) => claims[claim] = value,
-                        None => {
-                            claims.as_object_mut().unwrap().remove(claim);
-                        }
-                    }
-                    let token = encode(
-                        &Header::new(Algorithm::EdDSA),
-                        &claims,
-                        &encoding_key(&signing_key).unwrap(),
-                    )
-                    .unwrap();
-                    let header = format!("Bearer {token}");
-                    assert!(
-                        verify_bearer(Some(&header), &rotation_keys(&previous)).is_none(),
-                        "{case}"
-                    );
+                    let mut malformed = valid.clone();
+                    malformed[claim] = bad;
+                    assert!(!accepts(&malformed), "{claim} = {}", malformed[claim]);
                 }
             }
         }

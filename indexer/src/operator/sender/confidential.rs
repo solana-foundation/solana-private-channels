@@ -4013,6 +4013,8 @@ mod tests {
     const SIMULATED_UNITS: u64 = 500_000;
     /// The read floor the sender starts with in `release_with`.
     const RELEASE_FLOOR: u64 = 10;
+    /// What the escrow holds in `release_with`. No other logged number contains it.
+    const RELEASE_AVAILABLE: u64 = 7_654_321;
 
     /// Run one release whose simulation and sends go as `reply` says.
     async fn release_with(reply: SendReply) -> ReleaseRun {
@@ -4021,7 +4023,7 @@ mod tests {
 
     /// `release_with`, on a row with an earlier journaled attempt when `journaled`.
     async fn release_run(reply: SendReply, journaled: bool) -> ReleaseRun {
-        let (_, spec) = escrow(5_000, 5_000);
+        let (_, spec) = escrow(RELEASE_AVAILABLE, RELEASE_AVAILABLE);
         let mock = MockStorage::new();
         push_processing_row(&mock, 1);
         mock.pending_transactions.lock().unwrap()[0].confidential = true;
@@ -4361,7 +4363,10 @@ mod tests {
     /// predates that landing; a read after it already shows the release.
     #[tokio::test]
     async fn a_nonce_used_settle_keeps_the_balance_the_read_verified() {
-        for (landed, kept) in [(RELEASE_FLOOR - 5, 5_000), (RELEASE_FLOOR + 40, 4_900)] {
+        for (landed, kept) in [
+            (RELEASE_FLOOR - 5, RELEASE_AVAILABLE),
+            (RELEASE_FLOOR + 40, RELEASE_AVAILABLE - 100),
+        ] {
             let run = release_run(SendReply::NonceUsedLandedAt(landed), true).await;
             assert_eq!(run.sends, 0);
             let conf = run.state.confidential.as_ref().unwrap();
@@ -4544,12 +4549,11 @@ mod tests {
     #[tokio::test]
     async fn building_release_proofs_does_not_log_the_available_balance() {
         let (_, log) = captured_log(release_with(SendReply::AcceptedThenStatusFails)).await;
-        let line = log
-            .lines()
-            .find(|line| line.contains("Built confidential release proofs"))
-            .unwrap_or_else(|| panic!("no proof line: {log}"));
-        // `release_with` holds 5,000 available.
-        assert!(!line.contains("5000"), "{line}");
+        assert!(log.contains("Built confidential release proofs"), "{log}");
+        // Neither the balance nor what is left of it after the 100 release, on any line.
+        for balance in [RELEASE_AVAILABLE, RELEASE_AVAILABLE - 100] {
+            assert!(!log.contains(&balance.to_string()), "{log}");
+        }
     }
 
     /// A 9-decimal mint: a 5,000-token deposit raced our apply and the operator restarted
@@ -6574,11 +6578,11 @@ mod tests {
         ))
         .await;
         applied.unwrap();
-        let line = log
-            .lines()
-            .find(|line| line.contains("Pending past the search verified"))
-            .unwrap_or_else(|| panic!("no pending line: {log}"));
-        assert!(!line.contains(&(257 * MAX).to_string()), "{line}");
+        assert!(log.contains("Pending past the search verified"), "{log}");
+        // Neither pending nor the available balance it becomes, on any line.
+        for balance in [257 * MAX, 5_000 + 257 * MAX] {
+            assert!(!log.contains(&balance.to_string()), "{log}");
+        }
         let sent = &attempts_of(&mock)[1];
         assert_eq!(sent.applied_pending, Some(257 * MAX));
         assert_eq!(sent.prior_available, Some(5_000));

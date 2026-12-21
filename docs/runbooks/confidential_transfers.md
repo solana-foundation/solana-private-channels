@@ -299,7 +299,10 @@ pending. Public funds of the mint may cover it.
    it only if the public balance no longer covers the amount. A `--to-public` request
    also records the available balance it was made against (`expected_available`) and is
    refused if that changed before it ran, for example after a release or an apply on a
-   busy mint; check the balance and request again with a new id. A request left `sent`
+   busy mint; check the balance and request again with a new id. No refusal states the
+   balance. The last one the sender verified is
+   `SELECT verified_available FROM confidential_mint_state WHERE mint = :'mint';`
+   (no row until its first transaction on the mint lands). A request left `sent`
    becomes `completed` once its transaction finalizes successfully, and `failed` once it
    finalizes with an error or its blockhash expired and the signature is absent from
    history; until then it stays `sent`. A request the sender refuses before sending ends

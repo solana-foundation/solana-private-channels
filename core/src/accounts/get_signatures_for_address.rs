@@ -64,7 +64,8 @@ const RESOLVE_CURSOR_SQL: &str = "SELECT slot, signature \
 /// Returns `Ok(None)` when `sig` is `None` (no cursor supplied by the caller).
 ///
 /// Returns `Err` when the signature is supplied but not found for `address`. One from
-/// another address gets the same error, so a caller cannot learn that it exists.
+/// another address gets the same error, so this method does not reveal that it exists.
+/// `getSignatureStatuses` still does, by design, to anyone holding the signature.
 /// We treat it as an explicit error instead,
 /// since the silent fallback breaks pagination in a non-obvious way.
 ///
