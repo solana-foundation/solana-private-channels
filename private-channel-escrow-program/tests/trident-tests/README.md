@@ -77,12 +77,11 @@ escrow's ElGamal key is unchanged; the bitmap holds exactly the spent nonces.
 
 ## Running
 
-Build the program first (from repo root). `cargo-build-sbf` must run from
-`program/` so it sees only the on-chain package; above that it also pulls the
-client crate and its host-only deps:
+Build the program first (from repo root). The harnesses load an SBPF v0 build in
+`target/fuzz/`, because Trident's runtime (agave 2.3) predates final SBPF v3:
 
 ```bash
-make -C private-channel-escrow-program build-no-clients
+make -C private-channel-escrow-program build-fuzz
 ```
 
 Run a harness:

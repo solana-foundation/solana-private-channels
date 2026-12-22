@@ -9,7 +9,7 @@ PROGRAM_ENV_KEY := ESCROW_PROGRAM_ID
 # so every build targets v3. Override only for local experiments.
 SBF_ARCH ?= v3
 
-.PHONY: install build build-test build-no-clients build-hook-fixture fmt generate-idl generate-clients
+.PHONY: install build build-test build-no-clients build-hook-fixture build-fuzz fmt generate-idl generate-clients
 .PHONY: unit-test integration-test integration-test-no-build all-test fuzz
 .PHONY: unit-coverage coverage-html all-coverage
 .PHONY: build-localnet build-devnet deploy-devnet
@@ -46,6 +46,11 @@ build-hook-fixture:
 # Avoids the pnpm dependency that `generate-clients` requires.
 build-no-clients:
 	cd program && cargo-build-sbf --arch $(SBF_ARCH)
+
+# Trident's embedded runtime (agave 2.3) only knows a draft of SBPF v3, so fuzzing runs
+# a v0 build of the same source in target/fuzz. Switch back once Trident supports agave 4.
+build-fuzz:
+	cd program && cargo-build-sbf --arch v0 --sbf-out-dir ../../target/fuzz
 
 # Format / lint code
 fmt:
