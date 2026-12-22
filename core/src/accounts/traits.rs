@@ -73,8 +73,8 @@ impl AccountsDB {
         super::get_transaction::get_transaction(self, signature).await
     }
 
-    /// `slot_ranges` restricts the page to those inclusive slot windows, or
-    /// `None` for the whole history. It can only narrow a result.
+    /// `slot_ranges` restricts the page and its cursors to those inclusive slot
+    /// windows, or `None` for the whole history. It can only narrow a result.
     pub async fn get_signatures_for_address(
         &self,
         address: &Pubkey,
@@ -1488,6 +1488,61 @@ mod tests {
                 "{errors:?}"
             );
             assert_eq!(errors[0], errors[1]);
+        }
+    }
+
+    /// A new owner's cursor from before the handoff gets the same error as an unknown one,
+    /// so it cannot confirm that the previous owner's signature touched the account.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_signatures_for_address_refuses_a_cursor_from_a_previous_owner() {
+        let (mut db, _pg) = start_test_postgres().await;
+        let account = Pubkey::new_unique();
+        let previous_owner_sig = store_tx_at_slot(&mut db, &account, 10).await;
+        let handoff_sig = store_tx_at_slot(&mut db, &account, 20).await;
+        let new_owner_older_sig = store_tx_at_slot(&mut db, &account, 30).await;
+        let new_owner_newer_sig = store_tx_at_slot(&mut db, &account, 40).await;
+        let ghost_sig = solana_sdk::signature::Signature::new_unique();
+        let new_owner_window = [(21, i64::MAX)];
+
+        // Their own cursors still page.
+        let results = db
+            .get_signatures_for_address(
+                &account,
+                10,
+                Some(&new_owner_newer_sig),
+                Some(&new_owner_older_sig),
+                Some(&new_owner_window),
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].signature, new_owner_older_sig.to_string());
+
+        for label in ["before", "until"] {
+            let mut errors = Vec::new();
+            for sig in [&ghost_sig, &previous_owner_sig, &handoff_sig] {
+                let (before, until) = match label {
+                    "before" => (Some(sig), None),
+                    _ => (None, Some(sig)),
+                };
+                let err = db
+                    .get_signatures_for_address(
+                        &account,
+                        10,
+                        before,
+                        until,
+                        Some(&new_owner_window),
+                    )
+                    .await
+                    .expect_err("a cursor outside the caller's windows must be refused");
+                errors.push(err.to_string());
+            }
+            assert!(
+                errors[0].contains(&format!("'{label}' is unavailable")),
+                "{errors:?}"
+            );
+            assert_eq!(errors[1], errors[0]);
+            assert_eq!(errors[2], errors[0]);
         }
     }
 

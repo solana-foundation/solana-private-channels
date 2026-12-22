@@ -6,7 +6,7 @@
 - The Privy signer backend is removed. Signers are `memory`, `vault` or `turnkey`; `ADMIN_SIGNER`/`OPERATOR_SIGNER=privy` (or `admin_signer`/`operator_signer: privy` in Ansible and Helm) is refused at startup and in preflight. Move a Privy role to another backend first: a new key is a key rotation, see [docs/runbooks/key_rotation.md](docs/runbooks/key_rotation.md)
 
 ### Core node and RPC
-- `getSignaturesForAddress` refuses a `before` or `until` signature that is not in the queried address's history, with the same error as an unknown one. It used to accept any stored signature, which told a caller that another address's transaction existed. `getSignatureStatuses` still answers for any signature the caller holds, by design
+- `getSignaturesForAddress` refuses a `before` or `until` signature that is not in the queried address's history, or that falls outside the slots a User owned the address for, with the same error as an unknown one. It used to accept any stored signature, which told a caller that another address's transaction existed, or that a previous owner's touched the account. `getSignatureStatuses` still answers for any signature the caller holds, by design
 
 ### Gateway and auth
 - The gateway refuses a JWT whose `iss` or `aud` is missing or not a string. Only a wrong value was refused before. Tokens from the auth service always carry both
