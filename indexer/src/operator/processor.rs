@@ -1173,7 +1173,7 @@ async fn check_withdrawal_preflights_inner(
 
         let on_chain = processor_state
             .mint_cache
-            .get_ata_balance(&instance_ata)
+            .get_ata_balance(&instance_ata, gate_slot)
             .await?;
         if on_chain < amount {
             return Ok(Some(BailReason::new(
@@ -2401,32 +2401,20 @@ mod tests {
         (processor_state, server)
     }
 
-    /// Answer `getTokenAccountBalance` with `amount`, for the escrow-drain check.
-    fn mock_token_balance(server: &mut mockito::ServerGuard, amount: u64) -> mockito::Mock {
-        server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::Regex(
-                r#""method"\s*:\s*"getTokenAccountBalance""#.into(),
-            ))
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "context": {"slot": 1},
-                        "value": {
-                            "amount": amount.to_string(),
-                            "decimals": 6,
-                            "uiAmount": 0.0,
-                            "uiAmountString": "0"
-                        }
-                    }
-                })
-                .to_string(),
-            )
-            .expect_at_least(1)
-            .create()
+    /// Answer the read of `mint`'s escrow account with `amount`, for the escrow-drain check.
+    fn mock_escrow_balance(
+        server: &mut mockito::ServerGuard,
+        ps: &ProcessorState,
+        mint: &Pubkey,
+        amount: u64,
+    ) -> mockito::Mock {
+        let instance = ps.release_funds_state.as_ref().unwrap().instance_pda;
+        mock_account_read(
+            server,
+            &get_associated_token_address_with_program_id(&instance, mint, &spl_token_2022::id()),
+            &spl_token_2022::id(),
+            token_2022_account_bytes(amount),
+        )
     }
 
     /// Answer `getAccountInfo` for one specific address. The canned mock keys on
@@ -2465,6 +2453,20 @@ mod tests {
             )
             .expect_at_least(1)
             .create()
+    }
+
+    /// A Token-2022 account with no extensions holding `amount`.
+    fn token_2022_account_bytes(amount: u64) -> Vec<u8> {
+        let mut data = vec![0u8; Token2022AccountState::LEN];
+        Token2022AccountState {
+            mint: Pubkey::new_unique(),
+            owner: Pubkey::new_unique(),
+            amount,
+            state: AccountState::Initialized,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut data);
+        data
     }
 
     /// Answer `getLatestBlockhash` at `slot`, the tip the allowlist read binds to.
@@ -3585,6 +3587,58 @@ mod tests {
         );
     }
 
+    /// The escrow of a delegated mint was funded after a lagging backend's last slot. Its
+    /// old balance must not park the row as drained, so the read carries the gate slot.
+    #[tokio::test]
+    async fn a_delegated_escrow_balance_is_read_at_the_gate_slot() {
+        let mint = Pubkey::new_unique();
+        let storage = Arc::new(Storage::Mock(MockStorage::new()));
+        insert_token_2022_mint_row(&storage, &mint);
+        // `processor_state_for` answers the gate read at this slot.
+        let gate_slot = 500;
+        let (mut ps, mut server) = processor_state_for(
+            &storage,
+            &mint,
+            allowed_mint_bytes_token_2022(1 << EXTENSION_BIT_PERMANENT_DELEGATE),
+        )
+        .await;
+        assume_mint_allowlisted(&mut ps, &mint);
+        let instance = ps.release_funds_state.as_ref().unwrap().instance_pda;
+        let escrow_ata =
+            get_associated_token_address_with_program_id(&instance, &mint, &spl_token_2022::id());
+        // The lagging backend's view: nothing deposited yet.
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(
+                r#""method"\s*:\s*"getTokenAccountBalance""#.into(),
+            ))
+            .with_body(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":{"amount":"0","decimals":6,"uiAmount":0.0,"uiAmountString":"0"}}}"#,
+            )
+            .create();
+        mock_account_read_at_slot(
+            &mut server,
+            &escrow_ata,
+            &spl_token_2022::id(),
+            token_2022_account_bytes(5_000),
+            gate_slot,
+        );
+
+        let (outcome, update, builder) =
+            run_one_withdrawal(&mut ps, storage, withdrawal_for(&mint, 5)).await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            update.is_none(),
+            "a funded escrow must not park the row: {:?}",
+            update.and_then(|parked| parked.error_message)
+        );
+        assert!(
+            matches!(builder, Some(TransactionBuilder::ReleaseFunds(_))),
+            "the withdrawal must be dispatched"
+        );
+    }
+
     /// A backend that cannot answer at the tip refuses the gate read. That has to stay
     /// a transient error the row is requeued on, never a park, or a lagging backend
     /// strands the row again.
@@ -4506,7 +4560,7 @@ mod tests {
         )
         .await;
         // Escrow balance 500 is short of the 1000 the withdrawal needs.
-        mock_token_balance(&mut server, 500);
+        mock_escrow_balance(&mut server, &ps, &mint_pubkey, 500);
 
         // The allowlist gate is not this test's subject; treat the mint as proved.
         assume_mint_allowlisted(&mut ps, &mint_pubkey);
@@ -6666,7 +6720,7 @@ mod tests {
         )
         .await;
         // On-chain balance < amount → should bail to ManualReview.
-        mock_token_balance(&mut server, 500);
+        mock_escrow_balance(&mut server, &ps, &mint_pubkey, 500);
 
         // The allowlist gate is not this test's subject; treat the mint as proved.
         assume_mint_allowlisted(&mut ps, &mint_pubkey);
@@ -6775,7 +6829,7 @@ mod tests {
             allowed_mint_bytes_token_2022(1 << EXTENSION_BIT_PERMANENT_DELEGATE),
         )
         .await;
-        mock_token_balance(&mut server, 5000);
+        mock_escrow_balance(&mut server, &ps, &mint_pubkey, 5000);
 
         // The allowlist gate is not this test's subject; treat the mint as proved.
         assume_mint_allowlisted(&mut ps, &mint_pubkey);

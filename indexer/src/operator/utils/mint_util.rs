@@ -6,9 +6,6 @@ use crate::operator::RpcClientWithRetry;
 use crate::storage::common::models::MintStatusAtSlot;
 use crate::storage::Storage;
 use private_channel_confidential::{AeBytes, Ciphertext, ReleaseFee};
-use solana_rpc_client_api::client_error;
-use solana_rpc_client_api::client_error::ErrorKind;
-use solana_rpc_client_api::request::RpcError;
 use solana_sdk::account::Account;
 use solana_sdk::instruction::{AccountMeta, Instruction};
 use solana_sdk::pubkey::Pubkey;
@@ -36,21 +33,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const DECIMALS_OFFSET: usize = 44;
-
-/// `getTokenAccountBalance` returns `RpcResponseError { code: -32602, ... }`
-/// when the ATA does not exist. The lowercased substring match is a fallback
-/// for non-standard RPC providers that may surface the same condition with a
-/// different code.
-fn is_account_not_found(e: &client_error::Error) -> bool {
-    let ErrorKind::RpcError(RpcError::RpcResponseError { code, message, .. }) = &*e.kind else {
-        return false;
-    };
-    if *code == -32602 {
-        return true;
-    }
-    let msg = message.to_lowercase();
-    msg.contains("could not find account") || msg.contains("account not found")
-}
 
 /// Reads a mint, telling "absent" apart from "could not read"; `get_account` merges both.
 ///
@@ -435,42 +417,31 @@ impl MintCache {
         Ok(HookExtras::Resolved(extras))
     }
 
-    /// Live fetch of a token account's raw balance (base units).
+    /// Live fetch of a Token-2022 account's public balance (base units).
     ///
     /// Intended for the permanent-delegate pre-flight: we can't trust our
     /// indexed balance because a permanent delegate may have moved tokens
     /// out of the escrow ATA without emitting a PrivateChannel program event. Only
     /// call this once the reviewed profile says the mint has a permanent delegate.
-    pub async fn get_ata_balance(&self, ata: &Pubkey) -> Result<u64, OperatorError> {
-        let rpc = self.rpc_client.as_ref().ok_or_else(|| {
-            OperatorError::RpcError("get_ata_balance requires an RPC client".to_string())
-        })?;
-
-        // A non-existent ATA is semantically a zero balance — return Ok(0)
-        // so the caller can compare it against the expected amount. Mapping
-        // the not-found error to RpcError would classify it as Transient
-        // and restart the operator forever on a condition that won't heal.
-        match rpc.get_token_account_balance(ata).await {
-            Ok(ui_amount) => ui_amount.amount.parse::<u64>().map_err(|e| {
-                OperatorError::RpcError(format!(
-                    "failed to parse token balance '{}' for {ata}: {e}",
-                    ui_amount.amount
-                ))
-            }),
-            Err(e) if is_account_not_found(&e) => Ok(0),
-            Err(e) => Err(OperatorError::RpcError(format!(
-                "get_token_account_balance({ata}): {e}"
-            ))),
-        }
+    ///
+    /// `min_slot` is the slot the withdrawal's `AllowedMint` read answered at, so a
+    /// backend that has not seen a deposit cannot answer.
+    pub async fn get_ata_balance(&self, ata: &Pubkey, min_slot: u64) -> Result<u64, OperatorError> {
+        let (account, _) = self.read_confidential_account(ata, min_slot).await?;
+        Ok(match account {
+            // No such account is a zero balance. An error would be retried as transient, on
+            // a condition that does not heal.
+            ConfidentialAccountRead::Absent | ConfidentialAccountRead::NotToken2022 => 0,
+            ConfidentialAccountRead::NotConfigured { public_amount, .. } => public_amount,
+            ConfidentialAccountRead::Configured(view) => view.public_amount,
+        })
     }
 
     /// Whether the token account is frozen.
     ///
-    /// Reads the account rather than its balance because `state` is not part of
-    /// the `getTokenAccountBalance` response. Kept separate from
-    /// `get_ata_balance` so a delegated mint's balance check keeps its own
-    /// round-trip; only a mint that is both freezable and delegated pays twice.
-    /// Only call this after `has_freeze_authority` came back true.
+    /// Kept separate from `get_ata_balance` so a delegated mint's balance check
+    /// keeps its own round-trip; only a mint that is both freezable and delegated
+    /// pays twice. Only call this after `has_freeze_authority` came back true.
     ///
     /// `min_slot` is the slot the withdrawal's `AllowedMint` read answered at, so a
     /// backend that has not seen a thaw cannot answer.
@@ -484,9 +455,7 @@ impl MintCache {
             .await
             .map_err(|e| OperatorError::RpcError(format!("get_account({ata}): {e}")))?;
 
-        // An account that does not exist cannot be frozen. `getAccountInfo` reports
-        // absence in its success shape, so unlike the balance read this needs no
-        // error-shape sniffing.
+        // An account that does not exist cannot be frozen.
         let Some(account) = response.value else {
             return Ok(false);
         };
@@ -1153,7 +1122,7 @@ mod tests {
         let cache = MintCache::new(storage);
 
         let err = cache
-            .get_ata_balance(&create_test_mint())
+            .get_ata_balance(&create_test_mint(), 1)
             .await
             .expect_err("get_ata_balance should require RPC");
         assert!(
@@ -1163,59 +1132,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_ata_balance_parses_amount_from_rpc() {
-        let ata = Pubkey::new_unique();
-        let balance_response = serde_json::json!({
-            "context": {"slot": 1},
-            "value": {
-                "amount": "123456789",
-                "decimals": 6,
-                "uiAmount": 123.456789,
-                "uiAmountString": "123.456789"
-            }
-        });
+    async fn get_ata_balance_reads_the_account_amount() {
+        let amount = 123_456_789;
+        let cache = cache_answering(confidential_fixtures::rpc_account(
+            &TOKEN_2022_PROGRAM_ID,
+            &create_mock_token_account_data(amount, false),
+            1,
+        ));
 
-        let mut mocks = std::collections::HashMap::new();
-        mocks.insert(RpcRequest::GetTokenAccountBalance, balance_response);
-        let rpc_client = RpcClientWithRetry::new_mocked(mocks);
-
-        let storage = Arc::new(Storage::Mock(MockStorage::new()));
-        let cache = MintCache::with_rpc(storage, Arc::new(rpc_client));
-
-        let balance = cache.get_ata_balance(&ata).await.unwrap();
-        assert_eq!(balance, 123_456_789);
+        let balance = cache
+            .get_ata_balance(&Pubkey::new_unique(), 1)
+            .await
+            .unwrap();
+        assert_eq!(balance, amount);
     }
 
     #[tokio::test]
     async fn get_ata_balance_treats_a_missing_account_as_zero() {
-        let mut server = mockito::Server::new_async().await;
-        // The JSON-RPC code Solana returns for a token account that does not exist.
-        server
-            .mock("POST", "/")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"could not find account"},"id":1}"#,
-            )
-            .expect_at_least(1)
-            .create_async()
-            .await;
-
-        let rpc = RpcClientWithRetry::with_retry_config(
-            server.url(),
-            RetryConfig {
-                max_attempts: 1,
-                base_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(2),
-            },
-            CommitmentConfig::confirmed(),
-        );
-
         let storage = Arc::new(Storage::Mock(MockStorage::new()));
-        let cache = MintCache::with_rpc(storage, Arc::new(rpc));
+        let cache = MintCache::with_rpc(storage, Arc::new(rpc_reporting_absent_account()));
 
         let balance = cache
-            .get_ata_balance(&Pubkey::new_unique())
+            .get_ata_balance(&Pubkey::new_unique(), 1)
             .await
             .expect("a missing ATA is a zero balance, not a transient failure");
         assert_eq!(balance, 0);
@@ -1236,8 +1174,6 @@ mod tests {
         );
     }
 
-    /// The whole point of reading the account instead of the balance: `state` is
-    /// absent from the `getTokenAccountBalance` response.
     #[tokio::test]
     async fn is_ata_frozen_reads_the_account_state_byte() {
         for frozen in [false, true] {
