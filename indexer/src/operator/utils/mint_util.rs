@@ -481,9 +481,13 @@ impl MintCache {
     /// owner can flip the flag after this read, and then the withdraw fee is
     /// the bound. Only call this once the reviewed profile says the mint has
     /// `ConfidentialTransferMint`, the only mint whose accounts can carry it.
+    ///
+    /// `min_slot` is the slot the withdrawal's `AllowedMint` read answered at, so a
+    /// backend that has not seen the credits turned back on cannot answer.
     pub async fn refuses_non_confidential_credits(
         &self,
         ata: &Pubkey,
+        min_slot: u64,
     ) -> Result<bool, OperatorError> {
         let rpc = self.rpc_client.as_ref().ok_or_else(|| {
             OperatorError::RpcError(
@@ -492,7 +496,7 @@ impl MintCache {
         })?;
 
         let response = rpc
-            .get_account_with_context(ata, rpc.rpc_client.commitment())
+            .get_account_with_context_min_slot(ata, rpc.rpc_client.commitment(), Some(min_slot))
             .await
             .map_err(|e| OperatorError::RpcError(format!("get_account({ata}): {e}")))?;
 
@@ -1264,7 +1268,7 @@ mod tests {
 
             assert_eq!(
                 cache
-                    .refuses_non_confidential_credits(&Pubkey::new_unique())
+                    .refuses_non_confidential_credits(&Pubkey::new_unique(), 1)
                     .await
                     .unwrap(),
                 !allow_non_confidential_credits
@@ -1286,7 +1290,7 @@ mod tests {
         }));
 
         assert!(!cache
-            .refuses_non_confidential_credits(&Pubkey::new_unique())
+            .refuses_non_confidential_credits(&Pubkey::new_unique(), 1)
             .await
             .unwrap());
     }
@@ -1299,7 +1303,7 @@ mod tests {
         let cache = MintCache::with_rpc(storage, Arc::new(rpc_reporting_absent_account()));
 
         assert!(!cache
-            .refuses_non_confidential_credits(&Pubkey::new_unique())
+            .refuses_non_confidential_credits(&Pubkey::new_unique(), 1)
             .await
             .expect("a missing ATA is not a transient failure"));
     }
@@ -1311,7 +1315,7 @@ mod tests {
         let cache = cache_answering(token_account_response(0, false));
 
         assert!(cache
-            .refuses_non_confidential_credits(&Pubkey::new_unique())
+            .refuses_non_confidential_credits(&Pubkey::new_unique(), 1)
             .await
             .unwrap());
     }

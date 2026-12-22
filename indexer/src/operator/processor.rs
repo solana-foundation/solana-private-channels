@@ -1143,7 +1143,7 @@ async fn check_withdrawal_preflights_inner(
 
         if processor_state
             .mint_cache
-            .refuses_non_confidential_credits(&recipient_ata)
+            .refuses_non_confidential_credits(&recipient_ata, gate_slot)
             .await?
         {
             return Ok(Some(BailReason::new(
@@ -4076,6 +4076,59 @@ mod tests {
         assert!(
             matches!(builder, Some(TransactionBuilder::ReleaseFunds(_))),
             "the release must be dispatched"
+        );
+    }
+
+    /// The recipient turned ordinary credits back on after a lagging backend's last slot.
+    /// Its old flag must not park the row, so the read carries the gate slot.
+    #[tokio::test]
+    async fn a_destination_credit_flag_is_read_at_the_gate_slot() {
+        let mint = Pubkey::new_unique();
+        let storage = Arc::new(Storage::Mock(MockStorage::new()));
+        insert_token_2022_mint_row(&storage, &mint);
+        // `processor_state_for` answers the gate read at this slot.
+        let gate_slot = 500;
+        let (mut ps, mut server) = processor_state_for(
+            &storage,
+            &mint,
+            allowed_mint_bytes_token_2022(1 << EXTENSION_BIT_CONFIDENTIAL_TRANSFER),
+        )
+        .await;
+        let txn = withdrawal_for(&mint, 5);
+        let recipient_ata = get_associated_token_address_with_program_id(
+            &Pubkey::from_str(&txn.recipient).unwrap(),
+            &mint,
+            &spl_token_2022::id(),
+        );
+        // The first mock that matches answers: a read bound to the gate slot gets the
+        // current state, any other read gets the lagging backend.
+        mock_account_read_at_slot(
+            &mut server,
+            &recipient_ata,
+            &spl_token_2022::id(),
+            confidential_account_bytes(true),
+            gate_slot,
+        );
+        mock_account_read(
+            &mut server,
+            &recipient_ata,
+            &spl_token_2022::id(),
+            confidential_account_bytes(false),
+        );
+        mock_escrow_balance(&mut server, &ps, &mint, 5_000);
+        assume_mint_allowlisted(&mut ps, &mint);
+
+        let (outcome, update, builder) = run_one_withdrawal(&mut ps, storage, txn).await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            update.is_none(),
+            "an accepting destination must not park the row: {:?}",
+            update.and_then(|parked| parked.error_message)
+        );
+        assert!(
+            matches!(builder, Some(TransactionBuilder::ReleaseFunds(_))),
+            "the withdrawal must be dispatched"
         );
     }
 
