@@ -341,6 +341,9 @@ pub struct ConfidentialReleaseRequest {
     /// The user's token account the release credits. Its key and the mint's auditor and
     /// fee are read again for every proof build, since any of them can change.
     pub destination: Pubkey,
+    /// Newest slot the pre-flight read the escrow or destination account at. The sender
+    /// reads nothing older, so it cannot judge the release by state already replaced.
+    pub preflight_slot: u64,
     /// Transfer-hook accounts, resolved for an amount of `u64::MAX`.
     pub hook_extras: Vec<AccountMeta>,
     /// Set while the row waits for a verifiable balance, so its backoff keeps doubling.

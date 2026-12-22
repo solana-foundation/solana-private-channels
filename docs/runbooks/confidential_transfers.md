@@ -527,10 +527,11 @@ withdrawal past the boundary waits. Resolve the oldest `manual_review` row first
 ### Confidential release waiting
 
 Confidential releases of the mint were sent back to `pending` more than 10 times in
-30 minutes because the sender could not verify the available balance (`wait_started_at` set,
-a growing `not_before`), so other rows keep flowing. Usually a stale AES copy the repair has not fixed yet; see
-[AES repair deferred](#aes-repair-deferred). If the copy is fine, check the RPC the
-operator reads from is not behind.
+30 minutes (`wait_started_at` set, a growing `not_before`), so other rows keep flowing. The
+operator log has the reason for each. Usually the sender could not verify the available
+balance because of a stale AES copy the repair has not fixed yet; see
+[AES repair deferred](#aes-repair-deferred). If the copy is fine, a read or a simulation is
+failing: check the RPC the operator reads from is up and not behind.
 
 ### Dust deposits
 

@@ -21,6 +21,7 @@ use crate::operator::utils::mint_util::{
     decode_confidential_account, destination_readiness, read_confidential_mint_params,
     ConfidentialAccountRead, ConfidentialAccountView, ConfidentialMintParams, DestinationReadiness,
 };
+use crate::operator::utils::rpc_util::is_min_context_slot_error;
 use crate::operator::utils::transaction_util::{
     build_and_sign, escrow_error_for_code, failing_program, resign_v1, send_signed, SignedV1,
     V1BuildError, V1Error,
@@ -86,7 +87,8 @@ pub struct ConfidentialSender {
     pub operator: Pubkey,
     pub instance: Pubkey,
     pub books: HashMap<Pubkey, MintBook>,
-    /// Floor for every account read: the landing slot of our last own transaction.
+    /// Floor for every account read, every release simulation, and the release and rebalance
+    /// sends: the newest of our last landing and the slots the releases' pre-flights read at.
     pub min_context_slot: u64,
     /// Proof rebuilds left per nonce after Token-2022 refused stale proofs.
     pub stale_budget: HashMap<u64, u32>,
@@ -2033,6 +2035,7 @@ pub async fn submit_release(
     if let Some(conf) = state.confidential.as_mut() {
         conf.stale_budget.entry(nonce).or_insert(STALE_PROOF_BUDGET);
         conf.release_mints.insert(nonce, request.mint);
+        conf.observe_slot(request.preflight_slot);
     }
 
     let mut cause = cause;
@@ -2114,7 +2117,7 @@ pub async fn submit_release(
                 }
             };
 
-        // Simulated at the maximum no older than our last landing, then signed again on the same
+        // Simulated at the maximum no older than the read floor, then signed again on the same
         // blockhash with what it used. A node behind the floor is a transient error.
         let floor = state
             .confidential
@@ -2206,6 +2209,13 @@ pub async fn submit_release(
                 .send_versioned_transaction(&signed.transaction, RetryPolicy::Idempotent, floor)
                 .await
             {
+                // The node is behind the floor and did not judge the release.
+                Err(e) if is_min_context_slot_error(&e) => {
+                    unspend_retry(state, nonce);
+                    let reason = format!("send: {e}");
+                    wait_or_park(state, &ctx, &request, storage_tx, &reason).await;
+                    return;
+                }
                 // Resent with the same proofs, inside the retry budget.
                 Err(e) if resendable(&e) => {
                     warn!(nonce, "Confidential release send failed, resending: {e}");
@@ -3232,6 +3242,7 @@ mod tests {
             instance_ata: Pubkey::new_unique(),
             amount: 100,
             destination: Pubkey::new_unique(),
+            preflight_slot: 0,
             hook_extras: Vec::new(),
             wait_started_at: None,
         }
@@ -3989,6 +4000,8 @@ mod tests {
         SimulationBlockhashNotFound,
         /// The simulation is refused by the escrow with this code.
         SimulationRefused(u32),
+        /// The simulation passes, but the node that takes the send is behind the read floor.
+        SendBehind,
         /// Simulated near the maximum, so sent at it, then found failed out of compute.
         LandedOutOfComputeAtMax,
         /// The simulation fails with escrow code 33 and no log naming the program.
@@ -4135,6 +4148,13 @@ mod tests {
         let send = server.mock("POST", "/").match_body(rpc("sendTransaction"));
         match reply {
             SendReply::Unreachable => send.with_status(503).with_body("down"),
+            SendReply::SendBehind => send.with_body(
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "error": {"code": -32016, "message": "Minimum context slot has not been reached"}
+                })
+                .to_string(),
+            ),
             SendReply::BlockhashNotFound => send.with_body(
                 serde_json::json!({
                     "jsonrpc": "2.0", "id": 1,
@@ -4316,6 +4336,35 @@ mod tests {
             assert!(held(&run.state).is_some_and(|hold| hold.request.is_some()));
             assert_eq!(run.state.retry_counts.get(&7).copied().unwrap_or(0), 0);
         }
+    }
+
+    /// A node behind the floor refuses the send without judging the release. The row is
+    /// already journaled, so it is held with no retry spent, not resent into a refund.
+    #[tokio::test]
+    async fn a_send_refused_by_a_node_behind_the_floor_is_held() {
+        let run = release_with(SendReply::SendBehind).await;
+        assert_eq!(run.attempts, 1, "no resend in place");
+        assert_held(&run.state, &run.mock, 0);
+    }
+
+    /// The pre-flight saw the destination ready at a newer slot than this node has. The
+    /// node's old not-ready state makes the row wait, not park.
+    #[tokio::test]
+    async fn a_destination_older_than_the_preflight_does_not_park_the_row() {
+        let (_, mut spec) = escrow(5_000, 5_000);
+        spec.allow_confidential_credits = false;
+        let node_slot = 10;
+        let mock = MockStorage::new();
+        push_processing_row(&mock, 1);
+        let (mut state, _server, _) = sender_reading(&spec, node_slot, mock.clone()).await;
+        let lease = row_updated_at(&mock, 1).unwrap();
+        let mut request = request_for(1, Pubkey::new_unique(), lease);
+        request.preflight_slot = node_slot + 1;
+        let (tx, _rx) = mpsc::channel(8);
+
+        submit_release(&mut state, request, &tx, AttemptCause::First, true).await;
+
+        assert_eq!(row_status(&mock, 1), Some(TransactionStatus::Pending));
     }
 
     /// A refusal seen only in simulation on a row that never broadcast is refunded at once,

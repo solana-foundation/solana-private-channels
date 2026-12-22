@@ -883,6 +883,7 @@ fn build_confidential_release(
             instance_ata,
             amount: transaction.amount.value(),
             destination: ready.destination,
+            preflight_slot: ready.preflight_slot,
             hook_extras: Vec::new(),
             wait_started_at: transaction.wait_started_at,
         },
@@ -1291,6 +1292,8 @@ async fn short_public_balance(
 /// mint's auditor and fee are not kept: the sender reads them for every proof build.
 struct ConfidentialReady {
     destination: Pubkey,
+    /// Newest slot the escrow or destination account was read at.
+    preflight_slot: u64,
 }
 
 /// Pre-flights only a confidential release has. Every bail is a release that could
@@ -1339,7 +1342,7 @@ async fn confidential_preflights(
         .instance_pda;
     let instance_ata =
         get_associated_token_address_with_program_id(&instance_pda, &mint, &spl_token_2022::ID);
-    let (escrow, _) = processor_state
+    let (escrow, escrow_slot) = processor_state
         .mint_cache
         .read_confidential_account(&instance_ata, gate_slot)
         .await?;
@@ -1362,7 +1365,7 @@ async fn confidential_preflights(
         })?;
     let recipient_ata =
         get_associated_token_address_with_program_id(&recipient, &mint, &spl_token_2022::ID);
-    let (destination, _) = processor_state
+    let (destination, destination_slot) = processor_state
         .mint_cache
         .read_confidential_account(&recipient_ata, gate_slot)
         .await?;
@@ -1382,6 +1385,7 @@ async fn confidential_preflights(
     }
     Ok(Ok(ConfidentialReady {
         destination: recipient_ata,
+        preflight_slot: escrow_slot.max(destination_slot),
     }))
 }
 
@@ -2425,6 +2429,17 @@ mod tests {
         owner: &Pubkey,
         data: Vec<u8>,
     ) -> mockito::Mock {
+        mock_account_read_from(server, address, owner, data, 500)
+    }
+
+    /// `mock_account_read`, answered by a backend at `slot`.
+    fn mock_account_read_from(
+        server: &mut mockito::ServerGuard,
+        address: &Pubkey,
+        owner: &Pubkey,
+        data: Vec<u8>,
+        slot: u64,
+    ) -> mockito::Mock {
         server
             .mock("POST", "/")
             .match_body(mockito::Matcher::AllOf(vec![
@@ -2438,7 +2453,7 @@ mod tests {
                     "jsonrpc": "2.0",
                     "id": 1,
                     "result": {
-                        "context": {"slot": 500},
+                        "context": {"slot": slot},
                         "value": {
                             "owner": owner.to_string(),
                             "lamports": 1_000_000u64,
@@ -7125,6 +7140,8 @@ mod tests {
         use private_channel_confidential::test_support::{self as cts, SimAccount};
 
         const CT_BIT: u64 = 1 << EXTENSION_BIT_CONFIDENTIAL_TRANSFER;
+        /// The destination answers one slot after every other read of a `Case`.
+        const DESTINATION_SLOT: u64 = 501;
 
         fn mock_absent(server: &mut mockito::ServerGuard, address: &Pubkey) -> mockito::Mock {
             server
@@ -7235,13 +7252,18 @@ mod tests {
                     &spl_token_2022::id(),
                 );
                 let mut mocks = Vec::new();
-                for (address, data) in
-                    [(escrow_ata, self.escrow), (recipient_ata, self.destination)]
-                {
+                for (address, data, slot) in [
+                    (escrow_ata, self.escrow, 500),
+                    (recipient_ata, self.destination, DESTINATION_SLOT),
+                ] {
                     mocks.push(match data {
-                        Some(data) => {
-                            mock_account_read(&mut server, &address, &spl_token_2022::id(), data)
-                        }
+                        Some(data) => mock_account_read_from(
+                            &mut server,
+                            &address,
+                            &spl_token_2022::id(),
+                            data,
+                            slot,
+                        ),
                         None => mock_absent(&mut server, &address),
                     });
                 }
@@ -7393,6 +7415,7 @@ mod tests {
                 panic!("a confidential row must become a confidential release");
             };
             assert_ne!(request.destination, Pubkey::default());
+            assert_eq!(request.preflight_slot, DESTINATION_SLOT);
             assert_eq!(request.amount, 1000);
             assert!(request.remint_info.is_some());
 
