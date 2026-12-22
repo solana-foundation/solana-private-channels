@@ -52,7 +52,7 @@ If the source date is newer than the deploy date, the on-chain program is stale.
 **Upgrade in place**: You redeploy new bytecode at the same address (requires the upgrade-authority keypair):
 
 ```shell
-make build-devnet          # rebuild both program .so files from current source
+make build-devnet          # rebuild both program .so files from current source, as SBPF v3 (devnet refuses v0 to v2)
 solana program deploy target/deploy/private_channel_escrow_program.so \
   --program-id 9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU \
   --upgrade-authority <authority.json> --url devnet

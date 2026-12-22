@@ -9,7 +9,7 @@
 - name: Build a missing BPF program with cargo-build-sbf
   when: not item.stat.exists
   ansible.builtin.command:
-    cmd: cargo-build-sbf
+    cmd: cargo-build-sbf --arch v3
     chdir: "{{ repo_root }}/{{ item.item | replace('_', '-') }}/program"
   loop: "{{ _k3s_bpf.results }}"
   loop_control:

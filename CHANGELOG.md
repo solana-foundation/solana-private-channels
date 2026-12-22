@@ -14,6 +14,7 @@
 - A transfer-hook release carries up to the program's 32 hook accounts. The legacy packet held 12 to 16, and the rest parked `hook_unresolvable`
 
 ### Deploy, compose and scripts
+- Programs build as SBPF v3 (`cargo-build-sbf --arch v3`): the escrow, withdraw and test fixture Makefiles (`SBF_ARCH`, default `v3`) and the localnet auto-build in both deploys. Solana refuses new deploys and upgrades of v0 to v2 programs since SIMD-0500 (devnet 2 December, mainnet 10 December 2026). The channel runtime runs v3 too, so the embedded withdraw program works unchanged
 - The devnet tools, bench-tps, the `core::client` builders and `generate_transactions` sign v1; the e2e scripts read releases at version ceiling 1
 - Post-quantum SSH: every deploy, compose and k3s, limits the host's sshd to hybrid key exchanges (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) in `/etc/ssh/sshd_config.d/01-pc-kex.conf`, after checking that the control node shares one. `scripts/k3s-migrate-from-compose.sh` asks for the same. The host and the compose host of a migration need OpenSSH 8.5 or later; the control node and SSH clients 8.9 or later, or 8.5 to 8.8 with `KexAlgorithms +sntrup761x25519-sha512@openssh.com`
 - Outgoing TLS offers only the post-quantum hybrid key exchange (`X25519MLKEM768`): the app image moves to Debian 13 (`rust:trixie`, `debian:trixie-slim`, OpenSSL 3.5), and the gateway and the Yellowstone client use rustls's aws-lc-rs provider instead of ring. `scripts/k3s-truncate.sh` defaults `PG_IMAGE` to `postgres:16-trixie`. The validator image stays on bookworm (localnet only)
@@ -25,6 +26,7 @@
 - Confidential transfers are marked not for production right now: amounts may become readable after a quantum break, and a configured mint cannot be turned back. See [confidential_transfers.md](docs/runbooks/confidential_transfers.md)
 
 ### Upgrade notes
+- Program upgrades and rollbacks need an SBPF v3 build: an older release's `.so` cannot be redeployed on devnet or mainnet. See [UPGRADING.md](UPGRADING.md#sbpf-v3-programs)
 - Operator transactions are v1: the Solana cluster must accept v1, and anything outside the stack that reads them must ask for `maxSupportedTransactionVersion: 1`. Hook withdrawals parked for size can be re-armed. See [UPGRADING.md](UPGRADING.md#v1-transactions)
 - Post-quantum SSH: clients without a hybrid key exchange lose SSH access to deployed hosts. See [UPGRADING.md](UPGRADING.md#post-quantum-ssh)
 - A custom `PG_IMAGE` for `scripts/k3s-truncate.sh` must be Debian 13 based: the `admin` CLI it runs is now built against Debian 13's glibc and OpenSSL

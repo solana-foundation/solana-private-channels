@@ -226,6 +226,21 @@ swap with no schema or program change, so rolling back is an image swap too.
   `the release is N bytes > 1232` fit now: re-arm them, as in
   [withdrawal_manual_review.md](docs/runbooks/withdrawal_manual_review.md).
 
+## SBPF v3 programs
+
+Since SIMD-0500 (devnet 2 December, mainnet 10 December 2026), the upgradeable loader
+refuses to deploy or upgrade a program built as SBPF v0, v1 or v2. Programs already
+deployed keep running.
+
+- `make build` and `make build-devnet` in both program directories build v3. A `.so`
+  from a release before this change is v0: to roll back, check out that tag and rebuild
+  with `cd <program dir>/program && cargo-build-sbf --arch v3`.
+- Check a binary before deploying: byte 48 of the ELF (`e_flags`) is 3 for v3.
+  `od -An -tx1 -j48 -N1 target/deploy/private_channel_escrow_program.so` prints `03`.
+- `cargo-build-sbf` 4.1 builds v3; Anza recommends 4.2 or later with platform-tools
+  1.56.
+- Program ids, accounts and instructions do not change. Compute use may differ slightly.
+
 ## Post-quantum SSH
 
 Every deploy, compose and k3s, limits the host's sshd to post-quantum hybrid key
