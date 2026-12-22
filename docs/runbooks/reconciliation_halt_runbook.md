@@ -181,8 +181,9 @@ health is a tracked follow-up.
 The checks are only as good as their inputs. A tick that cannot read a required
 input (the DB mint set, custody, the in-flight envelope, a fresh channel supply
 for any mint, the escrow checkpoint, the ledger rows, or the `AllowedMint` of a mint
-with no `mints` row), or that finds a mint with more withdrawn than deposited in a ledger
-that covers the custody slot, counts as a dark tick, exported as
+with no `mints` row), that finds a mint with more withdrawn than deposited in a ledger
+that covers the custody slot, or that finds a mint added since it read custody (the next
+tick covers it), counts as a dark tick, exported as
 `private_channel_operator_reconciliation_input_dark_ticks`. Three dark ticks in
 a row (about 10 minutes at the default 5 minute interval) halt with the reason
 `reconciliation halt: required inputs unavailable for <N> consecutive ticks (last: <reason>)`.

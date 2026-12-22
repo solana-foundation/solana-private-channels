@@ -651,12 +651,15 @@ async fn check_invariants(
     };
     report_liability_arm_state(*liability_dark_ticks, config, webhook_client).await;
 
-    // Rows are read whatever the wait outcome. A mint that appeared since the enumeration
-    // has no supply reading, so the supply arm holds it as it holds any unread mint, while
-    // the liability arm still sees it.
+    // Rows are read whatever the wait outcome. A mint that appeared since the enumeration has
+    // neither a custody nor a supply reading, so both arms skip it and the tick is incomplete.
     let (ledger_mints, liabilities) =
         fetch_ledger_at(storage, &custody.slots, custody.slot).await?;
-    mints.extend(ledger_mints);
+    let mut added: Vec<Pubkey> = ledger_mints
+        .into_iter()
+        .filter(|mint| !mints.contains(mint) && !universe.unresolved.contains(mint))
+        .collect();
+    added.sort();
     // Withdrawals above deposits mean deposits are missing, so the drain check cannot run for
     // that mint. A ledger still catching up is not judged.
     let mut overdrawn: Vec<String> = liabilities
@@ -683,12 +686,14 @@ async fn check_invariants(
     .await
     .map_err(OperatorError::Storage)?;
     report_confidential_holds(&resolved, breach_counters);
-    // An unresolved mint's custody was never read, and a held or mismatched confidential mint's
-    // is not known (a foreign-key mint's is its public balance), so both arms skip them rather than count 0. The counters are rebuilt from
-    // the set each tick, so their streaks are carried over by hand: no verdict, no reset.
+    // An unresolved or just added mint's custody was never read, and a held or mismatched
+    // confidential mint's is not known (a foreign-key mint's is its public balance), so both
+    // arms skip them rather than count 0. The counters are rebuilt from the set each tick, so
+    // their streaks are carried over by hand: no verdict, no reset.
     let skipped: Vec<Pubkey> = universe
         .unresolved
         .iter()
+        .chain(&added)
         .copied()
         .chain(
             resolved
@@ -718,6 +723,8 @@ async fn check_invariants(
             universe.unresolved
         )
     });
+    let added_missing = (!added.is_empty())
+        .then(|| format!("mint(s) {added:?} appeared during the check and were not read"));
     // A non-public hold is custody we cannot read, so it is a missing input like a mismatch.
     let unproven: Vec<String> = resolved
         .mismatched
@@ -770,6 +777,7 @@ async fn check_invariants(
             .or(supply_missing)
             .or(ledger_missing)
             .or(unresolved_missing)
+            .or(added_missing)
             .or(confidential_missing)
         {
             Some(reason) => TickInputs::Missing(reason),
@@ -2045,6 +2053,51 @@ mod tests {
         assert_eq!(counters.liability, HashMap::from([(mint, 2)]), "held");
         assert_eq!(counters.supply, HashMap::from([(mint, 2)]), "still judged");
         assert_eq!(env.fence.state(), FenceState::Closed);
+    }
+
+    /// A mint whose row lands between the custody read and the ledger read was never read on
+    /// chain, so the check says nothing about it: no strike and no reset, and the fence stays
+    /// closed until a check that covers it.
+    #[tokio::test]
+    async fn a_mint_added_during_the_check_waits_for_the_next_one() {
+        use crate::operator::escrow_sweep::tests::{mock_channel_clock, mock_multiple_accounts};
+        let (known, late) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut env = tick_env(known, 100, 100).await;
+        env.custody.reset();
+        mock_channel_clock(&mut env.custody, 1, vec![1], Some(1)).await;
+        mock_multiple_accounts(
+            &mut env.custody,
+            HashMap::from([known, late].map(|m| (escrow_ata(m), escrow_ata_account(m, 100)))),
+            vec![1],
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        )
+        .await;
+        seed_checkpoint(&env.mock, 1);
+        // The ledger lists the mint, the enumeration before it did not.
+        env.mock.set_mint_balances(vec![
+            ledger_row(&known.to_string(), 100, 0),
+            ledger_row(&late.to_string(), 100, 0),
+        ]);
+        let config = recon_config_zero_tolerance();
+        let streak = HashMap::from([(late, 1)]);
+        let mut counters = BreachCounters {
+            supply: streak.clone(),
+            liability: streak.clone(),
+            ..Default::default()
+        };
+        let (mut halted, mut input_dark) = (false, 0);
+
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(counters.supply, streak);
+        assert_eq!(counters.liability, streak);
+        assert_eq!(input_dark, 1, "a check that skipped a mint is incomplete");
+        assert_eq!(env.fence.state(), FenceState::Closed);
+
+        seed_mints(&env.mock, &[late]).await;
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert!(counters.supply.is_empty() && counters.liability.is_empty());
+        assert_eq!(input_dark, 0);
+        assert_eq!(env.fence.state(), FenceState::Open);
     }
 
     /// Three checks in a row halt as an outage that names the mint and the amount.
