@@ -2672,7 +2672,7 @@ mod tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::OnceLock;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -3030,8 +3030,23 @@ mod tests {
         json!([encoded, { "encoding": "base64" }])
     }
 
+    /// The Clock account of a node whose chain time is `age` behind ours.
+    fn clock_account(age: Duration) -> Value {
+        let chain_time = (SystemTime::now() - age)
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // The timestamp is the last of Clock's five 8-byte fields.
+        let mut clock = [0; 40];
+        clock[32..].copy_from_slice(&chain_time.to_le_bytes());
+        json!({
+            "owner": "Sysvar1111111111111111111111111111111111111",
+            "data": [BASE64.encode(clock), "base64"],
+        })
+    }
+
     /// A Mainnet `getMultipleAccounts` answer: the instance, then the withdrawer's entry,
-    /// allowed both ways, or null for none.
+    /// allowed both ways, or null for none, then a current Clock.
     fn mainnet_accounts(withdrawals_whitelisted: bool, withdrawer_listed: bool) -> &'static str {
         // Discriminator, bump, version, seed, admin, deposits flag, withdrawals flag, reserved.
         let mut instance = vec![0, 255, 2];
@@ -3053,7 +3068,11 @@ mod tests {
             "id": 1,
             "result": {
                 "context": { "slot": 1 },
-                "value": [{ "owner": owner, "data": [BASE64.encode(&instance), "base64"] }, entry],
+                "value": [
+                    { "owner": owner, "data": [BASE64.encode(&instance), "base64"] },
+                    entry,
+                    clock_account(Duration::ZERO),
+                ],
             },
         })
         .to_string()
@@ -3212,10 +3231,18 @@ mod tests {
     }
 
     /// A Mainnet stub answering `instance` with an instance that whitelists
-    /// withdrawals, and every other key with no account.
-    async fn start_mainnet_stub(instance: Pubkey) -> SocketAddr {
-        let accounts: Value = serde_json::from_str(mainnet_accounts(true, false)).unwrap();
+    /// withdrawals, the Clock with `clock`, and every other key with a whitelist entry
+    /// when `withdrawer_listed`, or no account.
+    async fn start_mainnet_stub(
+        instance: Pubkey,
+        withdrawer_listed: bool,
+        clock: Value,
+    ) -> SocketAddr {
+        let accounts: Value =
+            serde_json::from_str(mainnet_accounts(true, withdrawer_listed)).unwrap();
         let instance_account = accounts["result"]["value"][0].clone();
+        let entry = accounts["result"]["value"][1].clone();
+        let clock_address = solana_sdk::sysvar::clock::ID.to_string();
         let instance = instance.to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3238,8 +3265,10 @@ mod tests {
                     .map(|key| {
                         if key.as_str() == Some(instance.as_str()) {
                             instance_account.clone()
+                        } else if key.as_str() == Some(clock_address.as_str()) {
+                            clock.clone()
                         } else {
-                            Value::Null
+                            entry.clone()
                         }
                     })
                     .collect();
@@ -3268,7 +3297,7 @@ mod tests {
             .install_default()
             .ok();
         let instance = Pubkey::new_unique();
-        let mainnet = start_mainnet_stub(instance).await;
+        let mainnet = start_mainnet_stub(instance, false, clock_account(Duration::ZERO)).await;
         let whitelist = WithdrawWhitelist::from_config(
             Some(&format!("http://{mainnet}")),
             Some(&instance.to_string()),
@@ -3303,6 +3332,55 @@ mod tests {
             .check(&client, &withdraw_params(&second), deadline, second_ip)
             .await;
         assert_eq!(verdict, Verdict::Refused(second.pubkey()));
+    }
+
+    /// What the check says of one withdrawal by `withdrawer`, when Mainnet answers with
+    /// `clock` and the wallet's entry exists only when `listed`.
+    async fn verdict_on(withdrawer: &Keypair, listed: bool, clock: Value) -> Verdict {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+        let instance = Pubkey::new_unique();
+        let mainnet = start_mainnet_stub(instance, listed, clock).await;
+        let reads = Quota::per_second(NonZeroU32::new(1).unwrap());
+        let whitelist = WithdrawWhitelist::from_config(
+            Some(&format!("http://{mainnet}")),
+            Some(&instance.to_string()),
+            reads,
+            reads,
+        )
+        .unwrap()
+        .unwrap();
+        let client =
+            Gateway::new("http://w".into(), "http://r".into(), "*".into(), None, None).client;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let caller: IpAddr = "10.0.0.1".parse().unwrap();
+        whitelist
+            .check(&client, &withdraw_params(withdrawer), deadline, caller)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_recent_mainnet_answer_allows_a_listed_wallet() {
+        let clock = clock_account(Duration::ZERO);
+        let verdict = verdict_on(&Keypair::new(), true, clock).await;
+        assert_eq!(verdict, Verdict::Allowed);
+    }
+
+    // An old answer cannot vouch for a wallet, so its withdrawal is forwarded with a
+    // warning. Its refusal stands: a refused withdrawal can be sent again, a forwarded one
+    // is burned.
+    #[tokio::test]
+    async fn an_old_mainnet_answer_refuses_but_does_not_allow() {
+        for clock in [clock_account(Duration::from_secs(60)), Value::Null] {
+            let withdrawer = Keypair::new();
+
+            let verdict = verdict_on(&withdrawer, false, clock.clone()).await;
+            assert_eq!(verdict, Verdict::Refused(withdrawer.pubkey()));
+
+            let verdict = verdict_on(&withdrawer, true, clock).await;
+            assert!(matches!(verdict, Verdict::Unchecked(_)), "got: {verdict:?}");
+        }
     }
 
     /// A method missing from KNOWN_RPC_METHODS still routes, but its RPC metrics
