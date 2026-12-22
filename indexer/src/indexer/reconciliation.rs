@@ -933,7 +933,7 @@ fn build_reconciliation_set(
             NetBalance::Negative(net) => {
                 overdrawn.insert(mint, net);
             }
-            NetBalance::Overflow => {
+            NetBalance::Overflow(_) => {
                 return Err(ReconciliationError::DbBalanceOverflow {
                     mint,
                     net: net.to_string(),

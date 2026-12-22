@@ -67,6 +67,9 @@ Before comparing, the operator waits (up to 30 s) for the escrow indexer's
 committed checkpoint to reach the custody slot; if it does not, liabilities are
 unknown for that tick and the counter holds. Its halt reason reads
 `... custody <C> short of ledger liabilities <L> by <GAP>, tolerance <T> at slot <S> ...`.
+Liabilities above the largest balance an account can hold (2^64 - 1 base units) are always a
+shortfall, whatever the tolerance. The reason then has the real figures, while `db_balance`
+in the webhook stops at that limit.
 
 A tick that cannot pin the ledger leaves the liability check unarmed, so
 `private_channel_operator_reconciliation_liability_dark_ticks` counts how many

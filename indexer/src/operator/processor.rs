@@ -1266,7 +1266,7 @@ async fn short_public_balance(
             )));
         }
     };
-    let owed = match storage
+    let covered = match storage
         .get_mint_balances_for_unpinned_reconciliation(slot)
         .await
         .map_err(OperatorError::Storage)?
@@ -1274,9 +1274,10 @@ async fn short_public_balance(
         .find(|row| row.mint_address == mint_address)
         .map(ledger_liability)
     {
-        None => 0,
-        Some(NetBalance::Exact(owed)) => owed,
-        Some(NetBalance::Overflow) => u64::MAX,
+        None => true,
+        Some(NetBalance::Exact(owed)) => counted >= owed,
+        // More than any custody can hold.
+        Some(NetBalance::Overflow(_)) => false,
         // Deposits are missing from the ledger, so no custody can be shown to cover it.
         Some(NetBalance::Negative(_)) => {
             return Ok(low(
@@ -1286,7 +1287,7 @@ async fn short_public_balance(
     };
     // Logged and sent to the webhook: the custody and liability figures reveal the
     // confidential balance, so only the verdict is given.
-    Ok(if counted >= owed {
+    Ok(if covered {
         low("custody covers liabilities; rebalance to public".into())
     } else {
         BailReason::new(
@@ -7075,7 +7076,7 @@ mod tests {
             poisoned: bool,
             confidential: bool,
             /// Ledger liabilities of the mint (deposits minus released withdrawals).
-            owed: u64,
+            owed: u128,
             /// Released withdrawals of the mint that no indexed deposit funded.
             overdrawn: u64,
             /// An earlier journaled 500 release of the mint: its status and whether the
@@ -7495,7 +7496,7 @@ mod tests {
         /// A public release of `owed` liabilities against an escrow with 999 public and
         /// 10,000 confidential, under `keys`.
         async fn short_public_release(
-            owed: u64,
+            owed: u128,
             foreign_key: bool,
         ) -> (
             Result<(), OperatorError>,
@@ -7528,6 +7529,25 @@ mod tests {
                 short_public_release(10_999, false).await,
                 metrics::BAIL_REASON_PUBLIC_BALANCE_LOW,
             );
+        }
+
+        /// Custody is a u64, so a ledger total above that range is short of it even when
+        /// custody fills the range.
+        #[tokio::test]
+        async fn a_ledger_total_above_the_u64_range_parks_as_a_drain() {
+            let mut case = Case::healthy();
+            case.confidential = false;
+            case.owed = u128::from(u64::MAX) + 1;
+            let (mut escrow, _) = healthy();
+            escrow.public = 999;
+            let keys = cts::keys();
+            let available = u64::MAX - escrow.public;
+            escrow.available = cts::encrypt(&keys, available);
+            escrow.aes = cts::encrypt_aes(&keys, available);
+            case.escrow = Some(account_with_confidential(&escrow));
+            case.destination = Some(create_mock_token_2022_account_data());
+
+            assert_parked(case.run().await, metrics::BAIL_REASON_ESCROW_DRAINED);
         }
 
         /// The park message goes to the log and the webhook, so it gives the verdict without
@@ -7590,7 +7610,7 @@ mod tests {
         /// A public release of 1,000 against 999 public and 10,000 confidential, after an
         /// earlier 500 release of the mint; `owed` is what the ledger owes once that one is paid.
         async fn short_public_release_after(
-            owed: u64,
+            owed: u128,
             earlier: (TransactionStatus, bool),
             mock: &MockStorage,
         ) -> (

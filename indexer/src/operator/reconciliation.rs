@@ -315,20 +315,22 @@ fn evaluate_insolvency(
 /// A per-mint custody shortfall: ledger liabilities exceed custody by more than tolerance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiabilityBreach {
-    pub gap: u64,
-    pub liabilities: u64,
+    pub gap: u128,
+    pub liabilities: u128,
     pub tolerance: u64,
 }
 
-/// Decide whether custody falls short of ledger liabilities beyond tolerance.
+/// Decide whether custody falls short of ledger liabilities beyond tolerance. Liabilities above
+/// u64::MAX are more than any custody can hold, so no tolerance absorbs them.
 /// No envelope: a pending deposit is already in custody, so nothing in flight explains a shortfall.
 fn evaluate_liability_shortfall(
     custody: u64,
-    liabilities: u64,
+    liabilities: u128,
     tolerance: u64,
 ) -> Option<LiabilityBreach> {
-    let gap = liabilities.saturating_sub(custody);
-    (gap > tolerance).then_some(LiabilityBreach {
+    let gap = liabilities.saturating_sub(custody.into());
+    let above_any_custody = liabilities > u64::MAX.into();
+    (above_any_custody || gap > tolerance.into()).then_some(LiabilityBreach {
         gap,
         liabilities,
         tolerance,
@@ -336,7 +338,7 @@ fn evaluate_liability_shortfall(
 }
 
 /// A ledger row's liabilities: deposits minus released withdrawals.
-/// Negative means missing deposit history, so the debt is unknown; above u64::MAX fails closed.
+/// Negative means missing deposit history, so the debt is unknown; above u64::MAX is always short.
 pub(crate) fn ledger_liability(row: &MintDbBalance) -> NetBalance {
     let net = &row.total_deposits - &row.total_withdrawals;
     let owed = net_to_u64(&net);
@@ -345,8 +347,8 @@ pub(crate) fn ledger_liability(row: &MintDbBalance) -> NetBalance {
         NetBalance::Negative(_) => {
             error!(mint = %row.mint_address, net = %net, "Ledger withdrawals exceed deposits; liabilities unknown");
         }
-        NetBalance::Overflow => {
-            error!(mint = %row.mint_address, net = %net, "Ledger net exceeds u64::MAX; liabilities read as u64::MAX");
+        NetBalance::Overflow(net) => {
+            error!(mint = %row.mint_address, net, "Ledger net exceeds u64::MAX; no custody can cover it");
         }
     }
     owed
@@ -358,7 +360,7 @@ pub(crate) fn ledger_liability(row: &MintDbBalance) -> NetBalance {
 fn envelope_to_u64(amount: &bigdecimal::BigDecimal) -> u64 {
     match net_to_u64(amount) {
         NetBalance::Exact(v) => v,
-        NetBalance::Overflow => u64::MAX,
+        NetBalance::Overflow(_) => u64::MAX,
         NetBalance::Negative(_) => 0,
     }
 }
@@ -1247,8 +1249,8 @@ async fn evaluate_and_maybe_halt(
         // Unknown liabilities hold the counter: this tick is no evidence either way.
         let known = liabilities.and_then(|liabilities| match liabilities.get(&mint) {
             None => Some(0),
-            Some(NetBalance::Exact(owed)) => Some(*owed),
-            Some(NetBalance::Overflow) => Some(u64::MAX),
+            Some(NetBalance::Exact(owed)) => Some(u128::from(*owed)),
+            Some(NetBalance::Overflow(owed)) => Some(*owed),
             Some(NetBalance::Negative(_)) => None,
         });
         let Some(owed) = known else {
@@ -1259,17 +1261,18 @@ async fn evaluate_and_maybe_halt(
         };
         let c = *custody.get(&mint).unwrap_or(&0);
         let tolerance = insolvency_tolerance_raw(c, config.reconciliation_tolerance_bps);
+        let shortfall = owed.saturating_sub(c.into());
         OPERATOR_RECONCILIATION_LIABILITY_SHORTFALL
             .with_label_values(&[&mint.to_string()])
-            .set(owed.saturating_sub(c) as f64);
+            .set(shortfall as f64);
 
         let Some(breach) = evaluate_liability_shortfall(c, owed, tolerance) else {
             // A shortfall the tolerance absorbs never halts, yet it is exactly what refuses
             // the next boot. Report it now rather than leaving it to surface at a restart.
-            if owed > c {
+            if shortfall > 0 {
                 warn!(
                     mint = %mint,
-                    shortfall = owed - c,
+                    shortfall,
                     tolerance,
                     "Custody short of ledger liabilities but within tolerance"
                 );
@@ -1301,6 +1304,7 @@ async fn evaluate_and_maybe_halt(
             mint, c, breach.liabilities, breach.gap, breach.tolerance, mint_slot, count
         );
         error!(reason = %reason, "RECONCILIATION HALT tripped; freezing both pipelines");
+        // The webhook's amounts are u64; the reason above has the real ones.
         if trip_halt(
             storage,
             health,
@@ -1308,8 +1312,8 @@ async fn evaluate_and_maybe_halt(
             config,
             &mint,
             c,
-            breach.gap,
-            breach.liabilities,
+            u64::try_from(breach.gap).unwrap_or(u64::MAX),
+            u64::try_from(breach.liabilities).unwrap_or(u64::MAX),
             &reason,
             &mut next_counters.announced_mints,
             fence,
@@ -1989,13 +1993,13 @@ mod tests {
         assert_eq!(gap(100, 110, 10), None, "gap equal to tolerance is within");
         assert_eq!(gap(100, 111, 10), Some(11));
         assert_eq!(gap(0, 1, 0), Some(1), "zero custody with liabilities flags");
-        assert_eq!(gap(0, u64::MAX, u64::MAX), None);
+        assert_eq!(gap(0, u64::MAX.into(), u64::MAX), None);
         let b = evaluate_liability_shortfall(100, 111, 10).unwrap();
         assert_eq!((b.liabilities, b.tolerance), (111, 10));
     }
 
     #[test]
-    fn ledger_net_keeps_the_negative_amount_and_flags_overflow() {
+    fn ledger_net_keeps_the_real_amount_outside_the_u64_range() {
         use bigdecimal::BigDecimal;
         assert_eq!(
             ledger_liability(&ledger_row("m", 500, 200)),
@@ -2009,7 +2013,10 @@ mod tests {
             total_deposits: BigDecimal::from(u64::MAX) + BigDecimal::from(1u64),
             ..ledger_row("m", 0, 0)
         };
-        assert_eq!(ledger_liability(&over), NetBalance::Overflow);
+        assert_eq!(
+            ledger_liability(&over),
+            NetBalance::Overflow(u128::from(u64::MAX) + 1)
+        );
     }
 
     /// Withdrawals above deposits leave the debt unknown: no strike and no reset, while the
@@ -3582,6 +3589,58 @@ mod tests {
             1.0,
             "a shortfall the tolerance absorbs still has to be visible"
         );
+    }
+
+    /// No escrow balance can hold a total above u64::MAX, so it is a shortfall whatever the
+    /// tolerance. The halt names the real figures; the webhook's u64 fields are capped.
+    #[tokio::test]
+    async fn a_ledger_total_above_the_u64_range_halts_whatever_the_tolerance() {
+        use bigdecimal::BigDecimal;
+        let custody = u64::MAX;
+        let shortfall = 700u64;
+        let mint = Pubkey::new_unique();
+        let env = tick_env(mint, custody, custody).await;
+        seed_checkpoint(&env.mock, 1);
+        env.mock.set_mint_balances(vec![MintDbBalance {
+            total_deposits: BigDecimal::from(custody) + BigDecimal::from(shortfall),
+            ..ledger_row(&mint.to_string(), 0, 0)
+        }]);
+        let mut server = mockito::Server::new_async().await;
+        let hook = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "on_chain_balance": custody,
+                "db_balance": u64::MAX,
+            })))
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let config = OperatorConfig {
+            reconciliation_tolerance_bps: 10_000,
+            reconciliation_webhook_url: Some(server.url()),
+            ..make_operator_config()
+        };
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        for tick in 1..=HALT_CONFIRM_TICKS {
+            one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+            assert_eq!(counters.liability, HashMap::from([(mint, tick)]));
+        }
+
+        let halt = env.storage.is_reconciliation_halted().await.unwrap();
+        let halt = halt.expect("halt set");
+        assert!(halt.insolvency);
+        let owed = u128::from(custody) + u128::from(shortfall);
+        let figures = format!("short of ledger liabilities {owed} by {shortfall}");
+        assert!(halt.reason.contains(&figures), "{}", halt.reason);
+        assert_eq!(
+            OPERATOR_RECONCILIATION_LIABILITY_SHORTFALL
+                .with_label_values(&[&mint.to_string()])
+                .get(),
+            700.0
+        );
+        hook.assert_async().await;
     }
 
     #[tokio::test]

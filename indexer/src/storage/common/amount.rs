@@ -57,8 +57,8 @@ pub enum NetBalance {
     /// Withdrawals exceeded deposits by this (negative) net: deposits are missing, so what
     /// is owed is unknown, never 0.
     Negative(BigDecimal),
-    /// The net exceeded u64::MAX; the caller should treat it as a mismatch signal.
-    Overflow,
+    /// The net, above u64::MAX. No escrow balance can hold it, so it is always a mismatch.
+    Overflow(u128),
 }
 
 /// Convert a net (deposits - withdrawals) BigDecimal into a checked `NetBalance`
@@ -71,7 +71,7 @@ pub fn net_to_u64(net: &BigDecimal) -> NetBalance {
     }
     match net.to_u64() {
         Some(v) => NetBalance::Exact(v),
-        None => NetBalance::Overflow,
+        None => NetBalance::Overflow(net.to_u128().unwrap_or(u128::MAX)),
     }
 }
 
