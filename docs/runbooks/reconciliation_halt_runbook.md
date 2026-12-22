@@ -42,8 +42,8 @@ real shortfall of that size. Its halt reason reads
 
 A snapshot can be older than a transfer that already settled: custody read below a
 completed deposit's Solana slot, or supply read below a released withdrawal's burn.
-So the allowance also counts settled deposits above the tick's lowest custody slot, and
-withdrawals whose release the escrow indexer saw land at or before that custody slot,
+So the allowance also counts settled deposits above the slot that mint's custody was read
+at, and withdrawals whose release the escrow indexer saw land at or before that slot,
 when their burn is above the channel block the supply reads were checked against,
 whatever the row's status (a release can land before its row is `completed`); that
 part is the adjustment `<A>`, exported per mint as

@@ -4,6 +4,7 @@ use crate::storage::common::models::{
     FenceRecord, HaltInfo, MintDbBalance, MintInFlightAmount, MintStatusAtSlot, ReleasedWithdrawal,
     ResyncBlockers, ServicedRow, StoredSig, TransactionStatus, TransactionType,
 };
+use crate::storage::common::storage::get_mint_balances_for_reconciliation::slot_bound;
 use crate::storage::common::storage::{RemintClaim, RequeueOutcome};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
@@ -22,8 +23,8 @@ pub type PendingRemintRecord = (i64, Vec<String>, Vec<i64>, DateTime<Utc>, bool)
 /// In-memory mirror of `pending_release_signatures`, keyed by transaction id.
 pub type ReleaseSignatureMap = HashMap<i64, Vec<StoredSig>>;
 
-/// Envelope read bounds as (deposits_after, withdrawals_after).
-type EnvelopeBounds = (Option<u64>, Option<u64>);
+/// Envelope read bounds as (custody slot by mint, supply anchor).
+type EnvelopeBounds = (HashMap<String, u64>, Option<u64>);
 
 #[derive(Clone, Default)]
 pub struct MockStorage {
@@ -709,27 +710,21 @@ impl MockStorage {
 
     pub async fn get_in_flight_amounts_by_mint(
         &self,
-        custody_slot: Option<u64>,
+        custody_slots: &HashMap<String, u64>,
         supply_anchor: Option<u64>,
     ) -> Result<Vec<MintInFlightAmount>, StorageError> {
         self.check_should_fail("get_in_flight_amounts_by_mint")?;
-        *self.last_envelope_bounds.lock().unwrap() = Some((custody_slot, supply_anchor));
+        *self.last_envelope_bounds.lock().unwrap() = Some((custody_slots.clone(), supply_anchor));
         // Mirror the Postgres query: per mint, unsettled deposits into the envelope and, into the
-        // adjustment, settled deposits above the custody slot and withdrawals above the supply
-        // anchor whose release was seen by the custody slot, across every store, deduped by id.
-        let released_by_custody: std::collections::HashSet<i64> = match custody_slot {
-            Some(custody_slot) => {
-                let custody_slot = i64::try_from(custody_slot).unwrap_or(i64::MAX);
-                self.observed_releases
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|release| release.slot <= custody_slot)
-                    .map(|release| release.withdrawal_nonce)
-                    .collect()
-            }
-            None => std::collections::HashSet::new(),
-        };
+        // adjustment, settled deposits above the mint's custody slot and withdrawals above the
+        // supply anchor whose release was seen by that slot, across every store, deduped by id.
+        let release_slots: HashMap<i64, i64> = self
+            .observed_releases
+            .lock()
+            .unwrap()
+            .values()
+            .map(|release| (release.withdrawal_nonce, release.slot))
+            .collect();
         let mut seen_ids = std::collections::HashSet::new();
         let mut sums: HashMap<String, (BigDecimal, BigDecimal)> = HashMap::new();
         {
@@ -752,14 +747,17 @@ impl MockStorage {
                             | TransactionStatus::Parked
                             | TransactionStatus::PendingRemint
                     );
+                let custody_slot = custody_slots.get(&t.mint).map(|slot| slot_bound(*slot));
                 let counts = match t.transaction_type {
-                    TransactionType::Deposit => {
-                        custody_slot.is_some_and(|b| t.slot > i64::try_from(b).unwrap_or(i64::MAX))
-                    }
+                    TransactionType::Deposit => custody_slot.is_some_and(|read| t.slot > read),
                     TransactionType::Withdrawal => {
-                        supply_anchor.is_some_and(|b| t.slot > i64::try_from(b).unwrap_or(i64::MAX))
-                            && t.withdrawal_nonce
-                                .is_some_and(|nonce| released_by_custody.contains(&nonce))
+                        let release_slot = t
+                            .withdrawal_nonce
+                            .and_then(|nonce| release_slots.get(&nonce));
+                        supply_anchor.is_some_and(|anchor| t.slot > slot_bound(anchor))
+                            && custody_slot.is_some_and(|read| {
+                                release_slot.is_some_and(|released| *released <= read)
+                            })
                     }
                 };
                 if !in_envelope && !counts {

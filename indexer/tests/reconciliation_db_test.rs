@@ -29,7 +29,7 @@ use spl_token::{
     state::Mint,
 };
 use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 use tokio_util::sync::CancellationToken;
@@ -1249,7 +1249,9 @@ async fn in_flight_envelope_sums_unsettled_per_mint() -> Result<(), Box<dyn std:
     // mint_b: a single pending 250.
     insert_transaction(&pool, "b_pend", &mint_b, 250, "deposit", "pending", 7).await?;
 
-    let mut rows = storage.get_in_flight_amounts_by_mint(None, None).await?;
+    let mut rows = storage
+        .get_in_flight_amounts_by_mint(&HashMap::new(), None)
+        .await?;
     rows.sort_by(|a, b| a.mint_address.cmp(&b.mint_address));
     assert!(
         rows.iter().all(|r| r.adjustment_amount == 0u64),
@@ -1274,8 +1276,12 @@ async fn envelope_parts(
     custody_slot: Option<u64>,
     supply_anchor: Option<u64>,
 ) -> Result<(BigDecimal, BigDecimal), Box<dyn std::error::Error>> {
+    let custody_slots = custody_slot
+        .map(|slot| (mint.to_string(), slot))
+        .into_iter()
+        .collect();
     let rows = storage
-        .get_in_flight_amounts_by_mint(custody_slot, supply_anchor)
+        .get_in_flight_amounts_by_mint(&custody_slots, supply_anchor)
         .await?;
     Ok(rows
         .into_iter()
@@ -1318,6 +1324,56 @@ async fn envelope_adjustment_boundary_per_type() -> Result<(), Box<dyn std::erro
     // u64::MAX clamps to i64::MAX and matches nothing rather than wrapping negative.
     let (_, none) = envelope_parts(&storage, &mint, Some(u64::MAX), Some(u64::MAX)).await?;
     assert_eq!(none, BigDecimal::from(0u64));
+    Ok(())
+}
+
+/// Each mint is judged at its own custody slot. A deposit at slot 101 is missing only from
+/// custody read at 100, and a release at 101 has left only custody read at 101. A mint whose
+/// custody was not read gets no adjustment.
+#[tokio::test(flavor = "multi_thread")]
+async fn envelope_judges_each_mint_at_its_own_custody_slot(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, storage, _pg) = start_postgres().await?;
+    let (first_slot, second_slot) = (100, 101);
+    let supply_anchor = 10;
+    let (deposited, withdrawn) = (1, 2);
+    let [read_first, read_second, unread] = [(); 3].map(|_| Pubkey::new_unique().to_string());
+    for mint in [&read_first, &read_second, &unread] {
+        let signature = format!("deposit_{mint}");
+        insert_transaction(
+            &pool,
+            &signature,
+            mint,
+            deposited,
+            "deposit",
+            "completed",
+            second_slot,
+        )
+        .await?;
+        let signature = format!("withdrawal_{mint}");
+        let burn_slot = supply_anchor + 1;
+        let nonce =
+            insert_withdrawal(&pool, &signature, mint, withdrawn, "completed", burn_slot).await?;
+        observe_release(&storage, nonce, second_slot).await?;
+    }
+
+    let custody_slots = HashMap::from([
+        (read_first.clone(), first_slot),
+        (read_second.clone(), second_slot as u64),
+    ]);
+    let adjustments: HashMap<String, BigDecimal> = storage
+        .get_in_flight_amounts_by_mint(&custody_slots, Some(supply_anchor as u64))
+        .await?
+        .into_iter()
+        .map(|row| (row.mint_address, row.adjustment_amount))
+        .collect();
+    assert_eq!(
+        adjustments,
+        HashMap::from([
+            (read_first, BigDecimal::from(deposited)),
+            (read_second, BigDecimal::from(withdrawn)),
+        ])
+    );
     Ok(())
 }
 

@@ -608,9 +608,8 @@ async fn check_invariants(
     let (supply, anchor, supply_missing) = load_halt_inputs(channel_rpc, &mints).await;
     // Read last, so every transfer custody or supply already shows has its row. An envelope
     // failure holds the breach counters and skips the tick, so a glitch cannot reset a breach.
-    let (custody_slot, supply_anchor) = envelope_bounds(&custody.slots, anchor);
     let (envelope, adjustment) =
-        match fetch_in_flight_envelope(storage, custody_slot, supply_anchor).await {
+        match fetch_in_flight_envelope(storage, &custody.slots, anchor).await {
             Ok(envelope) => envelope,
             Err(e) => {
                 warn!("Skipping halt evaluation this tick (counters held): {}", e);
@@ -1041,15 +1040,24 @@ async fn fetch_ledger_at(
     Ok((all_mints, liabilities))
 }
 
-/// Query the per-mint in-flight envelope (unsettled deposits) and the adjustment for rows past
-/// the given bounds, both as u64.
+/// Query the per-mint in-flight envelope (unsettled deposits) and the adjustment for rows newer
+/// than the readings, both as u64.
+///
+/// A deposit above its mint's custody slot may be missing from custody. A withdrawal above the
+/// anchor may be missing from supply, which the replica serves at or past it, and counts only
+/// if its release landed by its mint's custody slot. Large mint sets are read in batches that
+/// can answer at different slots, so a shared slot would misjudge every other batch.
 async fn fetch_in_flight_envelope(
     storage: &Arc<Storage>,
-    custody_slot: Option<u64>,
+    custody_slots: &HashMap<Pubkey, u64>,
     supply_anchor: Option<u64>,
 ) -> Result<(HashMap<Pubkey, u64>, HashMap<Pubkey, u64>), OperatorError> {
+    let custody_slots = custody_slots
+        .iter()
+        .map(|(mint, slot)| (mint.to_string(), *slot))
+        .collect();
     let rows = storage
-        .get_in_flight_amounts_by_mint(custody_slot, supply_anchor)
+        .get_in_flight_amounts_by_mint(&custody_slots, supply_anchor)
         .await
         .map_err(OperatorError::Storage)?;
     let mut envelope = HashMap::new();
@@ -1060,17 +1068,6 @@ async fn fetch_in_flight_envelope(
         adjustment.insert(mint, envelope_to_u64(&row.adjustment_amount));
     }
     Ok((envelope, adjustment))
-}
-
-/// The tick's lowest custody slot and the supply anchor. A deposit above the custody slot may
-/// be missing from custody; a withdrawal above the anchor may be missing from supply, which
-/// the replica serves at or past it, and counts only if its release landed by the custody
-/// slot. A missing bound skips its arm instead of counting all history.
-fn envelope_bounds(
-    custody_slots: &HashMap<Pubkey, u64>,
-    anchor: Option<u64>,
-) -> (Option<u64>, Option<u64>) {
-    (custody_slots.values().copied().min(), anchor)
 }
 
 /// Per-mint channel supply, the channel anchor it was read against, and why any supply is missing.
@@ -4455,7 +4452,7 @@ mod tests {
         assert!(!halts_within(&env, 3).await);
         assert_eq!(
             *env.mock.last_envelope_bounds.lock().unwrap(),
-            Some((Some(1), Some(CHANNEL_TIP)))
+            Some((HashMap::from([(mint.to_string(), 1)]), Some(CHANNEL_TIP)))
         );
     }
 
@@ -4476,6 +4473,70 @@ mod tests {
             100,
         );
         assert!(!halts_within(&env, 3).await);
+    }
+
+    /// Past 100 mints, custody is read in batches that can answer at different slots. A deposit
+    /// or release at slot 101 is in custody read at 101 but not in custody read at 100, so each
+    /// mint's rows are judged at its own batch's slot.
+    #[tokio::test]
+    async fn settled_rows_are_judged_at_each_mints_own_custody_slot() {
+        use crate::operator::escrow_sweep::tests::{mock_channel_clock, mock_multiple_accounts};
+        use crate::storage::common::models::{TransactionStatus, TransactionType};
+        let (first_slot, second_slot) = (100, 101);
+        // Every mint has supply 50 above custody and one settled row of 50. A deposit explains
+        // it only where custody misses the row, a release only where custody has it.
+        for (kind, row_slot, explains_the_second_batch) in [
+            (TransactionType::Withdrawal, CHANNEL_TIP + 1, true),
+            (TransactionType::Deposit, second_slot, false),
+        ] {
+            let mints: Vec<Pubkey> = (0..101).map(|_| Pubkey::new_unique()).collect();
+            let mut env = tick_env(mints[0], 100, 150).await;
+            seed_mints(&env.mock, &mints).await;
+            seed_checkpoint(&env.mock, second_slot);
+            for &mint in &mints {
+                let status = TransactionStatus::Completed;
+                seed_row(&env.mock, mint, kind, status, row_slot as i64, 50);
+                if kind == TransactionType::Withdrawal {
+                    release_withdrawal(&env.mock, mint, second_slot as i64);
+                }
+            }
+            env.custody.reset();
+            mock_channel_clock(&mut env.custody, first_slot, vec![first_slot], Some(1)).await;
+            let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+            mock_multiple_accounts(
+                &mut env.custody,
+                mints
+                    .iter()
+                    .map(|mint| (escrow_ata(*mint), escrow_ata_account(*mint, 100)))
+                    .collect(),
+                vec![first_slot, second_slot],
+                requested.clone(),
+            )
+            .await;
+
+            let mut counters = BreachCounters::default();
+            one_tick(
+                &env,
+                &recon_config_zero_tolerance(),
+                &mut counters,
+                &mut false,
+                &mut 0,
+            )
+            .await;
+
+            let second_batch = requested.lock().unwrap()[1].clone();
+            assert_eq!(second_batch.len(), 1, "the second batch reads one mint");
+            let breached: HashSet<Pubkey> = mints
+                .into_iter()
+                .filter(|mint| {
+                    let in_second = second_batch.contains(&escrow_ata(*mint).to_string());
+                    in_second != explains_the_second_batch
+                })
+                .collect();
+            let struck: HashSet<Pubkey> = counters.supply.into_keys().collect();
+            assert_eq!(struck.len(), breached.len(), "{kind:?}");
+            assert_eq!(struck, breached, "{kind:?}");
+        }
     }
 
     /// A failed deposit whose mint may have landed is counted like a completed one.
@@ -4622,21 +4683,6 @@ mod tests {
         }
     }
 
-    /// The deposit arm takes the lowest custody slot and the withdrawal arm the channel anchor;
-    /// either missing skips its arm rather than binding 0.
-    #[test]
-    fn envelope_bounds_take_the_lowest_custody_slot_and_the_anchor() {
-        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
-        let slots = HashMap::from([(a, 40u64), (b, 7u64)]);
-        assert_eq!(envelope_bounds(&slots, Some(100)), (Some(7), Some(100)));
-        assert_eq!(envelope_bounds(&slots, None), (Some(7), None));
-        assert_eq!(
-            envelope_bounds(&HashMap::new(), Some(100)),
-            (None, Some(100))
-        );
-        assert_eq!(envelope_bounds(&HashMap::new(), None), (None, None));
-    }
-
     /// A tick whose channel has no fresh anchor still reads the envelope without the withdrawal
     /// arm and holds the supply counter.
     #[tokio::test]
@@ -4657,7 +4703,7 @@ mod tests {
         assert_eq!(supply_tick(&env, mint).await, (Some(2), 1));
         assert_eq!(
             *env.mock.last_envelope_bounds.lock().unwrap(),
-            Some((Some(1), None)),
+            Some((HashMap::from([(mint.to_string(), 1)]), None)),
             "deposit arm at the custody slot, no withdrawal arm"
         );
     }
@@ -6531,7 +6577,10 @@ mod tests {
             );
             assert_eq!(
                 *env.mock.last_envelope_bounds.lock().unwrap(),
-                Some((Some(custody_slot as u64), Some(CHANNEL_TIP))),
+                Some((
+                    HashMap::from([(mint.to_string(), custody_slot as u64)]),
+                    Some(CHANNEL_TIP)
+                )),
                 "{case}: the custody sweep answers at slot 1"
             );
         }
