@@ -358,8 +358,11 @@ until one lands.
 ### confidential_stale_proof
 
 The escrow (30, 31 or 33) or Token-2022 (26, 27, 32 or 33) refused the release's
-proofs on every rebuild of the stale-proof budget. Something other than the sender
-changed the escrow's available balance, or the RPC keeps serving an old account.
+proofs on every rebuild of the stale-proof budget. Refusals count across waits in
+`pending`; a sender restart starts the count again. Each rebuild reads state at least as
+new as the last refusal, so an RPC node that is behind makes the row wait instead.
+Something other than the sender keeps changing the escrow's available balance, or the RPC
+nodes keep answering at different slots.
 
 1. Check `operator-private-channel` logs for the mint around the row's
    `updated_at`, and that only one withdraw operator runs against the database.

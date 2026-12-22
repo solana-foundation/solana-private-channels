@@ -782,8 +782,9 @@ impl MintCache {
     }
 }
 
-/// The mint's auditor and the fee in force at the current epoch. `None` when the mint has no
-/// confidential extension, which no configured escrow account can have.
+/// The mint's auditor and the fee in force at the current epoch, with the slot the epoch was
+/// read at. `None` when the mint has no confidential extension, which no configured escrow
+/// account can have.
 ///
 /// Both are read at confirmed, where the proofs built from them are simulated: the mint no
 /// older than `min_slot`, the epoch no older than the mint.
@@ -791,7 +792,7 @@ pub async fn read_confidential_mint_params(
     rpc: &RpcClientWithRetry,
     mint: &Pubkey,
     min_slot: u64,
-) -> Result<Option<ConfidentialMintParams>, OperatorError> {
+) -> Result<Option<(ConfidentialMintParams, u64)>, OperatorError> {
     let commitment = CommitmentConfig::confirmed();
     let response = rpc
         .get_account_with_context_min_slot(mint, commitment, Some(min_slot))
@@ -814,7 +815,8 @@ pub async fn read_confidential_mint_params(
         })
         .await
         .map_err(|e| OperatorError::RpcError(format!("get_epoch_info: {e}")))?;
-    Ok(decode_confidential_mint(&account.data, epoch_info.epoch))
+    Ok(decode_confidential_mint(&account.data, epoch_info.epoch)
+        .map(|params| (params, epoch_info.absolute_slot)))
 }
 
 /// Raw Token-2022 accounts with the confidential extensions, shared by the operator tests.

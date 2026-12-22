@@ -533,13 +533,14 @@ impl RpcClientWithRetry {
         .await
     }
 
-    /// Simulate a signed v1 transaction at confirmed, no older than `min_context_slot`.
+    /// Simulate a signed v1 transaction at confirmed, no older than `min_context_slot`. The
+    /// result comes with the slot it was simulated at.
     pub async fn simulate_versioned_transaction(
         &self,
         transaction: &solana_sdk::transaction::VersionedTransaction,
         min_context_slot: Option<u64>,
     ) -> Result<
-        solana_rpc_client_api::response::RpcSimulateTransactionResult,
+        Response<solana_rpc_client_api::response::RpcSimulateTransactionResult>,
         Box<client_error::Error>,
     > {
         let config = solana_rpc_client_api::config::RpcSimulateTransactionConfig {
@@ -555,7 +556,6 @@ impl RpcClientWithRetry {
                 self.rpc_client
                     .simulate_transaction_with_config(transaction, config.clone())
                     .await
-                    .map(|response| response.value)
             },
         )
         .await

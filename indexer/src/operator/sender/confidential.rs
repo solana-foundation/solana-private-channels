@@ -88,9 +88,11 @@ pub struct ConfidentialSender {
     pub instance: Pubkey,
     pub books: HashMap<Pubkey, MintBook>,
     /// Floor for every account read, every release simulation, and the release and rebalance
-    /// sends: the newest of our last landing and the slots the releases' pre-flights read at.
+    /// sends: the newest of our last landing, the slots the releases' pre-flights read at, and
+    /// the slots refused proofs were built and judged at.
     pub min_context_slot: u64,
-    /// Proof rebuilds left per nonce after Token-2022 refused stale proofs.
+    /// Proof rebuilds left per nonce after the proofs were refused as stale. Kept while the
+    /// row waits in `Pending`, so proofs that are always refused still park.
     pub stale_budget: HashMap<u64, u32>,
     /// Rows parked through the journal gate: once no attempt can land, park instead of remint.
     /// Mirrored on the row, so a restart during the gate's wait keeps the park.
@@ -1365,6 +1367,8 @@ enum Prepared {
         verified: u64,
         /// Slot of the account read `verified` was proven against.
         read_slot: u64,
+        /// Newest slot any input of the proofs was read at.
+        newest_slot: u64,
     },
     Wait(String),
     /// An earlier write on the mint could still land.
@@ -1424,7 +1428,7 @@ async fn prepare_release(
     }
 
     let conf = state.confidential.as_ref().ok_or("no confidential keys")?;
-    let (destination_elgamal, mint_params) =
+    let (destination_elgamal, mint_params, inputs_slot) =
         match release_inputs(&state.rpc_client, conf, request).await? {
             Ok(inputs) => inputs,
             Err(park) => return Ok(park),
@@ -1451,17 +1455,20 @@ async fn prepare_release(
         instructions: request.instructions(&proofs),
         verified: available,
         read_slot,
+        newest_slot: read_slot.max(inputs_slot),
     })
 }
 
 /// The destination's key and the mint's auditor and fee, read for every proof build: a key
 /// rotation or a fee epoch change between attempts must not leave a rebuild on old values.
+/// The last value is the newest slot they were read at.
 async fn release_inputs(
     rpc: &RpcClientWithRetry,
     conf: &ConfidentialSender,
     request: &ConfidentialReleaseRequest,
-) -> Result<Result<([u8; 32], ConfidentialMintParams), Prepared>, String> {
-    let (destination, _) = read_escrow(rpc, &request.destination, conf.min_context_slot).await?;
+) -> Result<Result<([u8; 32], ConfidentialMintParams, u64), Prepared>, String> {
+    let (destination, destination_slot) =
+        read_escrow(rpc, &request.destination, conf.min_context_slot).await?;
     let destination_elgamal = match destination_readiness(&destination) {
         DestinationReadiness::Ready { elgamal_pubkey } => elgamal_pubkey,
         DestinationReadiness::NotReady(reason) => {
@@ -1474,13 +1481,14 @@ async fn release_inputs(
     let mint_params = read_confidential_mint_params(rpc, &request.mint, conf.min_context_slot)
         .await
         .map_err(|e| format!("mint read: {e}"))?;
-    let Some(mint_params) = mint_params else {
+    let Some((mint_params, epoch_slot)) = mint_params else {
         return Ok(Err(Prepared::Park(
             metrics::BAIL_REASON_CONFIDENTIAL_MINT_NOT_CONFIGURED,
             format!("mint {} does not decode as confidential", request.mint),
         )));
     };
-    Ok(Ok((destination_elgamal, mint_params)))
+    let inputs_slot = destination_slot.max(epoch_slot);
+    Ok(Ok((destination_elgamal, mint_params, inputs_slot)))
 }
 
 fn release_ctx(request: &ConfidentialReleaseRequest) -> TransactionContext {
@@ -1684,14 +1692,22 @@ fn park_message(label: &str, original_error: &str) -> String {
     }
 }
 
+/// Drop everything kept for a release that settled or parked.
 fn forget_release(state: &mut SenderState, nonce: u64) {
+    forget_attempt(state, nonce);
+    if let Some(conf) = state.confidential.as_mut() {
+        conf.stale_budget.remove(&nonce);
+    }
+}
+
+/// Drop what a release going back to `Pending` held. Its stale-proof budget stays.
+fn forget_attempt(state: &mut SenderState, nonce: u64) {
     state.in_flight_withdrawals.remove(&nonce);
     state.release_leases.remove(&nonce);
     state.remint_cache.remove(&nonce);
     state.pending_signatures.remove(&nonce);
     state.retry_counts.remove(&nonce);
     if let Some(conf) = state.confidential.as_mut() {
-        conf.stale_budget.remove(&nonce);
         conf.requests.remove(&nonce);
         conf.held.remove(&nonce);
     }
@@ -1737,7 +1753,7 @@ async fn wait_or_park(
                     "Could not requeue the waiting release; recovery will: {e}"
                 ),
             }
-            forget_release(state, nonce);
+            forget_attempt(state, nonce);
         }
         Ok(true) => hold_or_park(state, ctx, request, storage_tx, reason).await,
         // Unknown journal: leave the row Processing for recovery.
@@ -1805,7 +1821,7 @@ async fn requeue_unsent(
             "Could not requeue the waiting release; recovery will: {e}"
         ),
     }
-    forget_release(state, nonce);
+    forget_attempt(state, nonce);
 }
 
 // Recovery owns the row now; a kept retry count would end its next run at max retries.
@@ -2039,7 +2055,7 @@ pub async fn submit_release(
     }
 
     let mut cause = cause;
-    let mut prepared: Option<(Vec<solana_sdk::instruction::Instruction>, u64, u64)> = None;
+    let mut prepared: Option<(Vec<solana_sdk::instruction::Instruction>, u64, u64, u64)> = None;
     // Set once a send below the maximum ran out of compute: the resend goes at the maximum.
     let mut at_max = false;
     loop {
@@ -2049,7 +2065,8 @@ pub async fn submit_release(
                     instructions,
                     verified,
                     read_slot,
-                }) => prepared = Some((instructions, verified, read_slot)),
+                    newest_slot,
+                }) => prepared = Some((instructions, verified, read_slot, newest_slot)),
                 Ok(Prepared::Wait(reason)) => {
                     wait_or_park(state, &ctx, &request, storage_tx, &reason).await;
                     return;
@@ -2074,7 +2091,8 @@ pub async fn submit_release(
                 }
             }
         }
-        let (instructions, verified, read_slot) = prepared.clone().expect("prepared above");
+        let (instructions, verified, read_slot, newest_slot) =
+            prepared.clone().expect("prepared above");
         let ix = release_ix(instructions.clone(), CU_CONFIDENTIAL_RELEASE_MAX);
 
         // Retry bound shared with public releases.
@@ -2123,12 +2141,12 @@ pub async fn submit_release(
             .confidential
             .as_ref()
             .map(|conf| conf.min_context_slot);
-        let simulated = match state
+        let (simulated, simulated_slot) = match state
             .rpc_client
             .simulate_versioned_transaction(&signed.transaction, floor)
             .await
         {
-            Ok(simulated) => simulated,
+            Ok(response) => (response.value, response.context.slot),
             // Says nothing about the release, so it is handled like a build error.
             Err(e) => {
                 unspend_retry(state, nonce);
@@ -2313,6 +2331,12 @@ pub async fn submit_release(
                     )
                     .await;
                     return;
+                }
+                // The next attempt reads and is judged at or past the state of both the proofs
+                // and the refusal. A node still behind makes the row wait instead of spending
+                // the budget on the same old state.
+                if let Some(conf) = state.confidential.as_mut() {
+                    conf.observe_slot(newest_slot.max(simulated_slot).max(slot.unwrap_or(0)));
                 }
                 // The stale budget, not the timeout budget, bounds these.
                 if let Some(count) = state.retry_counts.get_mut(&nonce) {
@@ -3363,6 +3387,9 @@ mod tests {
             .create_async()
             .await;
         mock_signature_statuses(&mut server, serde_json::Value::Null).await;
+        let tries_left = 2;
+        let conf = state.confidential.as_mut().unwrap();
+        conf.stale_budget.insert(7, tries_left);
 
         for id in [1, 2] {
             let lease = row_updated_at(&mock, id).unwrap();
@@ -3371,6 +3398,8 @@ mod tests {
             wait_or_leave(&mut state, &request, "mint blocked").await;
         }
 
+        let conf = state.confidential.as_ref().unwrap();
+        assert_eq!(conf.stale_budget.get(&7), Some(&tries_left));
         assert_eq!(row_status(&mock, 1), Some(TransactionStatus::Pending));
         let waiting = mock
             .pending_transactions
@@ -4000,6 +4029,11 @@ mod tests {
         SimulationBlockhashNotFound,
         /// The simulation is refused by the escrow with this code.
         SimulationRefused(u32),
+        /// The simulation, answered at this slot, refuses the proofs as stale.
+        SimulationStale(u64),
+        /// The simulation refuses the proofs as stale at the read floor, one slot behind the
+        /// epoch they were built from.
+        SimulationBehindTheEpoch,
         /// The simulation passes, but the node that takes the send is behind the read floor.
         SendBehind,
         /// Simulated near the maximum, so sent at it, then found failed out of compute.
@@ -4031,11 +4065,12 @@ mod tests {
 
     /// Run one release whose simulation and sends go as `reply` says.
     async fn release_with(reply: SendReply) -> ReleaseRun {
-        release_run(reply, false).await
+        release_run(reply, false, STALE_PROOF_BUDGET).await
     }
 
-    /// `release_with`, on a row with an earlier journaled attempt when `journaled`.
-    async fn release_run(reply: SendReply, journaled: bool) -> ReleaseRun {
+    /// `release_with`, on a row with an earlier journaled attempt when `journaled` and
+    /// `tries_left` of its stale-proof budget.
+    async fn release_run(reply: SendReply, journaled: bool, tries_left: u32) -> ReleaseRun {
         let (_, spec) = escrow(RELEASE_AVAILABLE, RELEASE_AVAILABLE);
         let mock = MockStorage::new();
         push_processing_row(&mock, 1);
@@ -4044,9 +4079,16 @@ mod tests {
             journal_one(&mock, 1);
         }
         let (mut state, mut server, _) = sender_reading(&spec, RELEASE_FLOOR, mock.clone()).await;
-        state.confidential.as_mut().unwrap().min_context_slot = RELEASE_FLOOR;
+        let conf = state.confidential.as_mut().unwrap();
+        conf.min_context_slot = RELEASE_FLOOR;
+        conf.stale_budget.insert(7, tries_left);
         let mint = Pubkey::new_unique();
-        answer_mint(&mut server, &mint, confidential_mint(None, None), 0).await;
+        let epoch_slot = match reply {
+            SendReply::SimulationBehindTheEpoch => RELEASE_FLOOR + 1,
+            _ => RELEASE_FLOOR,
+        };
+        let mint_data = confidential_mint(None, None);
+        answer_mint(&mut server, &mint, mint_data, 0, epoch_slot).await;
         let rpc =
             |method: &str| mockito::Matcher::PartialJson(serde_json::json!({ "method": method }));
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4099,6 +4141,15 @@ mod tests {
                         "err": "BlockhashNotFound", "logs": [], "accounts": null,
                         "unitsConsumed": 0, "returnData": null
                     }),
+                    SendReply::SimulationStale(_) | SendReply::SimulationBehindTheEpoch => {
+                        serde_json::json!({
+                            "err": {"InstructionError": [2, {"Custom": 33}]},
+                            "logs": [format!(
+                                "Program {PRIVATE_CHANNEL_ESCROW_PROGRAM_ID} failed: custom program error: 0x21"
+                            )],
+                            "accounts": null, "unitsConsumed": 40_000, "returnData": null
+                        })
+                    }
                     SendReply::SimulationRefused(code) => serde_json::json!({
                         "err": {"InstructionError": [2, {"Custom": code}]},
                         "logs": [format!(
@@ -4127,6 +4178,11 @@ mod tests {
                         "unitsConsumed": SIMULATED_UNITS, "returnData": null
                     }),
                 };
+                let simulated_slot = match reply {
+                    SendReply::SimulationStale(slot) => slot,
+                    SendReply::SimulationBehindTheEpoch => RELEASE_FLOOR,
+                    _ => RELEASE_FLOOR + 1,
+                };
                 let answer = match reply {
                     SendReply::SimulationBehind => serde_json::json!({
                         "jsonrpc": "2.0", "id": 1,
@@ -4134,7 +4190,7 @@ mod tests {
                     }),
                     _ => serde_json::json!({
                         "jsonrpc": "2.0", "id": 1,
-                        "result": {"context": {"slot": 11}, "value": value}
+                        "result": {"context": {"slot": simulated_slot}, "value": value}
                     }),
                 };
                 answer.to_string().into()
@@ -4325,7 +4381,7 @@ mod tests {
             SendReply::SimulationBehind,
             SendReply::SimulationBlockhashNotFound,
         ] {
-            let run = release_run(reply, true).await;
+            let run = release_run(reply, true, STALE_PROOF_BUDGET).await;
             assert_eq!(run.attempts, 1, "no resend in place");
             assert_eq!(run.sends, 0);
             assert_eq!(
@@ -4345,6 +4401,46 @@ mod tests {
         let run = release_with(SendReply::SendBehind).await;
         assert_eq!(run.attempts, 1, "no resend in place");
         assert_held(&run.state, &run.mock, 0);
+    }
+
+    /// The simulation judged newer state than the proofs were built from. The rebuild has to
+    /// read at or past it, so with a node still behind the row waits and keeps its tries left.
+    #[tokio::test]
+    async fn proofs_refused_by_newer_state_wait_for_a_node_that_has_it() {
+        let run = release_with(SendReply::SimulationStale(RELEASE_FLOOR + 1)).await;
+        assert_eq!(run.attempts, 1, "no rebuild from the same old state");
+        assert_eq!(row_status(&run.mock, 1), Some(TransactionStatus::Pending));
+        let conf = run.state.confidential.as_ref().unwrap();
+        assert_eq!(conf.stale_budget.get(&7), Some(&(STALE_PROOF_BUDGET - 1)));
+    }
+
+    /// The other way round: the proofs carry a newer epoch than the simulating node has. The
+    /// next attempt has to be at least as new as they are.
+    #[tokio::test]
+    async fn proofs_refused_by_older_state_wait_for_a_node_that_caught_up() {
+        let run = release_with(SendReply::SimulationBehindTheEpoch).await;
+        assert_eq!(
+            run.attempts, 1,
+            "no second simulation on the same old state"
+        );
+        assert_eq!(row_status(&run.mock, 1), Some(TransactionStatus::Pending));
+    }
+
+    /// Proofs refused by the very state they were built from are wrong, not old. They park
+    /// once the budget is spent, and a row back from a wait has only its tries left.
+    #[tokio::test]
+    async fn proofs_refused_by_their_own_state_park_once_the_budget_is_spent() {
+        for tries_left in [STALE_PROOF_BUDGET, 1] {
+            let reply = SendReply::SimulationStale(RELEASE_FLOOR);
+            let run = release_run(reply, false, tries_left).await;
+            assert_eq!(run.attempts, tries_left as usize);
+            assert_eq!(
+                row_status(&run.mock, 1),
+                Some(TransactionStatus::ManualReview)
+            );
+            let conf = run.state.confidential.as_ref().unwrap();
+            assert!(conf.stale_budget.is_empty(), "a re-armed row starts over");
+        }
     }
 
     /// The pre-flight saw the destination ready at a newer slot than this node has. The
@@ -4396,7 +4492,7 @@ mod tests {
     /// The same refusal on a row with an earlier journaled attempt still waits on the gate.
     #[tokio::test]
     async fn a_refusal_in_simulation_after_a_send_goes_through_the_gate() {
-        let run = release_run(SendReply::SimulationRefused(20), true).await;
+        let run = release_run(SendReply::SimulationRefused(20), true, STALE_PROOF_BUDGET).await;
         assert_eq!(run.sends, 0);
         assert_eq!(
             row_status(&run.mock, 1),
@@ -4416,7 +4512,8 @@ mod tests {
             (RELEASE_FLOOR - 5, RELEASE_AVAILABLE),
             (RELEASE_FLOOR + 40, RELEASE_AVAILABLE - 100),
         ] {
-            let run = release_run(SendReply::NonceUsedLandedAt(landed), true).await;
+            let reply = SendReply::NonceUsedLandedAt(landed);
+            let run = release_run(reply, true, STALE_PROOF_BUDGET).await;
             assert_eq!(run.sends, 0);
             let conf = run.state.confidential.as_ref().unwrap();
             let locals: Vec<_> = conf.books.values().map(|book| book.local).collect();
@@ -5959,12 +6056,14 @@ mod tests {
             .await;
     }
 
-    /// The mint account and the current epoch, as a proof build reads them.
+    /// The mint account at slot 10 and the current epoch at `epoch_slot`, as a proof build
+    /// reads them.
     async fn answer_mint(
         server: &mut mockito::ServerGuard,
         mint: &Pubkey,
         data: Vec<u8>,
         epoch: u64,
+        epoch_slot: u64,
     ) {
         answer(server, mint, rpc_account(&spl_token_2022::ID, &data, 10)).await;
         server
@@ -5974,7 +6073,7 @@ mod tests {
             ))
             .with_body(
                 serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": {
-                    "absoluteSlot": 10, "blockHeight": 10, "epoch": epoch,
+                    "absoluteSlot": epoch_slot, "blockHeight": 10, "epoch": epoch,
                     "slotIndex": 0, "slotsInEpoch": 432_000, "transactionCount": null
                 }})
                 .to_string(),
@@ -6012,7 +6111,7 @@ mod tests {
             let destination = account_with_confidential(&destination);
             let destination = rpc_account(&spl_token_2022::ID, &destination, 10);
             answer(&mut server, &request.destination, destination).await;
-            answer_mint(&mut server, &mint, mint_for(&world), world.epoch).await;
+            answer_mint(&mut server, &mint, mint_for(&world), world.epoch, 10).await;
             let Ok(Prepared::Ready { instructions, .. }) =
                 prepare_release(&mut state, &request).await
             else {
