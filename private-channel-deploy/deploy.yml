@@ -938,7 +938,7 @@
 
     - name: Auto-build missing BPF programs
       ansible.builtin.command:
-        cmd: cargo-build-sbf
+        cmd: cargo-build-sbf --arch v3
         chdir: "{{ repo_root }}/{{ item.item | replace('_', '-') }}/program"
       loop: "{{ _bpf_stat.results | default([]) }}"
       loop_control:
@@ -966,7 +966,7 @@
         fail_msg: |
           BPF program still missing after auto-build attempt: {{ item.item }}.so.
           Build likely failed — re-run with -vvv, or build manually:
-          (cd {{ repo_root }}/{{ item.item | replace('_', '-') }}/program && cargo-build-sbf)
+          (cd {{ repo_root }}/{{ item.item | replace('_', '-') }}/program && cargo-build-sbf --arch v3)
       loop: "{{ _bpf_stat.results | default([]) }}"
       loop_control:
         label: "{{ item.item | default('') }}"

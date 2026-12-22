@@ -199,6 +199,7 @@ jobs:
         run: |
           make -C private-channel-escrow-program build
           make -C private-channel-withdraw-program build
+          make -C private-channel-escrow-program build-fuzz
 
       - name: Package shared artifacts
         run: |
@@ -206,6 +207,7 @@ jobs:
             target/deploy/private_channel_escrow_program.so \
             target/deploy/private_channel_withdraw_program.so \
             target/deploy/transfer_hook_fixture.so \
+            target/fuzz/private_channel_escrow_program.so \
             private-channel-escrow-program/idl \
             private-channel-escrow-program/clients \
             private-channel-withdraw-program/idl \

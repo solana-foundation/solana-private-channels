@@ -5,6 +5,9 @@ SHELL := /usr/bin/env bash
 PROGRAM_SO := ../target/deploy/private_channel_withdraw_program.so
 PROGRAM_KEYPAIR := ../target/deploy/private_channel_withdraw_program-keypair.json
 PROGRAM_ENV_KEY := WITHDRAW_PROGRAM_ID
+# Solana loaders refuse new deploys and upgrades of SBPF v0 to v2 programs (SIMD-0500),
+# so every build targets v3. Override only for local experiments.
+SBF_ARCH ?= v3
 
 .PHONY: install build fmt generate-idl generate-clients
 .PHONY: unit-test integration-test integration-test-no-build all-test
@@ -21,7 +24,7 @@ install:
 # like tokio/mio/socket2) and fails under solana CLI 3.1.13's stricter sbf target.
 build:
 	$(MAKE) generate-clients
-	cd program && cargo-build-sbf
+	cd program && cargo-build-sbf --arch $(SBF_ARCH)
 
 # Format / lint code
 fmt:
@@ -79,7 +82,7 @@ all-coverage: unit-coverage coverage-html
 #############
 build-localnet:
 	$(MAKE) generate-clients
-	cd program && cargo-build-sbf
+	cd program && cargo-build-sbf --arch $(SBF_ARCH)
 	@# Do NOT patch WITHDRAW_PROGRAM_ID from $(PROGRAM_KEYPAIR): the program ID is fixed by
 	@# the program's declare_id! and matched by the indexer's hardcoded constant, so
 	@# .env.local carries the canonical ID statically. The build keypair differs from
@@ -92,7 +95,7 @@ build-localnet:
 # Build the program with devnet feature
 build-devnet:
 	$(MAKE) generate-clients
-	cd program && cargo-build-sbf
+	cd program && cargo-build-sbf --arch $(SBF_ARCH)
 
 # Deploy to devnet
 deploy-devnet: build-devnet
