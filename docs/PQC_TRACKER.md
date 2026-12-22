@@ -5,30 +5,36 @@ when its state changes.
 
 **Where we are:** key exchange is hybrid-only (classic plus post-quantum) by default for SSH and for
 TLS on the links we control, so traffic recorded there today stays private. Signatures are still
-classic everywhere, and replacing them takes time. P-256 is the most urgent: browsers stop trusting
-certificate authorities that use it on 2027-03-15
+classic everywhere, and replacing them takes time. Two dates are the most urgent: Solana's
+post-quantum signatures in February 2027 (below), and P-256, which browsers stop trusting for
+certificate authorities on 2027-03-15
 ([Mozilla](https://groups.google.com/a/mozilla.org/g/dev-security-policy/c/Hz2eddjL68c)).
 
 ## Waiting on Solana
 
-All our Solana keys and our users' wallets use Ed25519. Solana targets its first post-quantum
-release by **2027-03-31**
-([Anza](https://www.anza.xyz/blog/solanas-post-quantum-path-in-the-ai-era)). Nothing below has
-started, because the signature scheme is not final.
+All our Solana keys and our users' wallets use Ed25519. Solana targets ML-DSA-44 signatures and
+post-quantum finality on mainnet in **February 2027**
+([Solana Foundation](https://solana.com/news/solana-accelerates-post-quantum-roadmap-to-february-including-consensus)).
+Wallets are expected to move users from Ed25519 to ML-DSA-44 addresses with one button, and
+exchanges and custodians move theirs automatically. From then on, users can deposit from and sign
+with ML-DSA-44 addresses, so the indexer and the channel must read v2 by February. Nothing below has
+started, because the v2 format is not final.
 
-| Watch | State (2026-12-16) | What we do when it lands | Next check |
+| Watch | State (2026-12-21) | What we do when it lands | Next check |
 |---|---|---|---|
-| **Key registry**: an existing address registers backup post-quantum keys | [v1 spec and demo program](https://github.com/solana-program/pq-key-registry) published. Not audited, no program ID | Register every mainnet key early: after a break, an attacker could register their own keys for an unregistered wallet (see [Remote signer keys](#remote-signer-keys)) | 2027-01-15 |
-| **Typed signers**, [SIMD-0759](https://github.com/solana-foundation/solana-improvement-documents/pull/759): a new v2 transaction, up to 8,192 B, signed with ML-DSA-44 from a new address | Open proposal | **Before it activates on mainnet:** make the indexer read v2. RPC polling and backfill accept version 1 at most, so one v2 transaction from anyone fails the whole block and the indexer stops at that slot. Check the Yellowstone path too. **Then:** add v2 to the operator and the channel, and move each role to a new address ([key_rotation.md](runbooks/key_rotation.md)) | 2027-01-15 |
-| **v1 size limit**, [SIMD-0742](https://github.com/solana-foundation/solana-improvement-documents/pull/742): v1 transactions grow from 4,096 B to 8,192 B | Merged, not active | Raise our v1 limits | 2027-01-15 |
-| **Transaction ID**, [discussion #763](https://github.com/solana-foundation/solana-improvement-documents/discussions/763): a hash of the message replaces the first signature | Under discussion. May apply to every transaction, even with Ed25519 | Stop using the first signature as the ID in the operator, indexer and channel RPC | 2027-01-15 |
+| **Key registry**: an existing address registers backup post-quantum keys | Solana says it opens in December 2026. The [repo](https://github.com/solana-program/pq-key-registry) is still a demo: not audited, no program ID | Register every mainnet key early: after a break, an attacker could register their own keys for an unregistered wallet (see [Remote signer keys](#remote-signer-keys)) | 2027-01-15 |
+| **Typed signers**, [SIMD-0759](https://github.com/solana-foundation/solana-improvement-documents/pull/759): a new v2 transaction, with the same size limit as v1, signed with ML-DSA-44 from a new address | Merged 2026-12-17 with status "Idea": not yet approved or active. Solana targets February 2027. The format may still change in [sRFC #19](https://github.com/solana-foundation/SRFCs/discussions/19). Test on [edgenet](https://edgenet.solana.com/) | **By February 2027:** make the indexer read v2. RPC polling and backfill accept version 1 at most, so one v2 transaction from anyone fails the whole block and the indexer stops at that slot. Check the Yellowstone path too. Make the channel read v2 and check ML-DSA-44 signatures, or users who moved to an ML-DSA-44 address can't use it. **Then:** add v2 to the operator, and move each role to a new address ([key_rotation.md](runbooks/key_rotation.md)) | 2027-01-15 |
+| **v1 size limit**, [SIMD-0742](https://github.com/solana-foundation/solana-improvement-documents/pull/742): v1 transactions grow from 4,096 B to 8,192 B in January 2027, then to 12 KB in February | Merged, not active. No SIMD for 12 KB yet | Raise our v1 limits to 12 KB | 2027-01-15 |
+| **Transaction ID**, [discussion #763](https://github.com/solana-foundation/solana-improvement-documents/discussions/763): a hash of the message replaces the first signature | Closed 2026-12-17 with agreement: a 32-byte BLAKE3 hash of the message, for every version, even with Ed25519. Draft in [sRFC #19](https://github.com/solana-foundation/SRFCs/discussions/19). Signature lookups keep working for legacy, v0 and v1. RPC changes have no date | Stop using the first signature as the ID in the operator, indexer and channel RPC | 2027-01-15 |
+| **Post-quantum finality**, [SIMD-0772](https://github.com/solana-foundation/solana-improvement-documents/pull/772): validators sign finalized blocks with ML-DSA-44 too, so a finalized block can't be reverted even if Ed25519 and BLS break | Draft, targets February 2027. Opt-in signal, maybe a new RPC commitment level or a Geyser notification | Decide whether the operator and indexer wait for it before acting on deposits | 2027-01-15 |
 | **Confidential transfers** | No official plan; [token-2022#1691](https://github.com/solana-program/token-2022/issues/1691) has a community prototype. [Not for production right now](runbooks/confidential_transfers.md) | Decide whether to keep or deprecate the feature | 2027-03-31 |
 
 ### Our work once the scheme is final
 
 1. **Channel signature checks.** Our largest item: Solana's upgrade does not reach our runtime, and a
    transaction's signature is the channel's only proof of who sent it.
-   - Typed signers: check the key against the address, then the signature. No lookup needed.
+   - Typed signers, needed by February 2027: read v2, check the key against the address, then the
+     signature. No lookup needed.
    - Registry: it stores only a hash (Merkle root) of each wallet's keys, so a transaction has to carry
      the key and a proof. Index the roots from mainnet, and fetch a missing one once.
    - Code: `core/src/stages/sigverify.rs`, and wallet linking in `auth/src/routes/verify_wallet.rs`.
