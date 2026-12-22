@@ -141,9 +141,9 @@ fn verify_escrow_program_features_match_indexer(program_path: &Path) {
             }
         };
 
-        // Cargo's sbpf fingerprint lives in target/sbpfv3-solana-solana/release/ (the v0
-        // builds used sbpf-solana-solana) .fingerprint/private-channel-escrow-program-<hash>/
-        // lib-private_channel_escrow_program.json. The target dir is two parents up from test_utils/programs/.
+        // Cargo's sbpf fingerprint lives in target/<arch>-solana-solana/release/.fingerprint/
+        // private-channel-escrow-program-<hash>/lib-private_channel_escrow_program.json.
+        // The workspace target dir is two parents up from test_utils/programs/.
         let workspace_root = match program_path
             .parent()
             .and_then(|p| p.parent())
@@ -155,18 +155,18 @@ fn verify_escrow_program_features_match_indexer(program_path: &Path) {
                 return;
             }
         };
-        let fingerprint_dir = ["sbpfv3-solana-solana", "sbpf-solana-solana"]
-            .iter()
-            .map(|t| {
-                workspace_root
-                    .join("target")
-                    .join(t)
-                    .join("release/.fingerprint")
-            })
-            .find(|d| d.exists())
-            .unwrap_or_else(|| {
-                workspace_root.join("target/sbpfv3-solana-solana/release/.fingerprint")
-            });
+        // Pick the folder from the loaded .so's ELF e_flags (byte 48): 3 is SBPF v3.
+        let arch_dir = match fs::read(program_path)
+            .ok()
+            .and_then(|elf| elf.get(48).copied())
+        {
+            Some(3) => "sbpfv3-solana-solana",
+            _ => "sbpf-solana-solana",
+        };
+        let fingerprint_dir = workspace_root
+            .join("target")
+            .join(arch_dir)
+            .join("release/.fingerprint");
         if !fingerprint_dir.exists() {
             tracing::warn!(
                 "Preflight: fingerprint dir {} missing. Skipping feature check.",
