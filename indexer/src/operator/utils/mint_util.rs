@@ -1,11 +1,12 @@
 use crate::error::{AccountError, OperatorError};
 use crate::operator::utils::instruction_util::RetryPolicy;
-use crate::operator::utils::rpc_util::is_min_context_slot_error;
+use crate::operator::utils::rpc_util::{below_min_context_slot, is_min_context_slot_error};
 use crate::operator::utils::storage_util::with_storage_backoff;
 use crate::operator::RpcClientWithRetry;
 use crate::storage::common::models::MintStatusAtSlot;
 use crate::storage::Storage;
 use private_channel_confidential::{AeBytes, Ciphertext, ReleaseFee};
+use solana_commitment_config::CommitmentConfig;
 use solana_sdk::account::Account;
 use solana_sdk::instruction::{AccountMeta, Instruction};
 use solana_sdk::pubkey::Pubkey;
@@ -766,35 +767,54 @@ impl MintCache {
         ))
     }
 
-    /// The mint's auditor and fee for a release proof. `None` when the mint has no
-    /// confidential extension, which no configured escrow account can have.
-    pub async fn confidential_mint_params(
+    /// Whether the mint decodes as confidential, read no older than `min_slot`. The epoch
+    /// only picks the fee, which the sender reads for itself.
+    pub async fn is_confidential_mint(
         &self,
         mint: &Pubkey,
         min_slot: u64,
-    ) -> Result<Option<ConfidentialMintParams>, OperatorError> {
+    ) -> Result<bool, OperatorError> {
         let rpc = self.rpc_client.as_ref().ok_or_else(|| {
-            OperatorError::RpcError("confidential_mint_params requires an RPC client".to_string())
+            OperatorError::RpcError("is_confidential_mint requires an RPC client".to_string())
         })?;
-        read_confidential_mint_params(rpc, mint, min_slot).await
+        let account = read_target_mint_account(rpc, mint, Some(min_slot)).await?;
+        Ok(decode_confidential_mint(&account.data, 0).is_some())
     }
 }
 
-/// The mint's auditor and the fee in force at the current epoch, read no older than `min_slot`.
+/// The mint's auditor and the fee in force at the current epoch. `None` when the mint has no
+/// confidential extension, which no configured escrow account can have.
+///
+/// Both are read at confirmed, where the proofs built from them are simulated: the mint no
+/// older than `min_slot`, the epoch no older than the mint.
 pub async fn read_confidential_mint_params(
     rpc: &RpcClientWithRetry,
     mint: &Pubkey,
     min_slot: u64,
 ) -> Result<Option<ConfidentialMintParams>, OperatorError> {
-    let account = read_target_mint_account(rpc, mint, Some(min_slot)).await?;
-    let epoch = rpc
+    let commitment = CommitmentConfig::confirmed();
+    let response = rpc
+        .get_account_with_context_min_slot(mint, commitment, Some(min_slot))
+        .await
+        .map_err(|e| OperatorError::RpcError(format!("get_account({mint}): {e}")))?;
+    let mint_slot = response.context.slot;
+    let account = response
+        .value
+        .ok_or(AccountError::TargetMintMissing { pubkey: *mint })?;
+    let epoch_info = rpc
         .with_retry("get_epoch_info", RetryPolicy::Idempotent, || async {
-            rpc.rpc_client.get_epoch_info().await
+            let epoch_info = rpc
+                .rpc_client
+                .get_epoch_info_with_commitment(commitment)
+                .await?;
+            if epoch_info.absolute_slot < mint_slot {
+                return Err(below_min_context_slot(epoch_info.absolute_slot, mint_slot));
+            }
+            Ok(epoch_info)
         })
         .await
-        .map_err(|e| OperatorError::RpcError(format!("get_epoch_info: {e}")))?
-        .epoch;
-    Ok(decode_confidential_mint(&account.data, epoch))
+        .map_err(|e| OperatorError::RpcError(format!("get_epoch_info: {e}")))?;
+    Ok(decode_confidential_mint(&account.data, epoch_info.epoch))
 }
 
 /// Raw Token-2022 accounts with the confidential extensions, shared by the operator tests.
@@ -1558,6 +1578,103 @@ mod tests {
         let params = read_confidential_mint_params(&rpc, &Pubkey::new_unique(), 10).await;
         assert!(params.is_ok(), "{params:?}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The epoch picks the fee in force, so an epoch from a node behind the mint read is
+    /// refused and read again.
+    #[tokio::test]
+    async fn an_epoch_older_than_the_mint_is_read_again() {
+        use confidential_fixtures::{confidential_mint, rpc_account};
+        let mint_slot = 20;
+        let account = rpc_account(
+            &spl_token_2022::ID,
+            &confidential_mint(None, None),
+            mint_slot,
+        );
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(
+                serde_json::json!({"method": "getAccountInfo"}),
+            ))
+            .with_body(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": account}).to_string(),
+            )
+            .create_async()
+            .await;
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = calls.clone();
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(
+                serde_json::json!({"method": "getEpochInfo"}),
+            ))
+            .with_body_from_request(move |_| {
+                // One slot behind the mint on the first read, level with it on the second.
+                let earlier_calls = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "absoluteSlot": mint_slot - 1 + earlier_calls, "blockHeight": 20, "epoch": 3,
+                    "slotIndex": 20, "slotsInEpoch": 432000, "transactionCount": 0}})
+                .to_string()
+                .into_bytes()
+            })
+            .create_async()
+            .await;
+        let rpc = RpcClientWithRetry::with_retry_config(
+            server.url(),
+            RetryConfig {
+                max_attempts: 3,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(2),
+            },
+            CommitmentConfig::confirmed(),
+        );
+
+        let params = read_confidential_mint_params(&rpc, &Pubkey::new_unique(), 10).await;
+
+        assert!(params.is_ok(), "{params:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The proofs are simulated at confirmed, so the mint and the epoch they are built from
+    /// are read there too, whatever commitment the client uses.
+    #[tokio::test]
+    async fn the_mint_and_the_epoch_are_read_at_confirmed() {
+        use confidential_fixtures::{confidential_mint, rpc_account};
+        let account = rpc_account(&spl_token_2022::ID, &confidential_mint(None, None), 20);
+        let commitments = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = commitments.clone();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/")
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let (config, result) = if body["method"] == "getEpochInfo" {
+                    let epoch_info = serde_json::json!({
+                        "absoluteSlot": 20, "blockHeight": 20, "epoch": 3,
+                        "slotIndex": 20, "slotsInEpoch": 432000, "transactionCount": 0});
+                    (&body["params"][0], epoch_info)
+                } else {
+                    (&body["params"][1], account.clone())
+                };
+                seen.lock().unwrap().push(config["commitment"].clone());
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result})
+                    .to_string()
+                    .into_bytes()
+            })
+            .create_async()
+            .await;
+        let rpc = RpcClientWithRetry::with_retry_config(
+            server.url(),
+            RetryConfig::default(),
+            CommitmentConfig::finalized(),
+        );
+
+        let params = read_confidential_mint_params(&rpc, &Pubkey::new_unique(), 10).await;
+
+        assert!(params.is_ok(), "{params:?}");
+        assert_eq!(*commitments.lock().unwrap(), ["confirmed", "confirmed"]);
     }
 
     fn fast_cache(url: String) -> MintCache {

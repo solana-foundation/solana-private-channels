@@ -1373,11 +1373,10 @@ async fn confidential_preflights(
         )));
     }
 
-    if processor_state
+    if !processor_state
         .mint_cache
-        .confidential_mint_params(&mint, gate_slot)
+        .is_confidential_mint(&mint, gate_slot)
         .await?
-        .is_none()
     {
         return not_configured("the mint does not decode as confidential");
     }
@@ -7140,16 +7139,6 @@ mod tests {
                 .create()
         }
 
-        fn mock_epoch(server: &mut mockito::ServerGuard) -> mockito::Mock {
-            server
-                .mock("POST", "/")
-                .match_body(mockito::Matcher::Regex(r#""method"\s*:\s*"getEpochInfo""#.into()))
-                .with_body(
-                    r#"{"jsonrpc":"2.0","id":1,"result":{"absoluteSlot":500,"blockHeight":400,"epoch":3,"slotIndex":1,"slotsInEpoch":432000,"transactionCount":null}}"#,
-                )
-                .create()
-        }
-
         /// Escrow and destination specs for a healthy confidential release of `withdrawal_for`.
         fn healthy() -> (AccountSpec, AccountSpec) {
             let keys = cts::keys();
@@ -7245,7 +7234,7 @@ mod tests {
                     &mint,
                     &spl_token_2022::id(),
                 );
-                let mut mocks = vec![mock_epoch(&mut server)];
+                let mut mocks = Vec::new();
                 for (address, data) in
                     [(escrow_ata, self.escrow), (recipient_ata, self.destination)]
                 {
