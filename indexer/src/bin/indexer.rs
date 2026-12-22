@@ -537,7 +537,8 @@ fn reconcile_exit_code(result: &Result<(), IndexerError>) -> i32 {
         Err(IndexerError::Reconciliation(
             ReconciliationError::MismatchExceedsThreshold { .. }
             | ReconciliationError::SupplyExceedsCustody { .. }
-            | ReconciliationError::WithdrawalsExceedDeposits { .. },
+            | ReconciliationError::WithdrawalsExceedDeposits { .. }
+            | ReconciliationError::DbBalanceOverflow { .. },
         )) => RECONCILE_MISMATCH,
         Err(IndexerError::Reconciliation(ReconciliationError::LedgerCoverageIncomplete {
             ..
@@ -1279,6 +1280,15 @@ mod tests {
                     overdrawn: "mint (net -50)".to_string(),
                     unchecked: "none".to_string(),
                     short: "none".to_string(),
+                }
+                .into()),
+                1,
+            ),
+            // No custody can cover a total above u64::MAX, so it is a proven shortfall.
+            (
+                Err(ReconciliationError::DbBalanceOverflow {
+                    mint: "mint".to_string(),
+                    net: "18446744073709551616".to_string(),
                 }
                 .into()),
                 1,

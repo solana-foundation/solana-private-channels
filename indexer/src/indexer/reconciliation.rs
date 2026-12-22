@@ -289,7 +289,8 @@ pub async fn capture_custody_snapshot(
 /// Compare a captured custody snapshot against the ledger as of the snapshot's slot.
 /// Configured mints that cannot be judged are held, never compared as public-only custody.
 /// A poisoned mint refuses the boot; a lagging one may need the live indexer to clear, so
-/// it only warns here and keeps the operator's fence closed at runtime.
+/// it only warns here, unless its ledger total is negative, and keeps the operator's fence
+/// closed at runtime.
 /// Both startup paths end here, so an overdrawn ledger sets the halt whichever one ran.
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_against_snapshot(
@@ -379,23 +380,23 @@ async fn reconcile_snapshot(
     // against custody that never reflected them.
     let check = judge_confidential_custody(storage, confidential_keys, snapshot).await?;
     let held = check.held.clone();
-    let ledger = without_held(
-        storage
-            .get_mint_balances_for_reconciliation(snapshot.slot)
-            .await
-            .map_err(ReconciliationError::Storage)?,
-        &held,
-    );
+    let ledger = storage
+        .get_mint_balances_for_reconciliation(snapshot.slot)
+        .await
+        .map_err(ReconciliationError::Storage)?;
 
     // Same mint universe as the ledger comparison, so a mint is never dropped from the supply
-    // invariant just because it holds nothing on chain.
+    // invariant just because it holds nothing on chain. Held mints are left out: their custody
+    // is unknown and would read as 0.
+    let held_mints: HashSet<String> = held.iter().map(|(mint, _)| mint.to_string()).collect();
     let mints: BTreeSet<String> = ledger
         .iter()
         .map(|row| row.mint_address.clone())
+        .filter(|mint| !held_mints.contains(mint))
         .chain(check.balances.keys().map(Pubkey::to_string))
         .collect();
 
-    if mints.is_empty() {
+    if mints.is_empty() && held.is_empty() {
         // Reached only when both the escrow sweep and the DB are genuinely empty, i.e. a truly-first deploy.
         info!("Both on-chain escrow and DB are empty; reconciliation passed (empty state)");
         return Ok(held);
@@ -410,16 +411,18 @@ async fn reconcile_snapshot(
     // means the same thing however far behind the ledger is. Reporting the ledger
     // mismatch ahead of it would hide the graver finding whenever both are true, and
     // would send startup back for another catch-up that cannot change this answer.
-    check_channel_supply_invariant(
-        channel_rpc_url,
-        rpc_url,
-        instance_pda,
-        config,
-        &mints,
-        snapshot.slot,
-        &check,
-    )
-    .await?;
+    if !mints.is_empty() {
+        check_channel_supply_invariant(
+            channel_rpc_url,
+            rpc_url,
+            instance_pda,
+            config,
+            &mints,
+            snapshot.slot,
+            &check,
+        )
+        .await?;
+    }
 
     // A ledger checkpointed below the snapshot is missing releases that already left custody,
     // and reading those as a shortfall would fail an otherwise healthy boot. Re-read it with
@@ -441,17 +444,23 @@ async fn reconcile_snapshot(
                 "Ledger is behind the custody snapshot; counting completed withdrawals as released \
                  for this comparison"
             );
-            let unpinned = storage
+            storage
                 .get_mint_balances_for_unpinned_reconciliation(snapshot.slot)
                 .await
-                .map_err(ReconciliationError::Storage)?;
-            without_held(unpinned, &held)
+                .map_err(ReconciliationError::Storage)?
         }
         None => ledger,
     };
 
-    let set = build_reconciliation_set(&ledger, &check.balances)?;
+    let set = build_reconciliation_set(&judgeable_rows(ledger, &held), &check.balances);
     refuse_overdrawn_ledger(config, &set, &held)?;
+    if let Some((mint, net)) = set.over_limit.first() {
+        return Err(ReconciliationError::DbBalanceOverflow {
+            mint: mint.clone(),
+            net: net.to_string(),
+        }
+        .into());
+    }
     classify_and_report(config, &set.judged)?;
 
     Ok(held)
@@ -509,14 +518,23 @@ async fn judge_confidential_custody<'a>(
     })
 }
 
-/// Ledger rows without the held mints, so neither side of the comparison sees them.
-fn without_held(
+/// Ledger rows without the held mints, whose custody cannot be compared. A lagging mint with a
+/// negative total stays in, since the ledger alone proves it. A poisoned one does not: its
+/// undecrypted deposits are stored as 0, so its total proves nothing.
+fn judgeable_rows(
     rows: Vec<MintDbBalance>,
     held: &[(Pubkey, ConfidentialHold)],
 ) -> Vec<MintDbBalance> {
-    let held: HashSet<String> = held.iter().map(|(mint, _)| mint.to_string()).collect();
+    let held: HashMap<String, ConfidentialHold> = held
+        .iter()
+        .map(|(mint, hold)| (mint.to_string(), *hold))
+        .collect();
     rows.into_iter()
-        .filter(|row| !held.contains(&row.mint_address))
+        .filter(|row| {
+            held.get(&row.mint_address).is_none_or(|hold| {
+                hold.is_transient() && row.total_withdrawals > row.total_deposits
+            })
+        })
         .collect()
 }
 
@@ -911,19 +929,22 @@ struct ReconciliationSet {
     judged: Vec<MintReconciliation>,
     /// Mints withdrawn past their deposits, with the negative net.
     overdrawn: Vec<(String, BigDecimal)>,
+    /// Mints with a net above u64::MAX. An escrow balance is a u64, so the DB is corrupt and no
+    /// custody can cover it.
+    over_limit: Vec<(String, BigDecimal)>,
 }
 
 /// Build the per-mint reconciliation set. A mint present on only one side compares against 0
-/// on the other. A net above u64::MAX is impossible for a real escrow (the ATA balance is a
-/// u64), so it is DB corruption and an error.
+/// on the other.
 fn build_reconciliation_set(
     db_balances: &[MintDbBalance],
     on_chain_balances: &HashMap<Pubkey, u64>,
-) -> Result<ReconciliationSet, ReconciliationError> {
+) -> ReconciliationSet {
     // Keyed by mint string so the DB side (String addresses) and on-chain side
     // (Pubkey) merge into one universe; BTreeMap keeps the order deterministic.
     let mut by_mint: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut overdrawn = BTreeMap::new();
+    let mut over_limit = BTreeMap::new();
 
     for balance in db_balances {
         let mint = balance.mint_address.clone();
@@ -934,22 +955,19 @@ fn build_reconciliation_set(
                 overdrawn.insert(mint, net);
             }
             NetBalance::Overflow(_) => {
-                return Err(ReconciliationError::DbBalanceOverflow {
-                    mint,
-                    net: net.to_string(),
-                })
+                over_limit.insert(mint, net);
             }
         }
     }
 
     for (mint, on_chain) in on_chain_balances {
         let mint = mint.to_string();
-        if !overdrawn.contains_key(&mint) {
+        if !overdrawn.contains_key(&mint) && !over_limit.contains_key(&mint) {
             by_mint.entry(mint).or_default().1 = *on_chain;
         }
     }
 
-    Ok(ReconciliationSet {
+    ReconciliationSet {
         judged: by_mint
             .into_iter()
             .map(|(mint, (db_expected, on_chain_actual))| {
@@ -957,7 +975,8 @@ fn build_reconciliation_set(
             })
             .collect(),
         overdrawn: overdrawn.into_iter().collect(),
-    })
+        over_limit: over_limit.into_iter().collect(),
+    }
 }
 
 /// Refuse a ledger with a mint withdrawn past its deposits. This ends the run before the
@@ -994,6 +1013,11 @@ fn refuse_overdrawn_ledger(
                 .iter()
                 .filter(|r| r.shortfall() > startup_tolerance_raw(config, r.on_chain_actual))
                 .map(|r| format!("{} (short by {})", r.mint, r.shortfall()))
+                .chain(
+                    set.over_limit
+                        .iter()
+                        .map(|(mint, net)| format!("{mint} (net {net}, above the u64 limit)")),
+                )
                 .collect(),
         ),
     };
@@ -1373,9 +1397,10 @@ mod tests {
 
     #[test]
     fn union_empty_both_sides_is_empty() {
-        let set = build_reconciliation_set(&[], &HashMap::new()).unwrap();
+        let set = build_reconciliation_set(&[], &HashMap::new());
         assert!(set.judged.is_empty());
         assert!(set.overdrawn.is_empty());
+        assert!(set.over_limit.is_empty());
     }
 
     /// A mint withdrawn past its deposits has no usable ledger total, so it is set aside
@@ -1386,8 +1411,7 @@ mod tests {
         let set = build_reconciliation_set(
             &[db_balance(&mint.to_string(), 100, 150)],
             &HashMap::from([(mint, 1234u64)]),
-        )
-        .unwrap();
+        );
         assert!(set.judged.is_empty());
         assert_eq!(
             set.overdrawn,
@@ -1397,17 +1421,14 @@ mod tests {
 
     #[test]
     fn union_keeps_a_ledger_total_at_the_top_of_the_u64_range() {
-        let set = build_reconciliation_set(&[db_balance("MintAAAA", u64::MAX, 0)], &HashMap::new())
-            .unwrap();
+        let set = build_reconciliation_set(&[db_balance("MintAAAA", u64::MAX, 0)], &HashMap::new());
         assert_eq!(set.judged[0].db_expected, u64::MAX);
     }
 
     #[test]
     fn union_db_only_mint_compares_against_zero_on_chain() {
         let results =
-            build_reconciliation_set(&[db_balance("MintAAAA", 1000, 200)], &HashMap::new())
-                .unwrap()
-                .judged;
+            build_reconciliation_set(&[db_balance("MintAAAA", 1000, 200)], &HashMap::new()).judged;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].mint, "MintAAAA");
         assert_eq!(results[0].db_expected, 800);
@@ -1420,7 +1441,7 @@ mod tests {
     fn union_on_chain_only_mint_compares_against_zero_db() {
         let mint = Pubkey::new_unique();
         let on_chain = HashMap::from([(mint, 1234u64)]);
-        let results = build_reconciliation_set(&[], &on_chain).unwrap().judged;
+        let results = build_reconciliation_set(&[], &on_chain).judged;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].mint, mint.to_string());
         assert_eq!(results[0].db_expected, 0);
@@ -1434,9 +1455,7 @@ mod tests {
         let mint = Pubkey::new_unique();
         let on_chain = HashMap::from([(mint, 1000u64)]);
         let results =
-            build_reconciliation_set(&[db_balance(&mint.to_string(), 1000, 0)], &on_chain)
-                .unwrap()
-                .judged;
+            build_reconciliation_set(&[db_balance(&mint.to_string(), 1000, 0)], &on_chain).judged;
         assert_eq!(results.len(), 1, "same mint must merge to one entry");
         assert_eq!(results[0].shortfall(), 0);
         assert_eq!(results[0].surplus(), 0);
@@ -1448,23 +1467,21 @@ mod tests {
         let chain_mint = Pubkey::new_unique();
         let on_chain = HashMap::from([(chain_mint, 700u64)]);
         let results =
-            build_reconciliation_set(&[db_balance(&db_mint.to_string(), 500, 0)], &on_chain)
-                .unwrap()
-                .judged;
+            build_reconciliation_set(&[db_balance(&db_mint.to_string(), 500, 0)], &on_chain).judged;
         assert_eq!(results.len(), 2, "union must contain both mints");
     }
 
+    /// A net above u64::MAX is corrupt accounting, so it is set aside with its real value,
+    /// never judged on a capped one that could compare as balanced.
     #[test]
-    fn union_db_overflow_is_a_hard_error() {
-        // A DB net above u64::MAX is corrupt accounting; building the set must fail
-        // closed rather than emit a sentinel that could compare as balanced.
-        let mut bal = db_balance("MintAAAA", 0, 0);
-        bal.total_deposits =
-            bigdecimal::BigDecimal::from(u64::MAX) + bigdecimal::BigDecimal::from(1);
-        assert!(matches!(
-            build_reconciliation_set(&[bal], &HashMap::new()),
-            Err(ReconciliationError::DbBalanceOverflow { .. })
-        ));
+    fn union_sets_aside_a_mint_above_the_u64_limit() {
+        let mint = Pubkey::new_unique();
+        let net = BigDecimal::from(u64::MAX) + BigDecimal::from(1);
+        let mut balance = db_balance(&mint.to_string(), 0, 0);
+        balance.total_deposits = net.clone();
+        let set = build_reconciliation_set(&[balance], &HashMap::from([(mint, u64::MAX)]));
+        assert!(set.judged.is_empty());
+        assert_eq!(set.over_limit, vec![(mint.to_string(), net)]);
     }
 
     // =========================================================================
@@ -3681,6 +3698,176 @@ mod tests {
                 ),
                 "{reason}: {manual:?}"
             );
+        }
+    }
+
+    /// A manual run or a startup against one mocked server.
+    async fn confidential_run(
+        manual: bool,
+        storage: &Arc<Storage>,
+        url: &str,
+        seed: &Pubkey,
+    ) -> Result<(), IndexerError> {
+        let keys = private_channel_confidential::test_support::keys();
+        let config = ReconciliationConfig::default();
+        if manual {
+            run_manual_reconciliation(&config, storage, url, Some(url), seed, Some(&keys)).await
+        } else {
+            let escrow = ProgramType::Escrow;
+            run_startup_reconciliation(&config, escrow, storage, url, Some(url), seed, Some(&keys))
+                .await
+        }
+    }
+
+    /// A negative total takes only the ledger to see, so a hold must not hide it, even when the
+    /// held mint is the only one. The mint is also unchecked, since its custody is unknown.
+    #[tokio::test]
+    async fn a_lagging_held_mint_with_a_negative_total_is_refused() {
+        use crate::operator::confidential_custody::tests::stale_aes_unreadable_gap;
+        let keys = private_channel_confidential::test_support::keys();
+        let balances = stale_aes_unreadable_gap(&keys);
+        let (seed, held_mint) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let healthy_mint = (Pubkey::new_unique().to_string(), 900);
+        for others in [vec![], vec![healthy_mint]] {
+            let mut server = mockito::Server::new_async().await;
+            mock_confidential_sweep(&mut server, &seed, &held_mint, 900, &balances, &others).await;
+            mock_channel_supply(&mut server, 0).await;
+            for manual in [false, true] {
+                let mock = MockStorage::new();
+                let mut ledger = vec![make_mint_balance(&held_mint.to_string(), 100, 150)];
+                ledger.extend(
+                    others
+                        .iter()
+                        .map(|(mint, amount)| make_mint_balance(mint, *amount, 0)),
+                );
+                mock.set_mint_balances(ledger);
+                mock.set_checkpoint(&program_key(ProgramType::Escrow), 100);
+                let storage = Arc::new(Storage::Mock(mock));
+
+                let result = confidential_run(manual, &storage, &server.url(), &seed).await;
+                let (overdrawn, unchecked, short) = overdrawn_refusal(result);
+                assert_eq!(overdrawn, format!("{held_mint} (net -50)"));
+                assert_eq!(unchecked, format!("{held_mint} (stale_aes)"));
+                assert_eq!(short, "none");
+                let halt = storage.is_reconciliation_halted().await.unwrap();
+                assert_eq!(halt.is_none(), manual, "manual {manual}: {halt:?}");
+            }
+        }
+    }
+
+    /// Behind the snapshot, only the second ledger read counts completed withdrawals, so a lone
+    /// held mint can turn negative there after a first read that looked fine.
+    #[tokio::test]
+    async fn a_held_mint_negative_only_on_the_second_ledger_read_is_refused() {
+        use crate::operator::confidential_custody::tests::stale_aes_unreadable_gap;
+        let keys = private_channel_confidential::test_support::keys();
+        let balances = stale_aes_unreadable_gap(&keys);
+        let (seed, held_mint) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut server = mockito::Server::new_async().await;
+        mock_confidential_sweep(&mut server, &seed, &held_mint, 900, &balances, &[]).await;
+        let mock = MockStorage::new();
+        mock.set_mint_balances(vec![make_mint_balance(&held_mint.to_string(), 100, 0)]);
+        mock.set_unpinned_mint_balances(vec![make_mint_balance(&held_mint.to_string(), 100, 150)]);
+        // mock_confidential_sweep answers at slot 100.
+        mock.set_checkpoint(&program_key(ProgramType::Escrow), 99);
+        let storage = Arc::new(Storage::Mock(mock));
+
+        let result = confidential_run(false, &storage, &server.url(), &seed).await;
+        let (overdrawn, _, _) = overdrawn_refusal(result);
+        assert_eq!(overdrawn, format!("{held_mint} (net -50)"));
+    }
+
+    /// Of the held rows, only a lagging mint's negative total can be judged.
+    #[test]
+    fn only_a_lagging_held_mints_negative_total_is_judgeable() {
+        let mint = Pubkey::new_unique();
+        for (hold, withdrawn, kept) in [
+            (ConfidentialHold::StaleAes, 150, true),
+            (ConfidentialHold::PendingTooLarge, 150, true),
+            (ConfidentialHold::Poisoned, 150, false),
+            (ConfidentialHold::StaleAes, 100, false),
+            (ConfidentialHold::PendingTooLarge, 50, false),
+        ] {
+            let row = make_mint_balance(&mint.to_string(), 100, withdrawn);
+            let rows = judgeable_rows(vec![row], &[(mint, hold)]);
+            assert_eq!(rows.len() == 1, kept, "{hold:?} withdrawn {withdrawn}");
+        }
+    }
+
+    /// An undecrypted deposit is stored as 0, so a poisoned mint can look overdrawn with no row
+    /// missing. It keeps its own refusal, which names the right repair, and sets no halt.
+    #[tokio::test]
+    async fn a_poisoned_mint_is_not_judged_overdrawn() {
+        use crate::operator::confidential_custody::tests::healthy;
+        let keys = private_channel_confidential::test_support::keys();
+        let (seed, mint) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut server = mockito::Server::new_async().await;
+        mock_confidential_sweep(&mut server, &seed, &mint, 900, &healthy(&keys), &[]).await;
+        for manual in [false, true] {
+            let mock = confidential_storage(&mint, 0, true);
+            mock.set_mint_balances(vec![make_mint_balance(&mint.to_string(), 100, 150)]);
+            let storage = Arc::new(Storage::Mock(mock));
+
+            let result = confidential_run(manual, &storage, &server.url(), &seed).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(IndexerError::Reconciliation(
+                        ReconciliationError::ConfidentialCustodyHeld { mints }
+                    )) if mints.contains("poisoned")
+                ),
+                "manual {manual}: {result:?}"
+            );
+            assert!(storage.is_reconciliation_halted().await.unwrap().is_none());
+        }
+    }
+
+    /// No custody can cover a total above u64::MAX, so it always refuses. It must not hide a
+    /// negative total on another mint, which is reported first and sets the halt at startup.
+    #[tokio::test]
+    async fn a_total_above_the_u64_limit_does_not_hide_a_negative_one() {
+        let (seed, over_limit_mint, overdrawn_mint) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let over_limit_net = BigDecimal::from(u64::MAX) + BigDecimal::from(1);
+        let mut over_limit = make_mint_balance(&over_limit_mint.to_string(), 0, 0);
+        over_limit.total_deposits = over_limit_net.clone();
+        let overdrawn = make_mint_balance(&overdrawn_mint.to_string(), 100, 150);
+        let mut server = mockito::Server::new_async().await;
+        mock_escrow_sweep(&mut server, &seed, &[(over_limit_mint.to_string(), 900)]).await;
+        mock_channel_supply(&mut server, 0).await;
+
+        for manual in [false, true] {
+            let mock = MockStorage::new();
+            mock.set_checkpoint(&program_key(ProgramType::Escrow), 100);
+            let storage = Arc::new(Storage::Mock(mock.clone()));
+
+            mock.set_mint_balances(vec![over_limit.clone()]);
+            let alone = confidential_run(manual, &storage, &server.url(), &seed).await;
+            assert!(
+                matches!(
+                    &alone,
+                    Err(IndexerError::Reconciliation(
+                        ReconciliationError::DbBalanceOverflow { mint, net }
+                    )) if *mint == over_limit_mint.to_string() && *net == over_limit_net.to_string()
+                ),
+                "manual {manual}: {alone:?}"
+            );
+            assert!(storage.is_reconciliation_halted().await.unwrap().is_none());
+
+            mock.set_mint_balances(vec![over_limit.clone(), overdrawn.clone()]);
+            let both = confidential_run(manual, &storage, &server.url(), &seed).await;
+            let (negative, unchecked, short) = overdrawn_refusal(both);
+            assert_eq!(negative, format!("{overdrawn_mint} (net -50)"));
+            assert_eq!(unchecked, "none");
+            assert_eq!(
+                short,
+                format!("{over_limit_mint} (net {over_limit_net}, above the u64 limit)")
+            );
+            let halt = storage.is_reconciliation_halted().await.unwrap();
+            assert_eq!(halt.is_none(), manual, "manual {manual}: {halt:?}");
         }
     }
 

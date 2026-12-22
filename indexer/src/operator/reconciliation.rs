@@ -12,7 +12,9 @@ use crate::metrics::{
     OPERATOR_RECONCILIATION_LIABILITY_DARK_TICKS, OPERATOR_RECONCILIATION_LIABILITY_SHORTFALL,
     OPERATOR_RECONCILIATION_LIABILITY_UNKNOWN,
 };
-use crate::operator::confidential_custody::{publish_hold_age, resolve_custody, ResolvedCustody};
+use crate::operator::confidential_custody::{
+    publish_hold_age, resolve_custody, ConfidentialHold, ResolvedCustody,
+};
 use crate::operator::escrow_sweep::{
     allowed_mint_token_programs, channel_anchor, fetch_escrow_custody, fetch_fresh_channel_supply,
     EscrowCustody, SUPPLY_REREAD_BUDGET,
@@ -101,6 +103,9 @@ struct BreachCounters {
     insolvency_halted: bool,
     /// Reason of a confirmed insolvency whose flag has not landed; retried between ticks.
     unwritten_halt: Option<String>,
+    /// The mints the last check with a caught-up ledger found with more withdrawn than
+    /// deposited, worded as a halt reason.
+    overdrawn_ledger: Option<String>,
     /// When each configured mint's current alert-only hold began, and its reason, for the age alert.
     held_since: HashMap<Pubkey, (&'static str, tokio::time::Instant)>,
 }
@@ -392,6 +397,9 @@ enum TickInputs {
     Complete { ledger_covered: bool },
     /// Something required could not be read; carries the reason.
     Missing(String),
+    /// The ledger lags, and the last check that could judge it found a negative total. That
+    /// finding stands until a caught-up check clears it; carries the reason.
+    Unjudged(String),
 }
 
 /// Performs a single reconciliation check, then counts a tick that could not read
@@ -448,21 +456,26 @@ async fn perform_reconciliation_check(
     }
     let missing = match &result {
         Ok(TickInputs::Complete { .. }) => None,
-        Ok(TickInputs::Missing(reason)) => Some(reason.clone()),
+        Ok(TickInputs::Missing(reason) | TickInputs::Unjudged(reason)) => Some(reason.clone()),
         Err(e) => Some(e.to_string()),
     };
-    track_input_state(
-        storage,
-        config,
-        health,
-        webhook_client,
-        missing,
-        input_dark_ticks,
-        halted,
-        breach_counters,
-        fence,
-    )
-    .await;
+    // An unjudged tick is neither a strike nor a reset, but it still lands a halt that is due.
+    let streak_held =
+        matches!(result, Ok(TickInputs::Unjudged(_))) && *input_dark_ticks < INPUT_DARK_HALT_TICKS;
+    if !streak_held {
+        track_input_state(
+            storage,
+            config,
+            health,
+            webhook_client,
+            missing,
+            input_dark_ticks,
+            halted,
+            breach_counters,
+            fence,
+        )
+        .await;
+    }
     // An incident whose flag never landed ends once nothing would trip it, so the next one pages.
     if !*halted && *input_dark_ticks < INPUT_DARK_HALT_TICKS && !breach_counters.any_confirmed() {
         breach_counters.clear_announced();
@@ -659,22 +672,6 @@ async fn check_invariants(
         .filter(|mint| !mints.contains(mint) && !universe.unresolved.contains(mint))
         .collect();
     added.sort();
-    // Withdrawals above deposits mean deposits are missing, so the drain check cannot run for
-    // that mint. A ledger still catching up is not judged.
-    let mut overdrawn: Vec<String> = liabilities
-        .iter()
-        .filter_map(|(mint, owed)| match owed {
-            NetBalance::Negative(net) => Some(format!("{mint} (net {net})")),
-            _ => None,
-        })
-        .collect();
-    overdrawn.sort();
-    let overdrawn_missing = (covered && !overdrawn.is_empty()).then(|| {
-        format!(
-            "ledger withdrawals exceed deposits for {}, so deposits are missing from it",
-            overdrawn.join(", ")
-        )
-    });
     // Configured mints count public + pending + verified available from the same account read.
     let resolved = resolve_custody(
         storage,
@@ -685,6 +682,33 @@ async fn check_invariants(
     .await
     .map_err(OperatorError::Storage)?;
     report_confidential_holds(&resolved, breach_counters);
+    // Withdrawals above deposits mean deposits are missing, so the drain check cannot run for
+    // that mint. A ledger still catching up is not judged, whichever way its rows look, so the
+    // last caught-up finding stands. A poisoned mint is left to its own reason below: its
+    // undecrypted deposits are stored as 0, so its total proves nothing.
+    let poisoned: HashSet<Pubkey> = resolved
+        .held
+        .iter()
+        .filter(|(_, hold)| *hold == ConfidentialHold::Poisoned)
+        .map(|(mint, _)| *mint)
+        .collect();
+    let mut overdrawn: Vec<String> = liabilities
+        .iter()
+        .filter(|(mint, _)| !poisoned.contains(mint))
+        .filter_map(|(mint, owed)| match owed {
+            NetBalance::Negative(net) => Some(format!("{mint} (net {net})")),
+            _ => None,
+        })
+        .collect();
+    overdrawn.sort();
+    if covered {
+        breach_counters.overdrawn_ledger = (!overdrawn.is_empty()).then(|| {
+            format!(
+                "ledger withdrawals exceed deposits for {}, so deposits are missing from it",
+                overdrawn.join(", ")
+            )
+        });
+    }
     // An unresolved or just added mint's custody was never read, and a held or mismatched
     // confidential mint's is not known (a foreign-key mint's is its public balance), so both
     // arms skip them rather than count 0. The counters are rebuilt from the set each tick, so
@@ -771,20 +795,24 @@ async fn check_invariants(
     }
 
     // Missing rows need a repair, unlike a failed read, so they are the reason named first.
-    Ok(
-        match overdrawn_missing
-            .or(supply_missing)
-            .or(ledger_missing)
-            .or(unresolved_missing)
-            .or(added_missing)
-            .or(confidential_missing)
-        {
-            Some(reason) => TickInputs::Missing(reason),
-            None => TickInputs::Complete {
-                ledger_covered: covered,
-            },
+    let overdrawn_ledger = breach_counters.overdrawn_ledger.clone();
+    let missing = overdrawn_ledger
+        .clone()
+        .filter(|_| covered)
+        .or(supply_missing)
+        .or(ledger_missing)
+        .or(unresolved_missing)
+        .or(added_missing)
+        .or(confidential_missing);
+    Ok(match (missing, overdrawn_ledger) {
+        (Some(reason), _) => TickInputs::Missing(reason),
+        (None, Some(finding)) => {
+            TickInputs::Unjudged(format!("{finding}; the ledger has fallen behind since"))
+        }
+        (None, None) => TickInputs::Complete {
+            ledger_covered: covered,
         },
-    )
+    })
 }
 
 /// Log each configured mint left out this tick and export how long it has been held.
@@ -1159,6 +1187,7 @@ async fn evaluate_and_maybe_halt(
         announced_mints: std::mem::take(&mut breach_counters.announced_mints),
         insolvency_halted: breach_counters.insolvency_halted,
         unwritten_halt: breach_counters.unwritten_halt.take(),
+        overdrawn_ledger: breach_counters.overdrawn_ledger.take(),
         held_since: std::mem::take(&mut breach_counters.held_since),
         ..Default::default()
     };
@@ -2050,6 +2079,111 @@ mod tests {
         assert_eq!(counters.liability, HashMap::from([(mint, 2)]), "held");
         assert_eq!(counters.supply, HashMap::from([(mint, 2)]), "still judged");
         assert_eq!(env.fence.state(), FenceState::Closed);
+    }
+
+    /// A lagging check cannot judge the ledger, so it neither adds to a negative total's streak
+    /// nor clears it, even when the rows indexed so far look positive.
+    #[tokio::test]
+    async fn a_lagging_check_keeps_an_overdrawn_ledgers_streak() {
+        let mint = Pubkey::new_unique();
+        let overdrawn = ledger_row(&mint.to_string(), 100, 200);
+        let looks_positive = ledger_row(&mint.to_string(), 300, 200);
+        let config = recon_config_zero_tolerance();
+        let (caught_up, lagging) = (1, 0);
+        for lagging_row in [overdrawn.clone(), looks_positive] {
+            let env = tick_env(mint, 100, 100).await;
+            let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+            for (checkpoint, row, streak) in [
+                (caught_up, &overdrawn, 1),
+                (lagging, &lagging_row, 1),
+                (caught_up, &overdrawn, 2),
+                (lagging, &lagging_row, 2),
+                (caught_up, &overdrawn, 3),
+            ] {
+                assert!(!halted);
+                seed_checkpoint(&env.mock, checkpoint);
+                env.mock.set_mint_balances(vec![row.clone()]);
+                one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+                assert_eq!(input_dark, streak);
+            }
+            assert!(halted);
+        }
+    }
+
+    /// A caught-up check with no negative total ends the streak, and lagging checks after it
+    /// clear other failures again.
+    #[tokio::test]
+    async fn a_caught_up_check_ends_an_overdrawn_ledgers_streak() {
+        let mint = Pubkey::new_unique();
+        let env = tick_env(mint, 100, 100).await;
+        let config = recon_config_zero_tolerance();
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        seed_checkpoint(&env.mock, 1);
+        for (deposited, streak) in [(100, 1), (300, 0)] {
+            env.mock
+                .set_mint_balances(vec![ledger_row(&mint.to_string(), deposited, 200)]);
+            one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+            assert_eq!(input_dark, streak);
+        }
+
+        let envelope_read = "get_in_flight_amounts_by_mint";
+        env.mock.set_should_fail(envelope_read, true);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 1);
+        env.mock.set_should_fail(envelope_read, false);
+        seed_checkpoint(&env.mock, 0);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 0, "no negative total is outstanding");
+    }
+
+    /// Lag alone holds the streak, but a read that fails on a lagging check is still a strike.
+    #[tokio::test]
+    async fn a_failed_read_on_a_lagging_check_still_counts() {
+        let mint = Pubkey::new_unique();
+        let mut env = tick_env(mint, 100, 100).await;
+        env.mock
+            .set_mint_balances(vec![ledger_row(&mint.to_string(), 100, 200)]);
+        let config = recon_config_zero_tolerance();
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        seed_checkpoint(&env.mock, 1);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 1);
+
+        // Unlike a failed envelope read, a failed supply read does not end the check early.
+        set_input_failing(&mut env, Input::ChannelSupply, true).await;
+        seed_checkpoint(&env.mock, 0);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 2);
+    }
+
+    /// A lagging check adds no strike, but a halt whose write failed must not wait for the
+    /// ledger to catch up, and it still names the mint to repair.
+    #[tokio::test]
+    async fn a_lagging_check_still_lands_a_due_halt() {
+        let mint = Pubkey::new_unique();
+        let env = tick_env(mint, 100, 100).await;
+        env.mock
+            .set_mint_balances(vec![ledger_row(&mint.to_string(), 100, 200)]);
+        let config = recon_config_zero_tolerance();
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        seed_checkpoint(&env.mock, 1);
+        env.mock.set_should_fail("set_outage_halt", true);
+        for _ in 0..INPUT_DARK_HALT_TICKS {
+            one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        }
+        assert!(!halted, "the write failed");
+
+        env.mock.set_should_fail("set_outage_halt", false);
+        seed_checkpoint(&env.mock, 0);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert!(halted);
+        let halt = env.storage.is_reconciliation_halted().await.unwrap();
+        let reason = halt.expect("halt set").reason;
+        let finding = format!("ledger withdrawals exceed deposits for {mint} (net -100)");
+        assert!(reason.contains(&finding), "{reason}");
     }
 
     /// A mint whose row lands between the custody read and the ledger read was never read on
@@ -5247,6 +5381,35 @@ mod tests {
             );
             assert_eq!(counters.held_since[&mint].0, label);
         }
+    }
+
+    /// An undecrypted deposit is stored as 0, so a poisoned mint can look overdrawn with no row
+    /// missing. The halt must name the hold, whose repair is not a resync.
+    #[tokio::test]
+    async fn a_poisoned_mints_halt_does_not_blame_missing_deposits() {
+        use crate::operator::confidential_custody::tests::healthy;
+        use crate::storage::common::models::{DbTransactionBuilder, TransactionType};
+        let keys = private_channel_confidential::test_support::keys();
+        let (env, mint) = confidential_env(900, &healthy(&keys), 0).await;
+        env.mock.pending_transactions.lock().unwrap().push(
+            DbTransactionBuilder::new("s".into(), 1, mint.to_string(), 0)
+                .initiator("user".into())
+                .recipient("user".into())
+                .transaction_type(TransactionType::Deposit)
+                .confidential(true)
+                .undecrypted(vec![1])
+                .build(),
+        );
+        env.mock
+            .set_mint_balances(vec![ledger_row(&mint.to_string(), 100, 200)]);
+
+        let mut counters = BreachCounters::default();
+        let ticks = run_confidential_ticks(&env, &mut counters, INPUT_DARK_HALT_TICKS).await;
+        assert_eq!(ticks, (INPUT_DARK_HALT_TICKS, true));
+        let halt = env.storage.is_reconciliation_halted().await.unwrap();
+        let reason = halt.expect("halt set").reason;
+        assert!(reason.contains(&format!("{mint}: poisoned")), "{reason}");
+        assert!(!reason.contains("exceed deposits"), "{reason}");
     }
 
     /// A mint under a foreign key is still compared on its public balance: exact supply

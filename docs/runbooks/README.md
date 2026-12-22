@@ -209,7 +209,7 @@ The runbooks call this out at every relevant site.
 ## Drills
 
 [`indexer/tests/runbook_drills.rs`](../../indexer/tests/runbook_drills.rs)
-contains twenty-two `#[ignore]`-flagged drills that verify these runbooks'
+contains twenty-three `#[ignore]`-flagged drills that verify these runbooks'
 commands actually do what the prose claims. Drills are **manually
 triggered, not in CI** - they exist so a human about to use a runbook
 (or about to publish an edit) can confirm the diagnostic and recovery

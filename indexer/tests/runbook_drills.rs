@@ -293,6 +293,10 @@ fn drill_1_error_message_contracts_present_in_source() {
             "remint attempt cap reached",
             "indexer/src/operator/sender/remint.rs",
         ),
+        (
+            "no release is on record for nonce",
+            "indexer/src/operator/sender/remint.rs",
+        ),
         // Pre-broadcast requeue cap (Path I). The marker text lives in
         // recovery.rs; both escalation sites must keep using it.
         (

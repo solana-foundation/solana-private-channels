@@ -187,7 +187,9 @@ tick covers it), counts as a dark tick, exported as
 `private_channel_operator_reconciliation_input_dark_ticks`. Three dark ticks in
 a row (about 10 minutes at the default 5 minute interval) halt with the reason
 `reconciliation halt: required inputs unavailable for <N> consecutive ticks (last: <reason>)`.
-Any tick that reads everything resets the count. A lagging escrow checkpoint
+Any tick that reads everything resets the count, with one exception: once a tick finds
+more withdrawn than deposited, lagging ticks leave the count as it is until a tick with a
+caught-up ledger finds no such mint. A lagging escrow checkpoint
 stays on the liability-dark alert described above for its first six ticks;
 every lagging tick after that is a dark tick. A checkpoint that cannot be read
 at all during the wait is a dark tick.
@@ -201,7 +203,9 @@ and the operator, an unreadable `mints` row, or an escrow indexer stalled or
 still backfilling for nine ticks (about 45 minutes at the default 5 minute
 interval). Restore the input first. If the halt reason or the operator log names a
 negative total (`ledger withdrawals exceed deposits`), use the
-[repair steps](#repair-a-ledger-with-more-withdrawn-than-deposited) instead. Clearing
+[repair steps](#repair-a-ledger-with-more-withdrawn-than-deposited) instead, unless the
+mint is `poisoned`: its undecrypted deposits are stored as 0, so follow its entry in
+[Confidential custody](#confidential-custody) first. Clearing
 the flag while the input is still unreadable halts again on the next tick. If the
 flag write itself fails, the operator retries it within the tick and again on
 later ticks until it lands. The escrow operator closes its solvency fence before
@@ -282,8 +286,10 @@ like any mint. Startup and manual runs leave a held mint out of the comparison (
 stop on a mismatch. Startup also refuses to boot on a `poisoned` mint, after the
 comparison, with `ConfidentialCustodyHeld`; a `stale_aes` or `pending_too_large` mint
 only warns there, because clearing it can need the deposits the live indexer has yet
-to index. A manual `indexer reconcile` exits non-zero naming every held mint and its
-reason.
+to index, unless the ledger shows it with
+[more withdrawn than deposited](#repair-a-ledger-with-more-withdrawn-than-deposited),
+which needs no custody to prove: startup and manual runs then refuse. A manual
+`indexer reconcile` exits non-zero naming every held mint and its reason.
 
 Deposits that could not be decrypted (each poisons its mint):
 
@@ -313,9 +319,15 @@ How each state ends. None of them is resolved by reconciliation itself.
 - **poisoned**: the key that encrypted these rows is not the loaded one. The mint
   halts as an outage on the third tick, and the escrow indexer refuses to boot on it.
   Set `ESCROW_CONFIDENTIAL_KEYS` to the instance's keys, stop every indexer and operator
-  on the database, run `indexer confidential-recover --mint <mint>`, then restart and
-  clear the halt flag. The mint is counted again once no deposit is flagged
-  `confidential_undecrypted`.
+  on the database and run `indexer confidential-recover --mint <mint>`. Before restarting,
+  run the `overdrawn_mints` query in
+  [UPGRADING.md](../../UPGRADING.md#mints-with-more-withdrawn-than-deposited). If it still
+  lists the mint, deposit rows are missing too: use the
+  [repair steps](#repair-a-ledger-with-more-withdrawn-than-deposited), and start the escrow
+  indexer and escrow operator again once step 1 there has set the halt. The indexer will
+  likely refuse to start over the negative total; step 1 says how to read its message.
+  If the query does not list the mint, restart and clear the halt flag. The mint is counted
+  again once no deposit is flagged `confidential_undecrypted`.
 - **key_mismatch**: the escrow account was configured with another key. Load the
   right key; if it is lost the confidential custody of this mint is stuck for good,
   so escalate. Its public side stays reconciled meanwhile. If confidential deposits of
@@ -493,7 +505,9 @@ block withdrawals per mint until then.
 ## Recover (only after backing is confirmed)
 
 If the halt reason or the operator log names a negative total, use the
-[repair steps](#repair-a-ledger-with-more-withdrawn-than-deposited) instead.
+[repair steps](#repair-a-ledger-with-more-withdrawn-than-deposited) instead, unless the
+mint is `poisoned`: then follow its entry in [Confidential custody](#confidential-custody)
+first.
 
 Once you have verified that custody genuinely backs the minted supply (e.g. the
 gap was a transient the reads have since settled, or the discrepancy has been
@@ -565,7 +579,7 @@ indexer is running and caught up. Read the message, not just the exit code:
 |---|---|
 | Pass (0) | The supply check passed: continue. A version before this check ignores negative totals, so this is its normal result. |
 | Negative total (1) | The supply check passed for every mint not listed as not checked. If it lists a shortfall, stop both operators, leave the halt set and escalate. If it lists a mint not checked, escalate. Otherwise continue. |
-| Supply breach or shortfall (1) | Stop both operators, leave the halt set and escalate. |
+| Supply breach, shortfall or a total above the u64 limit (1) | Stop both operators, leave the halt set and escalate. |
 | Mint reported as held (2) | It was not checked: escalate. |
 | Any other error (2) | It could not finish: fix the cause and rerun, or escalate. |
 | No answer (3) | If it names a resync, follow [`live_state_lock_runbook.md`](live_state_lock_runbook.md). Otherwise let the indexer catch up and rerun. |
@@ -722,10 +736,14 @@ already indexed:
 `indexer_state.<column> for <program> is negative (<value>)`
 
 - **On the `withdraw` row:** the withdraw indexer and both operators refuse to start.
-- **On the `escrow` row:** the escrow indexer refuses to start, deposits wait, and the
-  escrow operator sets an [inputs-dark halt](#inputs-dark-halt).
+- **On the `escrow` row:** the escrow indexer refuses to start, deposits wait, withdrawals
+  and refunds fail until they park in `manual_review`, and the escrow operator sets an
+  [inputs-dark halt](#inputs-dark-halt).
 
 ### 1. Stop both indexers and find the cause
+
+If the negative slot is on the `escrow` row, stop the withdraw operator too, so no more
+withdrawals or refunds park.
 
 If the database was restored, or rows were deleted or edited, transaction rows may be
 missing and the steps below are not enough:
@@ -781,6 +799,29 @@ UPDATE indexer_state
 
 ### 4. Restart
 
-Start the indexers, then any operator that refused to start. If the escrow operator set an
+Start the indexers. If you stopped the withdraw operator, let the escrow indexer catch up
+before starting it: read the finalized slot once, then wait for a `Checkpoint updated: Escrow`
+log line at that slot or later. A refund check fails while the checkpoint is behind and not
+moving, and the third failure parks the row.
+
+```bash
+solana slot --commitment finalized --url <solana-rpc-url>
+```
+
+Then start any operator that refused to start. If the escrow operator set an
 inputs-dark halt, wait for the escrow indexer to log `Checkpoint updated`, then clear the
 halt as in [Recover](#recover-only-after-backing-is-confirmed).
+
+### 5. Resolve parked withdrawals (`escrow` row only)
+
+Do this after the withdraw operator has started: withdrawals queued behind a failing one
+only park on the next start, with the second message below. List the withdrawals and refunds
+that parked, or take them from the alerts if the container was recreated:
+
+```bash
+docker logs private-channel-operator-private-channel 2>&1 | grep -E 'Transaction [0-9]+ error: .*(is negative|recovery requeues without progress)'
+```
+
+For each one, start at
+[Triage](withdrawal_manual_review.md#triage---dispatch-by-error_message), including its
+remint check: a refund that already landed must not also be released.
