@@ -297,6 +297,16 @@ const UNLISTED_MINT_SOURCES: &str = "SELECT mint_address FROM mint_status_histor
        JOIN observed_releases r ON r.withdrawal_nonce = t.withdrawal_nonce \
        WHERE t.transaction_type = 'withdrawal'";
 
+/// A slot read from `indexer_state`. No service writes a negative one, and a plain cast would
+/// turn it into a huge slot that counts every block as already indexed.
+fn indexer_state_slot(column: &str, program_type: &str, slot: i64) -> Result<u64, sqlx::Error> {
+    u64::try_from(slot).map_err(|_| {
+        sqlx::Error::Decode(
+            format!("indexer_state.{column} for {program_type} is negative ({slot})").into(),
+        )
+    })
+}
+
 /// The per-mint reconciliation aggregate. Only the test for a released withdrawal varies, so
 /// both reads share one shape and one mint universe: `mints` plus the unlisted mints.
 ///
@@ -2093,7 +2103,10 @@ impl PostgresDb {
                 .fetch_optional(&self.pool)
                 .await?;
 
-        Ok(result.and_then(|(slot,)| slot).map(|slot| slot as u64))
+        result
+            .and_then(|(slot,)| slot)
+            .map(|slot| indexer_state_slot("last_committed_slot", program_type, slot))
+            .transpose()
     }
 
     pub async fn update_committed_checkpoint_internal(
@@ -2132,23 +2145,26 @@ impl PostgresDb {
     }
 
     pub async fn get_channel_fence_internal(&self) -> Result<Option<FenceRecord>, sqlx::Error> {
+        let program_type = program_key(ProgramType::Withdraw);
         let row: Option<(Option<i64>, Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT fence_slot, fence_blockhash, last_committed_slot FROM indexer_state \
              WHERE program_type = $1",
         )
-        .bind(program_key(ProgramType::Withdraw))
+        .bind(&program_type)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(match row {
-            Some((Some(slot), Some(blockhash), checkpoint)) => Some(FenceRecord {
-                fence: ChannelFence {
-                    slot: slot as u64,
-                    blockhash,
-                },
-                checkpoint: checkpoint.map_or(slot, |c| c.max(slot)) as u64,
-            }),
-            _ => None,
-        })
+        let Some((Some(slot), Some(blockhash), checkpoint)) = row else {
+            return Ok(None);
+        };
+        let slot = indexer_state_slot("fence_slot", &program_type, slot)?;
+        // Checked before the two are compared, or a valid fence would hide a negative one.
+        let checkpoint = checkpoint
+            .map(|checkpoint| indexer_state_slot("last_committed_slot", &program_type, checkpoint))
+            .transpose()?;
+        Ok(Some(FenceRecord {
+            fence: ChannelFence { slot, blockhash },
+            checkpoint: checkpoint.map_or(slot, |checkpoint| checkpoint.max(slot)),
+        }))
     }
 
     pub async fn get_newest_known_mint_signatures_internal(

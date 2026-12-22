@@ -19,6 +19,7 @@
 - Ledger liabilities above the u64 limit always count as a shortfall. The operator capped them at that limit, so a large tolerance or a custody near it could hide one. The halt reason, logs and shortfall metric show the real total
 - A mint added while a reconciliation check runs waits for the next check. Its custody was never read, but the check counted it as zero, which raised a false shortfall or opened the solvency fence without checking the mint
 - With more than 100 mints, each mint's recent deposits and releases are judged at the slot its own custody was read at. The check used the lowest slot of all the batches, which could hide a real shortfall or raise a false one
+- A negative checkpoint or channel fence slot in the database is an error. It was read as a huge slot, so every block counted as already indexed. The [runbook](docs/runbooks/reconciliation_halt_runbook.md#repair-a-negative-checkpoint-or-fence-slot) has the repair
 - Every transaction the operator builds is v1, on Solana and on the channel: releases, rotations, applies, AES repairs, both rebalances, mints, mint initializations and remints. The message states its compute-unit limit and a loaded-data limit (64 MiB, the legacy default; 4 MB for confidential sends), each key signs with `sign_message`, and sends go out base64. A v1 transaction holds 4,096 bytes and 64 accounts, room for larger post-quantum signatures later
 - A transfer-hook release carries up to the program's 32 hook accounts. The legacy packet held 12 to 16, and the rest parked `hook_unresolvable`
 

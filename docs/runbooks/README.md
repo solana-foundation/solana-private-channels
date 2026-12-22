@@ -48,6 +48,9 @@ dispatch table below routes by webhook + `transaction_type`.
 > behind the indexer DB, so the withdraw indexer and both operators exit at
 > boot with an error naming `ChannelFence`; see
 > [`withdrawal_pipeline_halt_runbook.md`](withdrawal_pipeline_halt_runbook.md#channel-fence-refused).
+> A **negative checkpoint or fence slot** is the fourth: the service exits at boot
+> with `indexer_state.<column> for <program> is negative`; see
+> [`reconciliation_halt_runbook.md`](reconciliation_halt_runbook.md#repair-a-negative-checkpoint-or-fence-slot).
 >
 > A **startup backfill** that cannot fetch or decode a slot also exits and is
 > restarted in a loop, usually too fast for `indexer-block-unavailable` to fire.
@@ -237,6 +240,7 @@ pins the relevant contract.
 | `drill_20_confidential_custody_diagnostics` | both | `reconciliation_halt_runbook.md` § Confidential custody: the `poisoned_rows` SQL runs as written, and every hold label has a state row and an end. |
 | `drill_21_withdrawal_manual_review_missing_nonce_burn_landed_resolution` | withdrawal | `withdrawal_manual_review.md` § Path F Step 3 burn landed: the manual-remint SQL ends the row `failed_reminted` with its `landed_remint_signature`; the manual-release SQL assigns a nonce via `nextval` then marks `completed` with the release signature; sibling rows untouched. |
 | `drill_22_overdrawn_ledger_repair` | both | `reconciliation_halt_runbook.md` § Repair: the halt SQL works with no halt row and leaves an insolvency halt alone; the "do not mint" SQL matches a NULL `inner_index` and changes only `pending` rows. The `UPGRADING.md` query finds the same mints as the startup check. |
+| `drill_23_negative_slot_repair` | both | `reconciliation_halt_runbook.md` § Repair a negative checkpoint or fence slot: both statements fix a negative value and leave a valid one alone. |
 
 Trigger (`make` shorthand, runs from repo root):
 

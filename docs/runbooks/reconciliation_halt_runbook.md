@@ -712,3 +712,75 @@ If any start refuses over a negative total, go to step 10, even if a later start
   operators stopped and [escalate](_escalation.md). For a shortfall, say whether it equals
   the refunds paid from escrow, since the ledger still counts those as owed. It can also
   mean withdrawal rows were lost, which an escrow resync cannot restore.
+
+## Repair a negative checkpoint or fence slot
+
+No service writes a negative slot to `indexer_state`, so one means the row was edited by
+hand or damaged. The read fails, because taken as a slot it would count every block as
+already indexed:
+
+`indexer_state.<column> for <program> is negative (<value>)`
+
+- **On the `withdraw` row:** the withdraw indexer and both operators refuse to start.
+- **On the `escrow` row:** the escrow indexer refuses to start, deposits wait, and the
+  escrow operator sets an [inputs-dark halt](#inputs-dark-halt).
+
+### 1. Stop both indexers and find the cause
+
+If the database was restored, or rows were deleted or edited, transaction rows may be
+missing and the steps below are not enough:
+
+- **Escrow:** use the [repair above](#repair-a-ledger-with-more-withdrawn-than-deposited).
+  In its step 4, save the slot from the log line in step 2 below, not the negative one,
+  because its step 8 checks deposits up to that slot.
+- **Withdraw:** [escalate](_escalation.md).
+
+### 2. Negative checkpoint
+
+Find the last slot the indexer saved:
+
+```bash
+docker logs private-channel-indexer-solana 2>&1 | grep 'Checkpoint updated: Escrow' | tail -1
+docker logs private-channel-indexer-private-channel 2>&1 | grep 'Checkpoint updated: Withdraw' | tail -1
+```
+
+Use that slot or a lower one, never a higher one: the blocks in between would never be
+indexed. With no such line, [escalate](_escalation.md).
+
+A withdraw checkpoint must also not be below the channel's first available block. If the
+slot from the log is below it, escalate:
+
+```bash
+docker exec private-channel-gateway sh -c 'curl -s "http://localhost:${GATEWAY_INTERNAL_PORT:-8904}" -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getFirstAvailableBlock\"}"'
+```
+
+Set it, with `escrow` or `withdraw` as the program. Exactly one row must change:
+
+```sql
+-- drill: set_checkpoint
+UPDATE indexer_state
+   SET last_committed_slot = :slot, updated_at = NOW()
+ WHERE program_type = :program AND last_committed_slot < 0;
+```
+
+### 3. Negative fence slot
+
+The fence is what detects a restored channel, so first confirm that the channel primary was
+not restored since the last `Channel fence verified` log line. If it was, or you cannot
+tell, keep the fence and [escalate](_escalation.md).
+
+Otherwise clear both fence columns. This is the only case where they are cleared by hand.
+The withdraw indexer writes a new fence as it saves its checkpoint:
+
+```sql
+-- drill: clear_negative_fence
+UPDATE indexer_state
+   SET fence_slot = NULL, fence_blockhash = NULL, updated_at = NOW()
+ WHERE program_type = 'withdraw' AND fence_slot < 0;
+```
+
+### 4. Restart
+
+Start the indexers, then any operator that refused to start. If the escrow operator set an
+inputs-dark halt, wait for the escrow indexer to log `Checkpoint updated`, then clear the
+halt as in [Recover](#recover-only-after-backing-is-confirmed).

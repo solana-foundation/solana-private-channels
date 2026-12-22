@@ -23,7 +23,7 @@ use private_channel_indexer::{
     storage::{
         common::{
             amount::TokenAmount,
-            models::{DbObservedRelease, DbTransactionBuilder},
+            models::{ChannelFence, DbObservedRelease, DbTransactionBuilder},
         },
         PostgresDb, Storage, TransactionType,
     },
@@ -2502,5 +2502,86 @@ async fn drill_22_overdrawn_ledger_repair() -> Result<(), Box<dyn std::error::Er
     );
     assert_eq!(found, refused, "the query and the startup check must agree");
     eprintln!("OK   UPGRADING.md: overdrawn mints query");
+    Ok(())
+}
+
+// ── Drill 23: repair of a negative checkpoint or fence slot ─────────────────
+//
+// `reconciliation_halt_runbook.md` § Repair a negative checkpoint or fence slot. A valid
+// checkpoint raised by hand skips blocks, and a valid fence cleared by hand hides a restored
+// channel, so both statements must change a negative value only.
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn drill_23_negative_slot_repair() -> Result<(), Box<dyn std::error::Error>> {
+    drill_header(
+        "reconciliation_halt_runbook.md",
+        "Repair a negative checkpoint or fence slot",
+    );
+
+    let crate_root = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let runbook = std::fs::read_to_string(
+        std::path::Path::new(&crate_root)
+            .parent()
+            .expect("workspace root")
+            .join("docs/runbooks/reconciliation_halt_runbook.md"),
+    )?;
+    let set_checkpoint = runbook_sql(&runbook, "set_checkpoint", &["slot", "program"]);
+    let clear_fence = runbook_sql(&runbook, "clear_negative_fence", &[]);
+    let (pool, storage, _pg) = start_postgres().await?;
+
+    let (escrow_slot, withdraw_slot, repaired_slot) = (200, 100, 90);
+    let fence = |slot: u64| ChannelFence {
+        slot,
+        blockhash: format!("hash-{slot}"),
+    };
+    storage
+        .update_committed_checkpoint("escrow", escrow_slot)
+        .await?;
+    storage
+        .update_committed_checkpoint_with_fence("withdraw", withdraw_slot, Some(&fence(98)))
+        .await?;
+
+    // Valid values: neither statement changes a row. Negative ones: each changes one.
+    for expected_rows in [0, 1] {
+        let repaired = sqlx::query(&set_checkpoint)
+            .bind(repaired_slot as i64)
+            .bind("withdraw")
+            .execute(&pool)
+            .await?;
+        let cleared = sqlx::query(&clear_fence).execute(&pool).await?;
+        assert_eq!(repaired.rows_affected(), expected_rows);
+        assert_eq!(cleared.rows_affected(), expected_rows);
+        if expected_rows == 0 {
+            sqlx::query(
+                "UPDATE indexer_state SET last_committed_slot = -5, fence_slot = -5
+                  WHERE program_type = 'withdraw'",
+            )
+            .execute(&pool)
+            .await?;
+            assert!(storage.get_committed_checkpoint("withdraw").await.is_err());
+            assert!(storage.get_channel_fence().await.is_err());
+        }
+    }
+    assert_eq!(
+        storage.get_committed_checkpoint("withdraw").await?,
+        Some(repaired_slot)
+    );
+    assert_eq!(storage.get_channel_fence().await?, None);
+    assert_eq!(
+        storage.get_committed_checkpoint("escrow").await?,
+        Some(escrow_slot),
+        "the other program's row is untouched"
+    );
+    eprintln!("OK   Steps 2 and 3: checkpoint and fence SQL");
+
+    // The withdraw indexer's next save writes a new fence.
+    storage
+        .update_committed_checkpoint_with_fence("withdraw", withdraw_slot, Some(&fence(99)))
+        .await?;
+    let record = storage.get_channel_fence().await?.expect("a new fence");
+    assert_eq!(record.fence, fence(99));
+    assert_eq!(record.checkpoint, withdraw_slot);
+    eprintln!("OK   Step 4: a new fence is written");
     Ok(())
 }
