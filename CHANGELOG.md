@@ -15,6 +15,7 @@
 
 ### Indexer and operators
 - Withdrawal park messages, rebalance refusals and the release and apply logs no longer carry the escrow's confidential balances, or the custody and liability totals that reveal them. Reconciliation logs and alerts still report custody
+- A mint with more withdrawn than deposited is missing deposit rows, and no longer reads as nothing owed. The escrow indexer refuses to start and sets the reconciliation halt, the escrow operator halts after three checks, `indexer reconcile` exits 1, and a public release that finds the balance short parks for a drain check. The [runbook](docs/runbooks/reconciliation_halt_runbook.md#repair-a-ledger-with-more-withdrawn-than-deposited) has the repair
 - Every transaction the operator builds is v1, on Solana and on the channel: releases, rotations, applies, AES repairs, both rebalances, mints, mint initializations and remints. The message states its compute-unit limit and a loaded-data limit (64 MiB, the legacy default; 4 MB for confidential sends), each key signs with `sign_message`, and sends go out base64. A v1 transaction holds 4,096 bytes and 64 accounts, room for larger post-quantum signatures later
 - A transfer-hook release carries up to the program's 32 hook accounts. The legacy packet held 12 to 16, and the rest parked `hook_unresolvable`
 
@@ -31,6 +32,7 @@
 
 ### Upgrade notes
 - Operator transactions are v1: the Solana cluster must accept v1, and anything outside the stack that reads them must ask for `maxSupportedTransactionVersion: 1`. Hook withdrawals parked for size can be re-armed. See [UPGRADING.md](UPGRADING.md#v1-transactions)
+- Check for mints with more withdrawn than deposited before upgrading: the new escrow indexer refuses to start over one. See [UPGRADING.md](UPGRADING.md#mints-with-more-withdrawn-than-deposited)
 - Post-quantum SSH: clients without a hybrid key exchange lose SSH access to deployed hosts. See [UPGRADING.md](UPGRADING.md#post-quantum-ssh)
 - A custom `PG_IMAGE` for `scripts/k3s-truncate.sh` must be Debian 13 based: the `admin` CLI it runs is now built against Debian 13's glibc and OpenSSL
 - TLS is opt-in, and setting the certificate switches 8899 and 8903 to https in one deploy. `tls_acme_name` needs port 80 reachable from the internet. See [UPGRADING.md](UPGRADING.md#tls-on-gateway-and-auth)

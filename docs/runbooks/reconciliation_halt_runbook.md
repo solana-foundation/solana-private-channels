@@ -1,6 +1,8 @@
 # Runbook - Reconciliation Halt
 
-This runbook covers the **runtime reconciliation halt** in the escrow operator.
+This runbook covers the **runtime reconciliation halt** in the escrow operator, and
+the halt the escrow indexer sets when it refuses to start because a mint shows
+[more withdrawn than deposited](#repair-a-ledger-with-more-withdrawn-than-deposited).
 Unlike the alert-only behavior of the past, a **proven** insolvency now fails
 closed: it sets a durable DB flag that freezes **both** operators' fetchers
 (deposits and withdrawals), quarantines active withdrawals, forces both
@@ -176,7 +178,8 @@ health is a tracked follow-up.
 The checks are only as good as their inputs. A tick that cannot read a required
 input (the DB mint set, custody, the in-flight envelope, a fresh channel supply
 for any mint, the escrow checkpoint, the ledger rows, or the `AllowedMint` of a mint
-with no `mints` row) counts as a dark tick, exported as
+with no `mints` row), or that finds a mint with more withdrawn than deposited in a ledger
+that covers the custody slot, counts as a dark tick, exported as
 `private_channel_operator_reconciliation_input_dark_ticks`. Three dark ticks in
 a row (about 10 minutes at the default 5 minute interval) halt with the reason
 `reconciliation halt: required inputs unavailable for <N> consecutive ticks (last: <reason>)`.
@@ -192,7 +195,9 @@ a Solana RPC or DB outage, a channel node that is down, frozen or more than 120 
 behind, more than 120 s of clock skew either way between the channel write node
 and the operator, an unreadable `mints` row, or an escrow indexer stalled or
 still backfilling for nine ticks (about 45 minutes at the default 5 minute
-interval). Restore the input first. Clearing
+interval). Restore the input first. If the halt reason or the operator log names a
+negative total (`ledger withdrawals exceed deposits`), use the
+[repair steps](#repair-a-ledger-with-more-withdrawn-than-deposited) instead. Clearing
 the flag while the input is still unreadable halts again on the next tick. If the
 flag write itself fails, the operator retries it within the tick and again on
 later ticks until it lands. The escrow operator closes its solvency fence before
@@ -483,6 +488,9 @@ block withdrawals per mint until then.
 
 ## Recover (only after backing is confirmed)
 
+If the halt reason or the operator log names a negative total, use the
+[repair steps](#repair-a-ledger-with-more-withdrawn-than-deposited) instead.
+
 Once you have verified that custody genuinely backs the minted supply (e.g. the
 gap was a transient the reads have since settled, or the discrepancy has been
 reconciled on-chain), clear the flag. Never do this for a halt whose reason names an
@@ -504,3 +512,199 @@ starts a closed fence, which opens after one clean tick. Re-queue any rows
 left in `manual_review` per the relevant per-row runbook
 ([`withdrawal_manual_review.md`](withdrawal_manual_review.md)) after confirming
 each is safe.
+
+## Repair a ledger with more withdrawn than deposited
+
+A mint whose released withdrawals exceed its deposits (a **negative total**) is missing
+deposit rows, so what the escrow owes is unknown and a drain of that mint would go
+unseen. It shows up in three places:
+
+- **The escrow operator** counts each check as a dark tick and halts on the third. The
+  reason reads `ledger withdrawals exceed deposits for <mint> (net <amount>)`.
+- **The escrow indexer** refuses to start and sets the halt itself, so a later start that
+  passes does not hide it. The operator finds that halt already set and does not send its
+  usual halt webhook. Both operators' `/health` turn 503 instead, which fires the
+  `service down (health probe failed)` alert.
+- **`indexer reconcile`** exits 1 and sets no halt.
+
+The refusal reads `the ledger shows more withdrawn than deposited for <mints>`, then
+`not checked:` with the confidential mints it could not judge and `short of custody:` with
+the mints whose custody is below what the ledger owes. The repair rebuilds the escrow rows
+from the chain. Follow every step in order.
+
+### 1. Set a halt, then rule out a drain
+
+If no halt is set, set one now, with the mint and amount in the reason. It leaves an
+insolvency halt in place:
+
+```sql
+-- drill: set_outage_halt
+INSERT INTO reconciliation_halt (id, halted, reason, halted_at, insolvency)
+VALUES (TRUE, TRUE, :reason, NOW(), FALSE)
+ON CONFLICT (id) DO UPDATE
+   SET halted = TRUE, reason = EXCLUDED.reason, halted_at = NOW(), insolvency = FALSE
+ WHERE NOT (reconciliation_halt.halted AND reconciliation_halt.insolvency);
+```
+
+Do the full repair even if a later start or `reconcile` passes: new deposits can hide the
+negative total without restoring the missing rows.
+
+This check is approximate, since services are still running. Compare custody with supply
+for each negative mint, as in
+[Investigate before clearing](#investigate-before-clearing). If supply is clearly higher,
+stop both operators, leave the halt set and [escalate](_escalation.md).
+
+For confidential mints, run `indexer -c <escrow indexer config> reconcile` while the escrow
+indexer is running and caught up. Read the message, not just the exit code:
+
+| Result | What to do |
+|---|---|
+| Pass (0) | The supply check passed: continue. A version before this check ignores negative totals, so this is its normal result. |
+| Negative total (1) | The supply check passed for every mint not listed as not checked. If it lists a shortfall, stop both operators, leave the halt set and escalate. If it lists a mint not checked, escalate. Otherwise continue. |
+| Supply breach or shortfall (1) | Stop both operators, leave the halt set and escalate. |
+| Mint reported as held (2) | It was not checked: escalate. |
+| Any other error (2) | It could not finish: fix the cause and rerun, or escalate. |
+| No answer (3) | If it names a resync, follow [`live_state_lock_runbook.md`](live_state_lock_runbook.md). Otherwise let the indexer catch up and rerun. |
+
+If the escrow indexer refused to start over a negative total, read its message the same way,
+but act on a shortfall only if it is listed on two starts in a row: one start can list a
+shortfall that clears once the indexer catches up.
+
+### 2. Settle deposits
+
+Leave the halt set. Let the escrow operator finish in-flight deposits, then resolve
+`manual_review` and `failed` deposits by hand with
+[`deposit_manual_review.md`](deposit_manual_review.md) and
+[`deposit_failed.md`](deposit_failed.md).
+
+### 3. Stop the workers
+
+Stop all indexers, operators and the streamer. Keep the write node, read node and gateway
+running.
+
+### 4. Save what the resync deletes
+
+Save the escrow checkpoint:
+
+```sql
+SELECT last_committed_slot FROM indexer_state WHERE program_type = 'escrow';
+```
+
+Save two lists, keyed by `signature`, `instruction_index` and `inner_index`, because the
+resync gives rows new ids:
+
+- **Do not mint**, from the database and the incident tickets: every deposit that was
+  refunded, is due a refund, was deleted on purpose or must never be minted.
+- **Pending**: every deposit that is `pending` now.
+
+```sql
+SELECT signature, instruction_index, inner_index, mint, amount, slot
+  FROM transactions
+ WHERE transaction_type = 'deposit' AND status = 'pending'
+ ORDER BY slot;
+```
+
+### 5. Clear saved signatures
+
+The resync refuses while a `pending` deposit still has a saved mint signature:
+
+```sql
+SELECT t.id, p.signature, p.last_valid_block_height, p.blockhash_slot
+  FROM transactions t
+  JOIN pending_release_signatures p ON p.transaction_id = t.id
+ WHERE t.transaction_type = 'deposit' AND t.status = 'pending'
+ ORDER BY t.id;
+```
+
+For each deposit, run [`_verify_onchain_mint.md`](_verify_onchain_mint.md), then ask the
+channel about its signatures from the gateway container, since the operators are stopped:
+
+```bash
+docker exec private-channel-gateway sh -c 'curl -s "http://localhost:${GATEWAY_INTERNAL_PORT:-8904}" -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSignatureStatusSnapshot\",\"params\":[[\"<sig1>\",\"<sig2>\"]]}"'
+```
+
+- **Landed:** mark the deposit `completed` with the SQL in
+  [`deposit_failed.md`](deposit_failed.md).
+- **Not landed and every signature dead**, as defined under **Dead** in
+  [`withdrawal_manual_review.md`](withdrawal_manual_review.md): delete its
+  `pending_release_signatures` rows, never the deposit.
+- **Anything else:** [escalate](_escalation.md). That includes a channel whose history is
+  pruned below the signature.
+
+### 6. Check for a drain again, then clear the halt
+
+With everything stopped, each non-confidential negative mint must satisfy:
+
+`custody >= supply + deposits not yet minted + withdrawals burned but not released or reminted`
+
+"Deposits not yet minted" includes `failed` deposits still waiting for a refund. Leave out
+only those already refunded from escrow.
+
+Confidential mints cannot be checked while everything is stopped, and lost rows can hide a
+small drain. The escrow indexer's startup check in step 9 covers both before the operators
+start.
+
+If it fails, keep the halt and [escalate](_escalation.md). If it holds, clear the halt with
+the SQL in [Recover](#recover-only-after-backing-is-confirmed), but only if
+`insolvency = FALSE` and the negative total explains it. The reason may name a lagging
+checkpoint instead.
+
+### 7. Resync the escrow
+
+Resync from the slot where the instance was created, with a Solana RPC that serves blocks
+that old and the gateway's internal port as the channel RPC:
+
+```bash
+private-channel-indexer -c <escrow indexer config> resync \
+  --genesis-slot <instance creation slot> \
+  --channel-rpc-url http://gateway:8904 \
+  --destroy-existing-data
+```
+
+It reads every slot at least twice, so plan long downtime, and make sure `max_gap_slots`
+covers it on both indexers.
+
+### 8. Block deposits that must not mint
+
+For each deposit on the **do not mint** list:
+
+```sql
+-- drill: block_deposit
+UPDATE transactions
+   SET status = 'failed', updated_at = NOW()
+ WHERE transaction_type = 'deposit'
+   AND status = 'pending'
+   AND signature = :signature
+   AND instruction_index = :instruction_index
+   AND inner_index IS NOT DISTINCT FROM :inner_index;
+```
+
+- One row changed: done.
+- No row changed: look the deposit up by the same three values.
+  - No row, and it was deleted on purpose: record it.
+  - No row for any other deposit: stop, and check the key and the resync start slot.
+  - `completed`: it was already minted. Stop any unpaid refund and
+    [escalate](_escalation.md).
+  - Any other status: escalate.
+
+Then check every `pending` deposit at or below the saved checkpoint that is not on the
+**pending** list. If it was refunded or is due a refund, mark it `failed` the same way.
+
+### 9. Restart in order
+
+If any start refuses over a negative total, go to step 10, even if a later start passes.
+
+1. The escrow indexer, until its startup check passes.
+2. The withdraw operator, until it logs `Withdrawal bitmap verification passed`.
+3. The withdraw indexer, the escrow operator, then the streamer.
+
+### 10. If something fails
+
+- **Resync refuses over unsettled deposits:** set the halt again, start only the escrow
+  operator and return to step 2.
+- **Resync dies partway:** rerun it with the same arguments until it completes. Never clear
+  the halt it set.
+- **Any other refusal, a negative total or a shortfall:** set the halt again, keep the
+  operators stopped and [escalate](_escalation.md). For a shortfall, say whether it equals
+  the refunds paid from escrow, since the ledger still counts those as owed. It can also
+  mean withdrawal rows were lost, which an escrow resync cannot restore.

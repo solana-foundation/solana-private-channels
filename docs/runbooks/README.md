@@ -158,7 +158,8 @@ The runbooks call this out at every relevant site.
   reconciliation halt: a proven per-mint insolvency freezes both operators'
   fetchers, quarantines active withdrawals and forces both operators'
   `/health` to 503. Inputs that stay unreadable for three ticks halt the same
-  way, without the quarantine. The halt webhook (configure `reconciliation_webhook_url`) and
+  way, without the quarantine. So does an escrow indexer that refuses to start over a mint
+  with more withdrawn than deposited; the runbook has that repair. The halt webhook (configure `reconciliation_webhook_url`) and
   the Grafana fence-tripped and inputs-dark alerts page; the 503 also trips the service-down probes.
   Recovery is manual.
 - [`indexer_block_unavailable.md`](indexer_block_unavailable.md) - the indexer
@@ -205,7 +206,7 @@ The runbooks call this out at every relevant site.
 ## Drills
 
 [`indexer/tests/runbook_drills.rs`](../../indexer/tests/runbook_drills.rs)
-contains twenty-one `#[ignore]`-flagged drills that verify these runbooks'
+contains twenty-two `#[ignore]`-flagged drills that verify these runbooks'
 commands actually do what the prose claims. Drills are **manually
 triggered, not in CI** - they exist so a human about to use a runbook
 (or about to publish an edit) can confirm the diagnostic and recovery
@@ -235,6 +236,7 @@ pins the relevant contract.
 | `drill_19_freshness_cap_message_dispatches_to_path_j` | withdrawal | `withdrawal_manual_review.md` triage: the freshness row outranks Path I, since the processor's requeue-cap message also matches the Path I row. |
 | `drill_20_confidential_custody_diagnostics` | both | `reconciliation_halt_runbook.md` § Confidential custody: the `poisoned_rows` SQL runs as written, and every hold label has a state row and an end. |
 | `drill_21_withdrawal_manual_review_missing_nonce_burn_landed_resolution` | withdrawal | `withdrawal_manual_review.md` § Path F Step 3 burn landed: the manual-remint SQL ends the row `failed_reminted` with its `landed_remint_signature`; the manual-release SQL assigns a nonce via `nextval` then marks `completed` with the release signature; sibling rows untouched. |
+| `drill_22_overdrawn_ledger_repair` | both | `reconciliation_halt_runbook.md` § Repair: the halt SQL works with no halt row and leaves an insolvency halt alone; the "do not mint" SQL matches a NULL `inner_index` and changes only `pending` rows. The `UPGRADING.md` query finds the same mints as the startup check. |
 
 Trigger (`make` shorthand, runs from repo root):
 

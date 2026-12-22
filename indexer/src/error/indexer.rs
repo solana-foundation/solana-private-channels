@@ -98,6 +98,19 @@ pub enum ReconciliationError {
     #[error("{count} mint(s) have a custody shortfall past their tolerance (the larger of {threshold} raw units and the bps cushion); see logs for per-mint details")]
     MismatchExceedsThreshold { count: usize, threshold: u64 },
 
+    /// Withdrawals exceed deposits for a mint, so the ledger is missing deposits and what the
+    /// escrow owes is unknown. Names every mint this refusal would otherwise hide.
+    #[error(
+        "the ledger shows more withdrawn than deposited for {overdrawn}, so deposits are missing \
+         from it; not checked: {unchecked}; short of custody: {short}; see \
+         docs/runbooks/reconciliation_halt_runbook.md"
+    )]
+    WithdrawalsExceedDeposits {
+        overdrawn: String,
+        unchecked: String,
+        short: String,
+    },
+
     /// Minted channel supply is above the custody backing it. Kept separate from a
     /// custody-versus-ledger mismatch because no amount of indexing changes either side
     /// of this comparison: it reads the chain twice and never touches the database.

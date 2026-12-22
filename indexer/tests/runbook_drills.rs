@@ -17,9 +17,16 @@
 //! Use `RUST_LOG=trace cargo test --test runbook_drills -- --ignored` to see
 //! tracing output if a drill needs debugging.
 
+use bigdecimal::BigDecimal;
 use chrono::Utc;
 use private_channel_indexer::{
-    storage::{PostgresDb, Storage, TransactionType},
+    storage::{
+        common::{
+            amount::TokenAmount,
+            models::{DbObservedRelease, DbTransactionBuilder},
+        },
+        PostgresDb, Storage, TransactionType,
+    },
     PostgresConfig,
 };
 use solana_sdk::{pubkey::Pubkey, signature::Signature};
@@ -2152,25 +2159,24 @@ fn drill_19_freshness_cap_message_dispatches_to_path_j() {
 // This drill runs it as written, checks it agrees with what reconciliation reads, and
 // checks every custody state reconciliation can report has a table row and an end.
 
-/// The runbook's SQL block tagged `-- drill: <name>`, with `:mint` as a bind.
-fn runbook_sql(text: &str, name: &str) -> String {
+/// The runbook's SQL block tagged `-- drill: <name>`, with each `:param` as a bind, in order.
+fn runbook_sql(text: &str, name: &str, params: &[&str]) -> String {
     let tag = format!("-- drill: {name}\n");
     let start = text
         .find(&tag)
         .unwrap_or_else(|| panic!("runbook has no `{tag}` block"))
         + tag.len();
     let end = text[start..].find("```").expect("unterminated sql block") + start;
-    text[start..end]
-        .replace(":mint", "$1")
-        .trim()
-        .trim_end_matches(';')
-        .to_string()
+    let mut sql = text[start..end].trim().trim_end_matches(';').to_string();
+    for (position, param) in params.iter().enumerate() {
+        sql = sql.replace(&format!(":{param}"), &format!("${}", position + 1));
+    }
+    sql
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn drill_20_confidential_custody_diagnostics() -> Result<(), Box<dyn std::error::Error>> {
-    use private_channel_indexer::storage::common::models::{DbTransactionBuilder, TransactionType};
     drill_header("reconciliation_halt_runbook.md", "Confidential custody");
 
     let crate_root = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
@@ -2203,7 +2209,7 @@ async fn drill_20_confidential_custody_diagnostics() -> Result<(), Box<dyn std::
         .await?;
 
     // The poison query names exactly the poisoned mint, which reconciliation holds.
-    let rows = sqlx::query(&runbook_sql(&text, "poisoned_rows"))
+    let rows = sqlx::query(&runbook_sql(&text, "poisoned_rows", &[]))
         .fetch_all(&pool)
         .await?;
     let found: Vec<(String, String)> = rows
@@ -2339,5 +2345,162 @@ async fn drill_21_withdrawal_manual_review_missing_nonce_burn_landed_resolution(
     );
 
     eprintln!("Path F burn-landed resolution SQL verified.");
+    Ok(())
+}
+
+// ── Drill 22: repair of a ledger with more withdrawn than deposited ─────────
+//
+// `reconciliation_halt_runbook.md` § Repair sets a halt by hand and blocks deposits a
+// resync brings back. A missed row there mints twice, so both statements run as written.
+// The `UPGRADING.md` query must name the mints the new startup check refuses.
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn drill_22_overdrawn_ledger_repair() -> Result<(), Box<dyn std::error::Error>> {
+    drill_header(
+        "reconciliation_halt_runbook.md",
+        "Repair a ledger with more withdrawn than deposited",
+    );
+
+    let crate_root = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let root = std::path::Path::new(&crate_root)
+        .parent()
+        .expect("workspace root");
+    let runbook =
+        std::fs::read_to_string(root.join("docs/runbooks/reconciliation_halt_runbook.md"))?;
+    let upgrading = std::fs::read_to_string(root.join("UPGRADING.md"))?;
+    let (pool, storage, _pg) = start_postgres().await?;
+
+    // Step 1: the halt lands with no halt row, updates an outage, and spares an insolvency.
+    let halt_sql = runbook_sql(&runbook, "set_outage_halt", &["reason"]);
+    for reason in ["negative total", "negative total, set again"] {
+        sqlx::query(&halt_sql).bind(reason).execute(&pool).await?;
+        let halt = storage.is_reconciliation_halted().await?.expect("halted");
+        assert_eq!(halt.reason, reason);
+        assert!(!halt.insolvency);
+    }
+    let insolvency = "custody short";
+    storage.set_reconciliation_halt(insolvency).await?;
+    sqlx::query(&halt_sql)
+        .bind("negative total")
+        .execute(&pool)
+        .await?;
+    let halt = storage.is_reconciliation_halted().await?.expect("halted");
+    assert_eq!(halt.reason, insolvency);
+    assert!(halt.insolvency);
+    eprintln!("OK   Step 1: halt SQL");
+
+    // Step 8: one deposit is blocked by its whole key, NULL inner_index included.
+    let signature = "shared-signature";
+    let deposit = |instruction_index: i32, inner_index: Option<i32>| {
+        DbTransactionBuilder::new(signature.to_string(), 11, "blocked-mint".into(), 5)
+            .initiator("user".into())
+            .recipient("user".into())
+            .transaction_type(TransactionType::Deposit)
+            .instruction_index(instruction_index)
+            .inner_index(inner_index)
+            .build()
+    };
+    let ids = storage
+        .insert_db_transactions_batch(&[
+            deposit(0, None),
+            deposit(0, Some(0)),
+            deposit(1, None),
+            deposit(2, None),
+        ])
+        .await?;
+    let (outer, inner, other, minted) = (ids[0], ids[1], ids[2], ids[3]);
+    sqlx::query("UPDATE transactions SET status = 'completed' WHERE id = $1")
+        .bind(minted)
+        .execute(&pool)
+        .await?;
+
+    let block_sql = runbook_sql(
+        &runbook,
+        "block_deposit",
+        &["signature", "instruction_index", "inner_index"],
+    );
+    let blocked_rows = |instruction_index: i32, inner_index: Option<i32>| {
+        sqlx::query(&block_sql)
+            .bind(signature)
+            .bind(instruction_index)
+            .bind(inner_index)
+            .execute(&pool)
+    };
+    assert_eq!(blocked_rows(0, None).await?.rows_affected(), 1);
+    assert_eq!(status_of(&pool, outer).await?, "failed");
+    assert_eq!(status_of(&pool, inner).await?, "pending");
+    assert_eq!(status_of(&pool, other).await?, "pending");
+    assert_eq!(blocked_rows(0, Some(0)).await?.rows_affected(), 1);
+    assert_eq!(status_of(&pool, inner).await?, "failed");
+    assert_eq!(
+        blocked_rows(2, None).await?.rows_affected(),
+        0,
+        "a deposit that is not pending must be left for a human"
+    );
+    assert_eq!(status_of(&pool, minted).await?, "completed");
+    eprintln!("OK   Step 8: do-not-mint SQL");
+
+    // UPGRADING.md: (mint, deposited, withdrawn, withdrawal status, observed release amount).
+    let ledger = [
+        ("healthy", 100, 40, "completed", Some(40)),
+        ("unreleased", 10, 50, "pending", None),
+        ("release-above-its-row", 30, 30, "completed", Some(99)),
+        ("overdrawn-by-status", 10, 25, "completed", None),
+        ("overdrawn-by-release", 10, 30, "processing", Some(20)),
+    ];
+    for (nonce, (mint, deposited, withdrawn, status, released)) in (100_i64..).zip(ledger) {
+        for (transaction_type, amount) in [("deposit", deposited), ("withdrawal", withdrawn)] {
+            let is_withdrawal = transaction_type == "withdrawal";
+            sqlx::query(
+                "INSERT INTO transactions
+                     (signature, slot, initiator, recipient, mint, amount, transaction_type,
+                      status, withdrawal_nonce)
+                 VALUES ($1, 11, 'user', 'user', $2, $3, $4::transaction_type,
+                         $5::transaction_status, $6)",
+            )
+            .bind(format!("{mint}-{transaction_type}"))
+            .bind(mint)
+            .bind(amount)
+            .bind(transaction_type)
+            .bind(if is_withdrawal { status } else { "completed" })
+            .bind(is_withdrawal.then_some(nonce))
+            .execute(&pool)
+            .await?;
+        }
+        if let Some(released) = released {
+            storage
+                .insert_observed_releases_batch(&[DbObservedRelease {
+                    withdrawal_nonce: nonce,
+                    signature: format!("{mint}-release"),
+                    slot: 11,
+                    amount: Some(TokenAmount(released)),
+                }])
+                .await?;
+        }
+    }
+
+    let mut found: Vec<(String, BigDecimal)> =
+        sqlx::query_as(&runbook_sql(&upgrading, "overdrawn_mints", &[]))
+            .fetch_all(&pool)
+            .await?;
+    found.sort();
+    let mut refused: Vec<(String, BigDecimal)> = storage
+        .get_mint_balances_for_unpinned_reconciliation(1_000)
+        .await?
+        .into_iter()
+        .filter(|row| row.total_withdrawals > row.total_deposits)
+        .map(|row| (row.mint_address, row.total_deposits - row.total_withdrawals))
+        .collect();
+    refused.sort();
+    assert_eq!(
+        found,
+        vec![
+            ("overdrawn-by-release".to_string(), BigDecimal::from(-10)),
+            ("overdrawn-by-status".to_string(), BigDecimal::from(-15)),
+        ]
+    );
+    assert_eq!(found, refused, "the query and the startup check must agree");
+    eprintln!("OK   UPGRADING.md: overdrawn mints query");
     Ok(())
 }

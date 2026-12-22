@@ -280,6 +280,37 @@ upgrading. For clients of 8899 and 8903 without the hybrid (OpenSSL before 3.5, 
 `tls_inbound_accept_classic`; with it on, the gateway's
 `private_channel_gateway_tls_handshakes_total{group}` shows when it can go off again.
 
+## Mints with more withdrawn than deposited
+
+The escrow indexer now refuses to start when a mint has more withdrawn than deposited, and
+sets the reconciliation halt. Earlier versions read that as nothing owed, which hid the
+missing deposit rows. There is no schema or program change, so rolling back is an image swap.
+
+Before upgrading, look for such mints in the indexer database:
+
+```sql
+-- drill: overdrawn_mints
+SELECT mint, SUM(amount) AS net
+  FROM (SELECT t.mint,
+               CASE WHEN t.transaction_type = 'deposit' THEN t.amount
+                    WHEN t.status = 'completed' OR r.withdrawal_nonce IS NOT NULL
+                    THEN -LEAST(COALESCE(r.amount, t.amount), t.amount)
+                    ELSE 0 END AS amount
+          FROM transactions t
+          LEFT JOIN observed_releases r ON r.withdrawal_nonce = t.withdrawal_nonce) ledger
+ GROUP BY mint
+HAVING SUM(amount) < 0;
+```
+
+If it finds one, do the
+[repair](docs/runbooks/reconciliation_halt_runbook.md#repair-a-ledger-with-more-withdrawn-than-deposited)
+on the old version, then upgrade normally. The old startup check ignores negative totals, so
+in step 9 of the repair rerun the query once the escrow indexer has caught up, before
+starting the operators.
+
+If the escrow indexer didn't start at or before the instance's creation slot, run the escrow
+resync before upgrading, even if the query finds nothing.
+
 ## Rehearsal
 
 Before the first upgrade on a shared environment, rehearse on devnet: deploy N, run a

@@ -27,6 +27,8 @@
 //! 5. A mint whose shortfall (db_expected minus on-chain) exceeds the threshold means the escrow may not cover its liabilities: log an error, emit an alert, and abort startup.
 //!    An escrow checkpoint below the snapshot slot cannot account for recent releases, so the
 //!    comparison is re-read with completed withdrawals counted as released before it is judged.
+//!    A mint withdrawn past its deposits has no usable db_expected, because deposits are missing
+//!    from the DB. That aborts startup and sets the halt, so a restart cannot hide it.
 //! 6. A surplus (on-chain minus db_expected) is benign and attacker-inducible, so it only logs a warning and never blocks; a shortfall within the threshold also just warns.
 //! 7. If all mints balance (or both sides are empty), log info and continue.
 
@@ -42,7 +44,9 @@ use crate::{
             channel_anchor, fetch_escrow_balances_by_mint, fetch_fresh_channel_supply,
             CustodySnapshot, SweepFailure, SUPPLY_REREAD_BUDGET,
         },
-        reconciliation::{insolvency_tolerance_raw, wait_for_ledger, LedgerWait},
+        reconciliation::{
+            freeze_pipelines, insolvency_tolerance_raw, wait_for_ledger, HaltKind, LedgerWait,
+        },
         rpc_util::RpcClientWithRetry,
         RetryConfig,
     },
@@ -53,10 +57,11 @@ use crate::{
     },
     storage::Storage,
 };
+use bigdecimal::BigDecimal;
 use private_channel_confidential::Keys;
 use solana_commitment_config::CommitmentConfig;
 use solana_sdk::pubkey::Pubkey;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -75,9 +80,9 @@ fn startup_tolerance_raw(config: &ReconciliationConfig, custody: u64) -> u64 {
 pub struct MintReconciliation {
     pub mint: String,
     /// Expected balance according to DB: all indexed deposits - released withdrawals.
-    /// Unsigned because it mirrors the escrow ATA balance, itself a u64; a negative
-    /// net is clamped to 0 at the call site so this value stays lossless across the
-    /// full u64 range instead of truncating at i64::MAX.
+    /// Unsigned because it mirrors the escrow ATA balance, itself a u64; a mint with a
+    /// negative net is never judged, so this value stays lossless across the full u64
+    /// range instead of truncating at i64::MAX.
     pub db_expected: u64,
     /// Actual raw token balance in the escrow ATA on-chain.
     pub on_chain_actual: u64,
@@ -285,6 +290,7 @@ pub async fn capture_custody_snapshot(
 /// Configured mints that cannot be judged are held, never compared as public-only custody.
 /// A poisoned mint refuses the boot; a lagging one may need the live indexer to clear, so
 /// it only warns here and keeps the operator's fence closed at runtime.
+/// Both startup paths end here, so an overdrawn ledger sets the halt whichever one ran.
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_against_snapshot(
     config: &ReconciliationConfig,
@@ -296,7 +302,7 @@ pub async fn reconcile_against_snapshot(
     snapshot: &CustodySnapshot,
     confidential_keys: Option<&Keys>,
 ) -> Result<(), IndexerError> {
-    let held = reconcile_snapshot(
+    let result = reconcile_snapshot(
         config,
         program_type,
         storage,
@@ -306,7 +312,17 @@ pub async fn reconcile_against_snapshot(
         snapshot,
         confidential_keys,
     )
-    .await?;
+    .await;
+    // The next start fills in new deposits and could pass without the missing rows, so the
+    // refusal must outlive this process. If the flag never lands, startup still refuses.
+    if let Err(IndexerError::Reconciliation(
+        refusal @ ReconciliationError::WithdrawalsExceedDeposits { .. },
+    )) = &result
+    {
+        let reason = format!("reconciliation halt: {refusal}");
+        freeze_pipelines(storage, &None, &reason, HaltKind::Outage).await;
+    }
+    let held = result?;
     let refused: Vec<String> = held
         .iter()
         .filter(|(_, hold)| !hold.is_transient())
@@ -363,7 +379,7 @@ async fn reconcile_snapshot(
     // against custody that never reflected them.
     let check = judge_confidential_custody(storage, confidential_keys, snapshot).await?;
     let held = check.held.clone();
-    let mint_balances = without_held(
+    let ledger = without_held(
         storage
             .get_mint_balances_for_reconciliation(snapshot.slot)
             .await
@@ -371,16 +387,22 @@ async fn reconcile_snapshot(
         &held,
     );
 
-    let results = build_reconciliation_set(&mint_balances, &check.balances)?;
+    // Same mint universe as the ledger comparison, so a mint is never dropped from the supply
+    // invariant just because it holds nothing on chain.
+    let mints: BTreeSet<String> = ledger
+        .iter()
+        .map(|row| row.mint_address.clone())
+        .chain(check.balances.keys().map(Pubkey::to_string))
+        .collect();
 
-    if results.is_empty() {
+    if mints.is_empty() {
         // Reached only when both the escrow sweep and the DB are genuinely empty, i.e. a truly-first deploy.
         info!("Both on-chain escrow and DB are empty; reconciliation passed (empty state)");
         return Ok(held);
     }
 
     info!(
-        mint_count = results.len(),
+        mint_count = mints.len(),
         "Comparing DB totals against on-chain escrow balances"
     );
 
@@ -393,7 +415,7 @@ async fn reconcile_snapshot(
         rpc_url,
         instance_pda,
         config,
-        &results,
+        &mints,
         snapshot.slot,
         &check,
     )
@@ -411,7 +433,7 @@ async fn reconcile_snapshot(
         .get_committed_checkpoint(&program_key(program_type))
         .await
         .map_err(ReconciliationError::Storage)?;
-    let results = match committed.filter(|&c| c < snapshot.slot) {
+    let ledger = match committed.filter(|&c| c < snapshot.slot) {
         Some(committed) => {
             warn!(
                 committed,
@@ -423,12 +445,14 @@ async fn reconcile_snapshot(
                 .get_mint_balances_for_unpinned_reconciliation(snapshot.slot)
                 .await
                 .map_err(ReconciliationError::Storage)?;
-            build_reconciliation_set(&without_held(unpinned, &held), &check.balances)?
+            without_held(unpinned, &held)
         }
-        None => results,
+        None => ledger,
     };
 
-    classify_and_report(config, &results)?;
+    let set = build_reconciliation_set(&ledger, &check.balances)?;
+    refuse_overdrawn_ledger(config, &set, &held)?;
+    classify_and_report(config, &set.judged)?;
 
     Ok(held)
 }
@@ -649,7 +673,7 @@ async fn measure_supply_breaches(
     escrow_rpc_url: &str,
     instance_pda: &Pubkey,
     config: &ReconciliationConfig,
-    results: &[MintReconciliation],
+    mints: &BTreeSet<String>,
     only: Option<&HashSet<Pubkey>>,
     custody_floor: u64,
     confidential: &ConfidentialCheck<'_>,
@@ -666,18 +690,16 @@ async fn measure_supply_breaches(
     };
     let mut rereads = SUPPLY_REREAD_BUDGET;
 
-    // Same mint universe as the ledger comparison, so a mint is never dropped from the
-    // invariant just because it holds nothing on chain.
-    let mut supplies: Vec<(&MintReconciliation, Pubkey, u64)> = Vec::new();
+    let mut supplies: Vec<(Pubkey, u64)> = Vec::new();
     let mut unread: HashSet<Pubkey> = HashSet::new();
-    for r in results {
-        let mint = r
-            .mint
-            .parse::<Pubkey>()
-            .map_err(|e| ReconciliationError::InvalidPubkey {
-                pubkey: r.mint.clone(),
-                reason: e.to_string(),
-            })?;
+    for mint_address in mints {
+        let mint =
+            mint_address
+                .parse::<Pubkey>()
+                .map_err(|e| ReconciliationError::InvalidPubkey {
+                    pubkey: mint_address.clone(),
+                    reason: e.to_string(),
+                })?;
         if only.is_some_and(|s| !s.contains(&mint)) {
             continue;
         }
@@ -686,11 +708,11 @@ async fn measure_supply_breaches(
             continue;
         };
         match fetch_fresh_channel_supply(channel_rpc, &mint, anchor, &mut rereads).await {
-            Ok((supply, slot)) if slot >= anchor => supplies.push((r, mint, supply)),
+            Ok((supply, slot)) if slot >= anchor => supplies.push((mint, supply)),
             Ok((_, slot)) => {
                 unread.insert(mint);
                 warn!(
-                    mint = %r.mint,
+                    mint = %mint,
                     slot,
                     anchor,
                     "Startup supply invariant: channel supply still behind the channel's newest block"
@@ -699,7 +721,7 @@ async fn measure_supply_breaches(
             Err(e) => {
                 unread.insert(mint);
                 warn!(
-                    mint = %r.mint,
+                    mint = %mint,
                     reason = %e.reason,
                     "Supply invariant: channel supply read failed"
                 );
@@ -717,16 +739,16 @@ async fn measure_supply_breaches(
     let custody = capture_custody_snapshot(escrow_rpc_url, instance_pda, custody_floor).await?;
 
     let mut breaches = Vec::new();
-    for (r, mint, supply) in supplies {
+    for (mint, supply) in supplies {
         let Some(on_chain_custody) = reread_custody(&custody, &mint, confidential).await? else {
-            warn!(mint = %r.mint, "Supply invariant: confidential custody not provable at the re-read");
+            warn!(mint = %mint, "Supply invariant: confidential custody not provable at the re-read");
             unread.insert(mint);
             continue;
         };
         let gap = supply.saturating_sub(on_chain_custody);
         if gap > startup_tolerance_raw(config, on_chain_custody) {
             breaches.push(SupplyBreach {
-                mint: r.mint.clone(),
+                mint: mint.to_string(),
                 key: mint,
                 supply,
                 custody: on_chain_custody,
@@ -757,7 +779,7 @@ async fn check_channel_supply_invariant(
     escrow_rpc_url: &str,
     instance_pda: &Pubkey,
     config: &ReconciliationConfig,
-    results: &[MintReconciliation],
+    mints: &BTreeSet<String>,
     custody_floor: u64,
     confidential: &ConfidentialCheck<'_>,
 ) -> Result<(), IndexerError> {
@@ -781,7 +803,7 @@ async fn check_channel_supply_invariant(
             escrow_rpc_url,
             instance_pda,
             config,
-            results,
+            mints,
             suspects.as_ref(),
             custody_floor,
             confidential,
@@ -883,33 +905,103 @@ async fn check_channel_supply_invariant(
     ))
 }
 
-/// Build the per-mint reconciliation set from the union of (DB mints) and
-/// (on-chain escrow mints). A mint present on only one side compares against 0
-/// on the other; an empty result means both sides are genuinely empty.
+/// The union of (DB mints) and (on-chain escrow mints), split by whether the ledger total
+/// can be compared with custody.
+struct ReconciliationSet {
+    judged: Vec<MintReconciliation>,
+    /// Mints withdrawn past their deposits, with the negative net.
+    overdrawn: Vec<(String, BigDecimal)>,
+}
+
+/// Build the per-mint reconciliation set. A mint present on only one side compares against 0
+/// on the other. A net above u64::MAX is impossible for a real escrow (the ATA balance is a
+/// u64), so it is DB corruption and an error.
 fn build_reconciliation_set(
     db_balances: &[MintDbBalance],
     on_chain_balances: &HashMap<Pubkey, u64>,
-) -> Result<Vec<MintReconciliation>, ReconciliationError> {
+) -> Result<ReconciliationSet, ReconciliationError> {
     // Keyed by mint string so the DB side (String addresses) and on-chain side
     // (Pubkey) merge into one universe; BTreeMap keeps the order deterministic.
     let mut by_mint: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut overdrawn = BTreeMap::new();
 
     for balance in db_balances {
+        let mint = balance.mint_address.clone();
         let net = &balance.total_deposits - &balance.total_withdrawals;
-        by_mint.entry(balance.mint_address.clone()).or_default().0 =
-            net_db_expected(&net, &balance.mint_address)?;
+        match net_to_u64(&net) {
+            NetBalance::Exact(expected) => by_mint.entry(mint).or_default().0 = expected,
+            NetBalance::Negative(net) => {
+                overdrawn.insert(mint, net);
+            }
+            NetBalance::Overflow => {
+                return Err(ReconciliationError::DbBalanceOverflow {
+                    mint,
+                    net: net.to_string(),
+                })
+            }
+        }
     }
 
     for (mint, on_chain) in on_chain_balances {
-        by_mint.entry(mint.to_string()).or_default().1 = *on_chain;
+        let mint = mint.to_string();
+        if !overdrawn.contains_key(&mint) {
+            by_mint.entry(mint).or_default().1 = *on_chain;
+        }
     }
 
-    Ok(by_mint
-        .into_iter()
-        .map(|(mint, (db_expected, on_chain_actual))| {
-            MintReconciliation::new(mint, db_expected, on_chain_actual)
-        })
-        .collect())
+    Ok(ReconciliationSet {
+        judged: by_mint
+            .into_iter()
+            .map(|(mint, (db_expected, on_chain_actual))| {
+                MintReconciliation::new(mint, db_expected, on_chain_actual)
+            })
+            .collect(),
+        overdrawn: overdrawn.into_iter().collect(),
+    })
+}
+
+/// Refuse a ledger with a mint withdrawn past its deposits. This ends the run before the
+/// shortfall and held-mint reports, so it names those mints too.
+fn refuse_overdrawn_ledger(
+    config: &ReconciliationConfig,
+    set: &ReconciliationSet,
+    held: &[(Pubkey, ConfidentialHold)],
+) -> Result<(), ReconciliationError> {
+    if set.overdrawn.is_empty() {
+        return Ok(());
+    }
+    let list = |mints: Vec<String>| {
+        if mints.is_empty() {
+            "none".to_string()
+        } else {
+            mints.join(", ")
+        }
+    };
+    let refusal = ReconciliationError::WithdrawalsExceedDeposits {
+        overdrawn: list(
+            set.overdrawn
+                .iter()
+                .map(|(mint, net)| format!("{mint} (net {net})"))
+                .collect(),
+        ),
+        unchecked: list(
+            held.iter()
+                .map(|(mint, hold)| format!("{mint} ({})", hold.label()))
+                .collect(),
+        ),
+        short: list(
+            set.judged
+                .iter()
+                .filter(|r| r.shortfall() > startup_tolerance_raw(config, r.on_chain_actual))
+                .map(|r| format!("{} (short by {})", r.mint, r.shortfall()))
+                .collect(),
+        ),
+    };
+    error!(
+        reconciliation_alert = true,
+        "RECONCILIATION ALERT: {refusal}"
+    );
+    Err(refusal)
 }
 
 /// Log deposit rows whose mint was not allowed at the deposit's slot.
@@ -931,35 +1023,6 @@ async fn log_orphan_deposit_rows_at_startup(storage: &Storage) {
         Err(e) => {
             warn!("Reconciliation: failed to query orphan deposit ids: {}", e);
         }
-    }
-}
-
-/// Turn a mint's net (deposits - withdrawals) into the expected escrow balance (a u64).
-/// Three cases:
-/// - In range: return it as-is.
-/// - Negative (more withdrawals than deposits): the DB is missing deposit history, so
-///   clamp to 0 and warn. Expected 0 against a real on-chain balance is just a surplus,
-///   which warns but never blocks.
-/// - Above u64::MAX: impossible for a real escrow (the ATA balance is a u64), so treat it
-///   as DB corruption and abort startup.
-fn net_db_expected(
-    net: &bigdecimal::BigDecimal,
-    mint_address: &str,
-) -> Result<u64, ReconciliationError> {
-    match net_to_u64(net) {
-        NetBalance::Exact(v) => Ok(v),
-        NetBalance::Negative => {
-            warn!(
-                mint = mint_address,
-                net = %net,
-                "Withdrawals exceed deposits; treating expected escrow balance as 0"
-            );
-            Ok(0)
-        }
-        NetBalance::Overflow => Err(ReconciliationError::DbBalanceOverflow {
-            mint: mint_address.to_string(),
-            net: net.to_string(),
-        }),
     }
 }
 
@@ -1106,36 +1169,6 @@ mod tests {
         let d = make_result("mint", u64::MAX, 0);
         assert_eq!(d.shortfall(), u64::MAX);
         assert_eq!(d.surplus(), 0);
-    }
-
-    // =========================================================================
-    // net_db_expected tests
-    // =========================================================================
-
-    #[test]
-    fn net_db_expected_clamps_negative_to_zero() {
-        // Withdrawals exceeding deposits is an impossible-in-a-healthy-system
-        // state; the net is clamped to 0 so a corrupt over-withdrawn mint reads
-        // as expected balance 0 and surfaces as a mismatch, not a wrap.
-        let net = bigdecimal::BigDecimal::from(-50);
-        assert_eq!(net_db_expected(&net, "mint").unwrap(), 0);
-    }
-
-    #[test]
-    fn net_db_expected_passes_full_u64_range() {
-        let net = bigdecimal::BigDecimal::from(u64::MAX);
-        assert_eq!(net_db_expected(&net, "mint").unwrap(), u64::MAX);
-    }
-
-    #[test]
-    fn net_db_expected_over_u64_is_a_hard_error() {
-        // A net above u64::MAX cannot back a real escrow ATA (itself a u64), so it
-        // is a corrupt-DB signal and must fail the startup gate, not return a value.
-        let net = bigdecimal::BigDecimal::from(u64::MAX) + bigdecimal::BigDecimal::from(1);
-        assert!(matches!(
-            net_db_expected(&net, "mint"),
-            Err(ReconciliationError::DbBalanceOverflow { .. })
-        ));
     }
 
     // =========================================================================
@@ -1340,16 +1373,41 @@ mod tests {
 
     #[test]
     fn union_empty_both_sides_is_empty() {
-        assert!(build_reconciliation_set(&[], &HashMap::new())
-            .unwrap()
-            .is_empty());
+        let set = build_reconciliation_set(&[], &HashMap::new()).unwrap();
+        assert!(set.judged.is_empty());
+        assert!(set.overdrawn.is_empty());
+    }
+
+    /// A mint withdrawn past its deposits has no usable ledger total, so it is set aside
+    /// even when it holds custody, never judged as owing 0.
+    #[test]
+    fn union_sets_aside_a_mint_withdrawn_past_its_deposits() {
+        let mint = Pubkey::new_unique();
+        let set = build_reconciliation_set(
+            &[db_balance(&mint.to_string(), 100, 150)],
+            &HashMap::from([(mint, 1234u64)]),
+        )
+        .unwrap();
+        assert!(set.judged.is_empty());
+        assert_eq!(
+            set.overdrawn,
+            vec![(mint.to_string(), bigdecimal::BigDecimal::from(-50))]
+        );
+    }
+
+    #[test]
+    fn union_keeps_a_ledger_total_at_the_top_of_the_u64_range() {
+        let set = build_reconciliation_set(&[db_balance("MintAAAA", u64::MAX, 0)], &HashMap::new())
+            .unwrap();
+        assert_eq!(set.judged[0].db_expected, u64::MAX);
     }
 
     #[test]
     fn union_db_only_mint_compares_against_zero_on_chain() {
         let results =
             build_reconciliation_set(&[db_balance("MintAAAA", 1000, 200)], &HashMap::new())
-                .unwrap();
+                .unwrap()
+                .judged;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].mint, "MintAAAA");
         assert_eq!(results[0].db_expected, 800);
@@ -1362,7 +1420,7 @@ mod tests {
     fn union_on_chain_only_mint_compares_against_zero_db() {
         let mint = Pubkey::new_unique();
         let on_chain = HashMap::from([(mint, 1234u64)]);
-        let results = build_reconciliation_set(&[], &on_chain).unwrap();
+        let results = build_reconciliation_set(&[], &on_chain).unwrap().judged;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].mint, mint.to_string());
         assert_eq!(results[0].db_expected, 0);
@@ -1376,7 +1434,9 @@ mod tests {
         let mint = Pubkey::new_unique();
         let on_chain = HashMap::from([(mint, 1000u64)]);
         let results =
-            build_reconciliation_set(&[db_balance(&mint.to_string(), 1000, 0)], &on_chain).unwrap();
+            build_reconciliation_set(&[db_balance(&mint.to_string(), 1000, 0)], &on_chain)
+                .unwrap()
+                .judged;
         assert_eq!(results.len(), 1, "same mint must merge to one entry");
         assert_eq!(results[0].shortfall(), 0);
         assert_eq!(results[0].surplus(), 0);
@@ -1389,7 +1449,8 @@ mod tests {
         let on_chain = HashMap::from([(chain_mint, 700u64)]);
         let results =
             build_reconciliation_set(&[db_balance(&db_mint.to_string(), 500, 0)], &on_chain)
-                .unwrap();
+                .unwrap()
+                .judged;
         assert_eq!(results.len(), 2, "union must contain both mints");
     }
 
@@ -1975,6 +2036,146 @@ mod tests {
             ),
             "supply over custody must block whatever the ledger: {result:?}"
         );
+    }
+
+    /// The mints an overdrawn-ledger refusal names: (overdrawn, unchecked, short).
+    fn overdrawn_refusal(result: Result<(), IndexerError>) -> (String, String, String) {
+        match result {
+            Err(IndexerError::Reconciliation(ReconciliationError::WithdrawalsExceedDeposits {
+                overdrawn,
+                unchecked,
+                short,
+            })) => (overdrawn, unchecked, short),
+            other => panic!("expected WithdrawalsExceedDeposits, got: {other:?}"),
+        }
+    }
+
+    /// Withdrawals above deposits mean deposits are missing, so what the escrow owes is
+    /// unknown and the boot stops, with or without custody. Supply above custody is the
+    /// graver finding and is reported first.
+    #[tokio::test]
+    async fn withdrawals_above_deposits_refuse_startup() {
+        for custody in [0, 500] {
+            let mut server = mockito::Server::new_async().await;
+            let seed = Pubkey::new_unique();
+            let mint = Pubkey::new_unique();
+            mock_escrow_sweep(&mut server, &seed, &[(mint.to_string(), custody)]).await;
+            mock_channel_supply(&mut server, custody).await;
+            let mock_storage = MockStorage::new();
+            mock_storage.set_mint_balances(vec![make_mint_balance(&mint.to_string(), 100, 150)]);
+            let storage = Storage::Mock(mock_storage);
+            let url = server.url();
+
+            let result = run_no_backfill(&url, &url, &storage, &seed).await;
+            let (overdrawn, unchecked, short) = overdrawn_refusal(result);
+            assert_eq!(overdrawn, format!("{mint} (net -50)"), "custody {custody}");
+            assert_eq!((unchecked.as_str(), short.as_str()), ("none", "none"));
+
+            server.reset();
+            mock_escrow_sweep(&mut server, &seed, &[(mint.to_string(), custody)]).await;
+            mock_channel_supply(&mut server, custody + 1).await;
+            let result = run_no_backfill(&url, &url, &storage, &seed).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(IndexerError::Reconciliation(
+                        ReconciliationError::SupplyExceedsCustody { .. }
+                    ))
+                ),
+                "custody {custody}: {result:?}"
+            );
+        }
+    }
+
+    /// A restart pulls in new deposits, which can cover the gap without restoring the missing
+    /// rows. The refusal therefore sets the halt on both startup paths, riding out failed
+    /// writes, and a later clean start leaves it set. An insolvency halt is never replaced.
+    #[tokio::test]
+    async fn a_refused_overdrawn_ledger_halts_past_a_later_clean_start() {
+        let insolvency = "mint X insolvent";
+        for (backfilled, prior_halt) in [(false, None), (true, None), (true, Some(insolvency))] {
+            let mut server = mockito::Server::new_async().await;
+            let seed = Pubkey::new_unique();
+            let mint = Pubkey::new_unique();
+            mock_escrow_sweep(&mut server, &seed, &[(mint.to_string(), 500)]).await;
+            mock_channel_supply(&mut server, 0).await;
+            let mock_storage = MockStorage::new();
+            if let Some(reason) = prior_halt {
+                mock_storage.set_reconciliation_halt(reason).await.unwrap();
+            }
+            mock_storage.set_mint_balances(vec![make_mint_balance(&mint.to_string(), 100, 150)]);
+            mock_storage.set_fail_times("set_outage_halt", 2);
+            let storage = Storage::Mock(mock_storage.clone());
+            let url = server.url();
+            let start = || async {
+                if !backfilled {
+                    return run_no_backfill(&url, &url, &storage, &seed).await;
+                }
+                let snapshot = capture_custody_snapshot(&url, &seed, 0).await.unwrap();
+                reconcile_against_snapshot(
+                    &ReconciliationConfig::default(),
+                    ProgramType::Escrow,
+                    &storage,
+                    &url,
+                    Some(&url),
+                    &seed,
+                    &snapshot,
+                    None,
+                )
+                .await
+            };
+
+            overdrawn_refusal(start().await);
+            mock_storage.set_mint_balances(vec![make_mint_balance(&mint.to_string(), 400, 150)]);
+            let restarted = start().await;
+            assert!(
+                restarted.is_ok(),
+                "new deposits hide the gap: {restarted:?}"
+            );
+
+            let halt = storage.is_reconciliation_halted().await.unwrap();
+            let halt = halt.expect("the halt outlives the restart");
+            match prior_halt {
+                Some(reason) => assert_eq!(halt.reason, reason),
+                None => {
+                    assert!(!halt.insolvency);
+                    assert!(
+                        halt.reason.contains(&format!("{mint} (net -50)")),
+                        "{}",
+                        halt.reason
+                    );
+                }
+            }
+        }
+    }
+
+    /// Behind the snapshot, completed withdrawals stand in for releases not yet recorded. The
+    /// refusal is judged on that same read, so a healthy mint is not listed as short.
+    #[tokio::test]
+    async fn an_overdrawn_refusal_lists_no_shortfall_the_lagging_ledger_explains() {
+        let mut server = mockito::Server::new_async().await;
+        let seed = Pubkey::new_unique();
+        let (overdrawn_mint, lagging_mint) = (Pubkey::new_unique(), Pubkey::new_unique());
+        mock_escrow_sweep(&mut server, &seed, &[(lagging_mint.to_string(), 900)]).await;
+        mock_channel_supply(&mut server, 0).await;
+        let rows = |released| {
+            vec![
+                make_mint_balance(&overdrawn_mint.to_string(), 100, 150),
+                make_mint_balance(&lagging_mint.to_string(), 1000, released),
+            ]
+        };
+        let mock_storage = MockStorage::new();
+        mock_storage.set_mint_balances(rows(0));
+        mock_storage.set_unpinned_mint_balances(rows(100));
+        // mock_escrow_sweep answers at slot 100.
+        mock_storage.set_checkpoint(&program_key(ProgramType::Escrow), 99);
+        let storage = Storage::Mock(mock_storage);
+        let url = server.url();
+
+        let result = run_no_backfill(&url, &url, &storage, &seed).await;
+        let (overdrawn, _, short) = overdrawn_refusal(result);
+        assert_eq!(overdrawn, format!("{overdrawn_mint} (net -50)"));
+        assert_eq!(short, "none");
     }
 
     #[tokio::test]
@@ -3314,13 +3515,15 @@ mod tests {
     // confidential custody at startup and in a manual run
     // =========================================================================
 
-    /// Sweep with one configured Token-2022 escrow ATA holding `public` plus `balances`.
+    /// Sweep with one configured Token-2022 escrow ATA holding `public` plus `balances`, and
+    /// one SPL Token ATA per `spl_entries`.
     async fn mock_confidential_sweep(
         server: &mut mockito::Server,
         instance: &Pubkey,
         mint: &Pubkey,
         public: u64,
         balances: &crate::operator::escrow_sweep::ConfidentialBalances,
+        spl_entries: &[(String, u64)],
     ) {
         use crate::operator::escrow_sweep::tests::{
             account_with_confidential, keyed_token2022_account,
@@ -3330,12 +3533,16 @@ mod tests {
                 r#"{{"jsonrpc":"2.0","result":{{"context":{{"slot":100}},"value":[{value}]}},"id":1}}"#
             )
         };
+        let spl_accounts: Vec<String> = spl_entries
+            .iter()
+            .map(|(mint, amount)| token_account_entry(instance, mint, *amount))
+            .collect();
         mock_anchor(server, 100).await;
         server
             .mock("POST", "/")
             .match_body(mockito::Matcher::Regex(spl_token::id().to_string()))
             .with_status(200)
-            .with_body(body(String::new()))
+            .with_body(body(spl_accounts.join(",")))
             .create_async()
             .await;
         server
@@ -3382,7 +3589,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let seed = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
-        mock_confidential_sweep(&mut server, &seed, &mint, 900, balances).await;
+        mock_confidential_sweep(&mut server, &seed, &mint, 900, balances, &[]).await;
         mock_channel_supply(&mut server, liability).await;
         let config = ReconciliationConfig {
             mismatch_threshold_raw: 0,
@@ -3474,6 +3681,66 @@ mod tests {
                 ),
                 "{reason}: {manual:?}"
             );
+        }
+    }
+
+    /// The refusal stops at the overdrawn ledger, so it names the mints it hides: one that was
+    /// never checked and one short of custody. Only startup halts; a manual run is read-only.
+    #[tokio::test]
+    async fn an_overdrawn_refusal_names_the_held_and_short_mints_it_hides() {
+        use crate::operator::confidential_custody::tests::stale_aes_unreadable_gap;
+        let keys = private_channel_confidential::test_support::keys();
+        let (overdrawn_mint, held_mint, short_mint) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let seed = Pubkey::new_unique();
+        let mut server = mockito::Server::new_async().await;
+        mock_confidential_sweep(
+            &mut server,
+            &seed,
+            &held_mint,
+            900,
+            &stale_aes_unreadable_gap(&keys),
+            &[(short_mint.to_string(), 900)],
+        )
+        .await;
+        mock_channel_supply(&mut server, 0).await;
+        let url = server.url();
+        let config = ReconciliationConfig::default();
+
+        for manual in [false, true] {
+            let mock_storage = MockStorage::new();
+            mock_storage.set_mint_balances(vec![
+                make_mint_balance(&overdrawn_mint.to_string(), 100, 150),
+                make_mint_balance(&held_mint.to_string(), 5000, 0),
+                make_mint_balance(&short_mint.to_string(), 1000, 0),
+            ]);
+            mock_storage.set_checkpoint(&program_key(ProgramType::Escrow), 100);
+            let storage = Arc::new(Storage::Mock(mock_storage));
+            let result = if manual {
+                run_manual_reconciliation(&config, &storage, &url, Some(&url), &seed, Some(&keys))
+                    .await
+            } else {
+                run_startup_reconciliation(
+                    &config,
+                    ProgramType::Escrow,
+                    &storage,
+                    &url,
+                    Some(&url),
+                    &seed,
+                    Some(&keys),
+                )
+                .await
+            };
+
+            let (overdrawn, unchecked, short) = overdrawn_refusal(result);
+            assert_eq!(overdrawn, format!("{overdrawn_mint} (net -50)"));
+            assert_eq!(unchecked, format!("{held_mint} (stale_aes)"));
+            assert_eq!(short, format!("{short_mint} (short by 100)"));
+            let halt = storage.is_reconciliation_halted().await.unwrap();
+            assert_eq!(halt.is_none(), manual, "manual {manual}: {halt:?}");
         }
     }
 

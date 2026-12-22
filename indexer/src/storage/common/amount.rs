@@ -50,12 +50,13 @@ fn u64_from_big_decimal(value: &BigDecimal) -> Result<u64, BoxDynError> {
 /// Outcome of converting a reconciliation net (deposits - withdrawals) to a u64.
 /// A real net equals an escrow ATA balance, itself a u64, so neither a negative
 /// nor an over-u64 net can occur in a healthy system; both are corruption signals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetBalance {
     /// The net is a valid non-negative u64.
     Exact(u64),
-    /// Withdrawals exceeded deposits; the caller should treat the net as 0.
-    Negative,
+    /// Withdrawals exceeded deposits by this (negative) net: deposits are missing, so what
+    /// is owed is unknown, never 0.
+    Negative(BigDecimal),
     /// The net exceeded u64::MAX; the caller should treat it as a mismatch signal.
     Overflow,
 }
@@ -66,7 +67,7 @@ pub enum NetBalance {
 pub fn net_to_u64(net: &BigDecimal) -> NetBalance {
     use bigdecimal::Zero;
     if net < &BigDecimal::zero() {
-        return NetBalance::Negative;
+        return NetBalance::Negative(net.clone());
     }
     match net.to_u64() {
         Some(v) => NetBalance::Exact(v),
