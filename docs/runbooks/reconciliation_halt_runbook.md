@@ -553,9 +553,12 @@ from the chain. Follow every step in order.
 **Exception: a restored database with backfill off.** The escrow indexer can refuse with no
 rows missing: it counts withdrawals completed since the restore, but not yet the deposits
 above its checkpoint. Its log then also says `Ledger is behind the custody snapshot`. Start it
-once with `indexer.backfill.enabled = true`. If it passes, clear the halt with the SQL in
-[Recover](#recover-only-after-backing-is-confirmed) and restart both operators. If it refuses
-over a negative total again, follow the steps below.
+once with `indexer.backfill.enabled = true`. If it logs `Reconciliation passed` and no warning
+names a negative mint, custody matches the ledger exactly, so no deposits are missing: clear
+the halt with the SQL in [Recover](#recover-only-after-backing-is-confirmed) and restart both
+operators. Otherwise follow the steps below. Backfill cannot restore rows missing below the
+checkpoint, and a start that passes without them warns that the escrow holds more than the
+database expects.
 
 ### 1. Set a halt, then rule out a drain
 
