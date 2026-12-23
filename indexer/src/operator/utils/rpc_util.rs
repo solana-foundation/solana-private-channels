@@ -533,8 +533,9 @@ impl RpcClientWithRetry {
         .await
     }
 
-    /// Simulate a signed v1 transaction at confirmed, no older than `min_context_slot`. The
-    /// result comes with the slot it was simulated at.
+    /// Simulate a signed v1 transaction at confirmed, no older than `min_context_slot`: an
+    /// answer below it is an error, as in `get_account_with_context_min_slot`. The result
+    /// comes with the slot it was simulated at.
     pub async fn simulate_versioned_transaction(
         &self,
         transaction: &solana_sdk::transaction::VersionedTransaction,
@@ -553,9 +554,14 @@ impl RpcClientWithRetry {
             "simulate_versioned_transaction",
             RetryPolicy::Idempotent,
             || async {
-                self.rpc_client
+                let response = self
+                    .rpc_client
                     .simulate_transaction_with_config(transaction, config.clone())
-                    .await
+                    .await?;
+                if let Some(min) = min_context_slot.filter(|&min| response.context.slot < min) {
+                    return Err(below_min_context_slot(response.context.slot, min));
+                }
+                Ok::<_, client_error::Error>(response)
             },
         )
         .await

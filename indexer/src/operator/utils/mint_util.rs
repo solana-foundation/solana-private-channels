@@ -782,12 +782,13 @@ impl MintCache {
     }
 }
 
-/// The mint's auditor and the fee in force at the current epoch, with the slot the epoch was
-/// read at. `None` when the mint has no confidential extension, which no configured escrow
+/// The mint's auditor and the fee in force at the current epoch, with the slot of the last
+/// read. `None` when the mint has no confidential extension, which no configured escrow
 /// account can have.
 ///
 /// Both are read at confirmed, where the proofs built from them are simulated: the mint no
-/// older than `min_slot`, the epoch no older than the mint.
+/// older than `min_slot`, the epoch no older than the mint. The epoch only picks the fee, so
+/// it is read only for a mint that has one.
 pub async fn read_confidential_mint_params(
     rpc: &RpcClientWithRetry,
     mint: &Pubkey,
@@ -802,6 +803,12 @@ pub async fn read_confidential_mint_params(
     let account = response
         .value
         .ok_or(AccountError::TargetMintMissing { pubkey: *mint })?;
+    let Some(params) = decode_confidential_mint(&account.data, 0) else {
+        return Ok(None);
+    };
+    if params.fee.is_none() {
+        return Ok(Some((params, mint_slot)));
+    }
     let epoch_info = rpc
         .with_retry("get_epoch_info", RetryPolicy::Idempotent, || async {
             let epoch_info = rpc
@@ -1532,12 +1539,73 @@ mod tests {
             .await;
     }
 
+    /// A confidential mint with a fee, the only kind that needs the epoch.
+    fn fee_mint() -> Vec<u8> {
+        let fee = ReleaseFee {
+            basis_points: 50,
+            maximum_fee: 1_000,
+            withdraw_withheld_pubkey: [1; 32],
+        };
+        confidential_fixtures::confidential_mint(None, Some(fee))
+    }
+
+    /// The epoch only picks the fee, so a node that cannot give a recent one does not hold a
+    /// mint that has none.
+    #[tokio::test]
+    async fn a_mint_with_no_fee_does_not_need_the_epoch() {
+        use confidential_fixtures::{confidential_mint, rpc_account};
+        let mint_slot = 20;
+        let account = rpc_account(
+            &spl_token_2022::ID,
+            &confidential_mint(None, None),
+            mint_slot,
+        );
+        let mut server = mockito::Server::new_async().await;
+        for (method, result) in [
+            ("getAccountInfo", account),
+            (
+                "getEpochInfo",
+                serde_json::json!({
+                    "absoluteSlot": mint_slot - 1, "blockHeight": 20, "epoch": 3,
+                    "slotIndex": 20, "slotsInEpoch": 432000, "transactionCount": 0}),
+            ),
+        ] {
+            server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::PartialJson(
+                    serde_json::json!({"method": method}),
+                ))
+                .with_body(
+                    serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string(),
+                )
+                .create_async()
+                .await;
+        }
+        let rpc = RpcClientWithRetry::with_retry_config(
+            server.url(),
+            RetryConfig {
+                max_attempts: 1,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(2),
+            },
+            CommitmentConfig::confirmed(),
+        );
+
+        let params = read_confidential_mint_params(&rpc, &Pubkey::new_unique(), 10).await;
+
+        let no_fee = ConfidentialMintParams {
+            auditor: None,
+            fee: None,
+        };
+        assert_eq!(params.unwrap(), Some((no_fee, mint_slot)));
+    }
+
     /// One failed `getEpochInfo` is retried like every other read of the release path.
     #[tokio::test]
     async fn confidential_mint_params_retry_a_failed_epoch_read() {
-        use confidential_fixtures::{confidential_mint, rpc_account};
+        use confidential_fixtures::rpc_account;
         let mut server = mockito::Server::new_async().await;
-        let account = rpc_account(&spl_token_2022::ID, &confidential_mint(None, None), 20);
+        let account = rpc_account(&spl_token_2022::ID, &fee_mint(), 20);
         server
             .mock("POST", "/")
             .match_body(mockito::Matcher::PartialJson(
@@ -1586,13 +1654,9 @@ mod tests {
     /// refused and read again.
     #[tokio::test]
     async fn an_epoch_older_than_the_mint_is_read_again() {
-        use confidential_fixtures::{confidential_mint, rpc_account};
+        use confidential_fixtures::rpc_account;
         let mint_slot = 20;
-        let account = rpc_account(
-            &spl_token_2022::ID,
-            &confidential_mint(None, None),
-            mint_slot,
-        );
+        let account = rpc_account(&spl_token_2022::ID, &fee_mint(), mint_slot);
         let mut server = mockito::Server::new_async().await;
         server
             .mock("POST", "/")
@@ -1642,8 +1706,8 @@ mod tests {
     /// are read there too, whatever commitment the client uses.
     #[tokio::test]
     async fn the_mint_and_the_epoch_are_read_at_confirmed() {
-        use confidential_fixtures::{confidential_mint, rpc_account};
-        let account = rpc_account(&spl_token_2022::ID, &confidential_mint(None, None), 20);
+        use confidential_fixtures::rpc_account;
+        let account = rpc_account(&spl_token_2022::ID, &fee_mint(), 20);
         let commitments = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = commitments.clone();
         let mut server = mockito::Server::new_async().await;

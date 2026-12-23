@@ -305,8 +305,10 @@ pending. Public funds of the mint may cover it.
    (no row until its first transaction on the mint lands). A request left `sent`
    becomes `completed` once its transaction finalizes successfully, and `failed` once it
    finalizes with an error or its blockhash expired and the signature is absent from
-   history; until then it stays `sent`. A request the sender refuses before sending ends
-   `refused`.
+   history; until then it stays `sent`. If the send was refused because the node was
+   behind, the request goes back to `pending` instead of `failed` and runs again with the
+   same id, unless the sender restarted in between. A request the sender refuses before
+   sending ends `refused`.
 2. Re-arm the row. Or release publicly if the public balance covers it.
 
 On a confidential-only mint the public balance is always 0, so neither step works: all
@@ -359,10 +361,11 @@ until one lands.
 
 The escrow (30, 31 or 33) or Token-2022 (26, 27, 32 or 33) refused the release's
 proofs on every rebuild of the stale-proof budget. Refusals count across waits in
-`pending`; a sender restart starts the count again. Each rebuild reads state at least as
-new as the last refusal, so an RPC node that is behind makes the row wait instead.
-Something other than the sender keeps changing the escrow's available balance, or the RPC
-nodes keep answering at different slots.
+`pending`; a sender restart starts the count again. Each rebuild after a counted refusal
+reads state at least as new as that refusal, so an RPC node that is behind makes the row
+wait instead. A refusal by the node taking the send is not counted: the row is held and
+retried. Something other than the sender keeps changing the escrow's available balance, or
+the RPC nodes keep answering at different slots.
 
 1. Check `operator-private-channel` logs for the mint around the row's
    `updated_at`, and that only one withdraw operator runs against the database.
@@ -375,9 +378,9 @@ nodes keep answering at different slots.
 A release with an earlier journaled attempt could not send its next attempt for 30
 minutes: every try failed before broadcast (the escrow account or mint could not be read,
 no candidate available balance opened, a blockhash fetch or signing failed, the
-simulation could not answer, or the RPC kept answering "minimum context slot not
-reached"). The sender held the row `processing`, refreshing its lease so recovery left it
-alone, and retried with backoff the whole time, spending no proof rebuild or retry; the journal gate then proved no attempt landed. Nothing
+simulation could not answer, the RPC kept answering "minimum context slot not
+reached", or the node taking the send refused a release the simulation had passed). The
+sender held the row `processing`, refreshing its lease so recovery left it alone, and retried with backoff the whole time, spending no proof rebuild or retry; the journal gate then proved no attempt landed. Nothing
 refused the release on chain.
 
 1. Check `operator-private-channel` logs for the nonce: `Confidential release held in the

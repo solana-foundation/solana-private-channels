@@ -3620,16 +3620,6 @@ mod tests {
         let instance = ps.release_funds_state.as_ref().unwrap().instance_pda;
         let escrow_ata =
             get_associated_token_address_with_program_id(&instance, &mint, &spl_token_2022::id());
-        // The lagging backend's view: nothing deposited yet.
-        server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::Regex(
-                r#""method"\s*:\s*"getTokenAccountBalance""#.into(),
-            ))
-            .with_body(
-                r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":{"amount":"0","decimals":6,"uiAmount":0.0,"uiAmountString":"0"}}}"#,
-            )
-            .create();
         mock_account_read_at_slot(
             &mut server,
             &escrow_ata,

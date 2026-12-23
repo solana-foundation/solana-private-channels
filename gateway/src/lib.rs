@@ -3007,7 +3007,16 @@ mod tests {
 
     /// `sendTransaction` params carrying one WithdrawFunds signed by `withdrawer`.
     fn withdraw_params(withdrawer: &Keypair) -> Value {
-        let instruction = WithdrawFundsBuilder::new()
+        withdraw_params_to(withdrawer, None)
+    }
+
+    /// `withdraw_params`, paying `destination` when given.
+    fn withdraw_params_to(withdrawer: &Keypair, destination: Option<Pubkey>) -> Value {
+        let mut builder = WithdrawFundsBuilder::new();
+        if let Some(destination) = destination {
+            builder.destination(destination);
+        }
+        let instruction = builder
             .user(withdrawer.pubkey())
             .mint(Pubkey::new_unique())
             .token_account(Pubkey::new_unique())
@@ -3230,16 +3239,18 @@ mod tests {
         assert_eq!(mainnet_requests.load(Ordering::SeqCst), 1);
     }
 
-    /// A Mainnet stub answering `instance` with an instance that whitelists
-    /// withdrawals, the Clock with `clock`, and every other key with a whitelist entry
-    /// when `withdrawer_listed`, or no account.
+    /// A Mainnet stub answering `instance` with an instance that whitelists withdrawals
+    /// when `withdrawals_whitelisted`, the Clock with one of `clocks` per read, the last one
+    /// from then on, and every other key with a whitelist entry when `withdrawer_listed`, or
+    /// no account.
     async fn start_mainnet_stub(
         instance: Pubkey,
+        withdrawals_whitelisted: bool,
         withdrawer_listed: bool,
-        clock: Value,
+        clocks: Vec<Value>,
     ) -> SocketAddr {
-        let accounts: Value =
-            serde_json::from_str(mainnet_accounts(true, withdrawer_listed)).unwrap();
+        let accounts = mainnet_accounts(withdrawals_whitelisted, withdrawer_listed);
+        let accounts: Value = serde_json::from_str(accounts).unwrap();
         let instance_account = accounts["result"]["value"][0].clone();
         let entry = accounts["result"]["value"][1].clone();
         let clock_address = solana_sdk::sysvar::clock::ID.to_string();
@@ -3248,9 +3259,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
+            let mut answered = 0;
             while let Ok(Ok((mut stream, _))) =
                 tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
             {
+                let clock = &clocks[answered.min(clocks.len() - 1)];
+                answered += 1;
                 let mut buf = vec![0u8; 8192];
                 let read = stream.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..read]).to_string();
@@ -3297,7 +3311,8 @@ mod tests {
             .install_default()
             .ok();
         let instance = Pubkey::new_unique();
-        let mainnet = start_mainnet_stub(instance, false, clock_account(Duration::ZERO)).await;
+        let clocks = vec![clock_account(Duration::ZERO)];
+        let mainnet = start_mainnet_stub(instance, true, false, clocks).await;
         let whitelist = WithdrawWhitelist::from_config(
             Some(&format!("http://{mainnet}")),
             Some(&instance.to_string()),
@@ -3334,15 +3349,22 @@ mod tests {
         assert_eq!(verdict, Verdict::Refused(second.pubkey()));
     }
 
-    /// What the check says of one withdrawal by `withdrawer`, when Mainnet answers with
-    /// `clock` and the wallet's entry exists only when `listed`.
-    async fn verdict_on(withdrawer: &Keypair, listed: bool, clock: Value) -> Verdict {
+    /// What the check says of two withdrawals in a row, when Mainnet answers as
+    /// `start_mainnet_stub` says. It allows one read per clock, so with a single clock the
+    /// second verdict comes from the cache.
+    async fn verdicts_on(
+        withdrawals: [Value; 2],
+        whitelisted: bool,
+        listed: bool,
+        clocks: Vec<Value>,
+    ) -> [Verdict; 2] {
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
         let instance = Pubkey::new_unique();
-        let mainnet = start_mainnet_stub(instance, listed, clock).await;
-        let reads = Quota::per_second(NonZeroU32::new(1).unwrap());
+        let reads = u32::try_from(clocks.len()).unwrap();
+        let reads = Quota::per_hour(NonZeroU32::new(reads).unwrap());
+        let mainnet = start_mainnet_stub(instance, whitelisted, listed, clocks).await;
         let whitelist = WithdrawWhitelist::from_config(
             Some(&format!("http://{mainnet}")),
             Some(&instance.to_string()),
@@ -3355,32 +3377,68 @@ mod tests {
             Gateway::new("http://w".into(), "http://r".into(), "*".into(), None, None).client;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let caller: IpAddr = "10.0.0.1".parse().unwrap();
-        whitelist
-            .check(&client, &withdraw_params(withdrawer), deadline, caller)
-            .await
+        let [first, second] = withdrawals;
+        [
+            whitelist.check(&client, &first, deadline, caller).await,
+            whitelist.check(&client, &second, deadline, caller).await,
+        ]
     }
 
     #[tokio::test]
     async fn a_recent_mainnet_answer_allows_a_listed_wallet() {
-        let clock = clock_account(Duration::ZERO);
-        let verdict = verdict_on(&Keypair::new(), true, clock).await;
-        assert_eq!(verdict, Verdict::Allowed);
+        let withdrawal = withdraw_params(&Keypair::new());
+        let clocks = vec![clock_account(Duration::ZERO)];
+        let verdicts = verdicts_on([withdrawal.clone(), withdrawal], true, true, clocks).await;
+        assert_eq!(verdicts, [Verdict::Allowed, Verdict::Allowed]);
     }
 
     // An old answer cannot vouch for a wallet, so its withdrawal is forwarded with a
-    // warning. Its refusal stands: a refused withdrawal can be sent again, a forwarded one
-    // is burned.
+    // warning, from the cache too. Its refusal stands: a refused withdrawal can be sent
+    // again, a forwarded one is burned.
     #[tokio::test]
     async fn an_old_mainnet_answer_refuses_but_does_not_allow() {
         for clock in [clock_account(Duration::from_secs(60)), Value::Null] {
             let withdrawer = Keypair::new();
+            let withdrawal = withdraw_params(&withdrawer);
+            let withdrawals = [withdrawal.clone(), withdrawal];
+            let clocks = vec![clock];
 
-            let verdict = verdict_on(&withdrawer, false, clock.clone()).await;
-            assert_eq!(verdict, Verdict::Refused(withdrawer.pubkey()));
+            let refused = verdicts_on(withdrawals.clone(), true, false, clocks.clone()).await;
+            for verdict in refused {
+                assert_eq!(verdict, Verdict::Refused(withdrawer.pubkey()));
+            }
 
-            let verdict = verdict_on(&withdrawer, true, clock).await;
-            assert!(matches!(verdict, Verdict::Unchecked(_)), "got: {verdict:?}");
+            let [read, cached] = verdicts_on(withdrawals, true, true, clocks).await;
+            assert!(matches!(read, Verdict::Unchecked(_)), "got: {read:?}");
+            assert_eq!(cached, read);
         }
+    }
+
+    // Bob's entry was cached from an old answer. The node catches up, and he withdraws to
+    // Carol: her entry is read fresh, but his still comes from the old answer.
+    #[tokio::test]
+    async fn a_fresh_read_does_not_vouch_for_an_old_cached_entry() {
+        let bob = Keypair::new();
+        let carol = Pubkey::new_unique();
+        let withdrawals = [withdraw_params(&bob), withdraw_params_to(&bob, Some(carol))];
+        let clocks = vec![
+            clock_account(Duration::from_secs(60)),
+            clock_account(Duration::ZERO),
+        ];
+        let [old, mixed] = verdicts_on(withdrawals, true, true, clocks).await;
+        assert!(matches!(old, Verdict::Unchecked(_)), "got: {old:?}");
+        assert_eq!(mixed, old);
+    }
+
+    // An old answer that says withdrawals are not whitelisted vouches for no wallet either,
+    // and the cache answers with it for every wallet.
+    #[tokio::test]
+    async fn an_old_answer_with_the_whitelist_off_does_not_allow() {
+        let withdrawals = [Keypair::new(), Keypair::new()].map(|wallet| withdraw_params(&wallet));
+        let clocks = vec![clock_account(Duration::from_secs(60))];
+        let [read, cached] = verdicts_on(withdrawals, false, false, clocks).await;
+        assert!(matches!(read, Verdict::Unchecked(_)), "got: {read:?}");
+        assert_eq!(cached, read);
     }
 
     /// A method missing from KNOWN_RPC_METHODS still routes, but its RPC metrics

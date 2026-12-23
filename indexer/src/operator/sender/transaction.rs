@@ -1127,33 +1127,33 @@ pub(super) async fn handle_nonce_already_used(
     signature: Signature,
     storage_tx: &mpsc::Sender<TransactionStatusUpdate>,
 ) -> Option<Signature> {
-    let mut signatures = ctx
-        .withdrawal_nonce
-        .and_then(|nonce| state.pending_signatures.get(&nonce).cloned())
-        .unwrap_or_default();
-
-    // The in-memory stash is empty after a restart, but every release persists
-    // its signature before broadcast, so the durable record can still say which
-    // of our sends consumed the nonce. Without this fall back, a restart between
-    // broadcast and confirmation would send a correctly-paid withdrawal to
-    // manual review for want of evidence we already wrote down.
+    // The journal first: every release persists its signature before broadcast, so
+    // it survives a restart and holds sends that returned an error, which may still
+    // have landed and never reach the in-memory stash. Judging the stash alone would
+    // send a correctly-paid withdrawal to manual review for want of evidence we
+    // already wrote down.
+    let mut signatures = Vec::new();
+    if let Some(transaction_id) = ctx.transaction_id {
+        signatures = match load_pending_sigs(&state.storage, transaction_id).await {
+            Ok(sigs) => sigs,
+            // An unread journal is not an empty one, so recovery re-reads it instead of a human.
+            Err(reason) => {
+                cleanup_failed_transaction(state, ctx.withdrawal_nonce);
+                leave_processing_for_recovery(
+                    state.program_type.as_label(),
+                    Some(transaction_id),
+                    &signature,
+                    &format!("nonce already used and the journal could not be read: {reason}"),
+                );
+                return None;
+            }
+        };
+    }
     if signatures.is_empty() {
-        if let Some(transaction_id) = ctx.transaction_id {
-            signatures = match load_pending_sigs(&state.storage, transaction_id).await {
-                Ok(sigs) => sigs,
-                // An unread journal is not an empty one, so recovery re-reads it instead of a human.
-                Err(reason) => {
-                    cleanup_failed_transaction(state, ctx.withdrawal_nonce);
-                    leave_processing_for_recovery(
-                        state.program_type.as_label(),
-                        Some(transaction_id),
-                        &signature,
-                        &format!("nonce already used and the journal could not be read: {reason}"),
-                    );
-                    return None;
-                }
-            };
-        }
+        signatures = ctx
+            .withdrawal_nonce
+            .and_then(|nonce| state.pending_signatures.get(&nonce).cloned())
+            .unwrap_or_default();
     }
 
     if signatures.is_empty() {
@@ -5853,6 +5853,82 @@ mod tests {
         )
         .await;
 
+        assert!(
+            rx.try_recv().is_err(),
+            "no status may be written for a landed release"
+        );
+        assert!(state.pending_remints.is_empty(), "no remint may be queued");
+    }
+
+    /// The second attempt landed but its send returned an error, so only the journal has its
+    /// signature. Judging the first one alone, finalized as failed, would send a paid
+    /// withdrawal to manual review.
+    #[tokio::test]
+    async fn nonce_already_used_checks_an_attempt_only_the_journal_has() {
+        let failed = Signature::new_unique();
+        let landed = Signature::new_unique();
+        let landed_key = landed.to_string();
+        let finalized_ok: serde_json::Value = serde_json::from_str(FINALIZED_OK).unwrap();
+        let finalized_err: serde_json::Value = serde_json::from_str(FINALIZED_ERR).unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _statuses = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(
+                r#""method"\s*:\s*"getSignatureStatuses""#.into(),
+            ))
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let statuses: Vec<_> = body["params"][0]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|asked| {
+                        let answer = if asked.as_str() == Some(landed_key.as_str()) {
+                            &finalized_ok
+                        } else {
+                            &finalized_err
+                        };
+                        answer["result"]["value"][0].clone()
+                    })
+                    .collect();
+                serde_json::json!({"jsonrpc": "2.0", "id": 0,
+                    "result": {"context": {"slot": 200}, "value": statuses}})
+                .to_string()
+                .into_bytes()
+            })
+            .create();
+
+        let mock = mock_with_processing_row(70);
+        for attempt in [failed, landed] {
+            mock.insert_release_signature(70, attempt.to_string(), 0, None)
+                .await
+                .unwrap();
+        }
+        let mut state = sender_state_with_storage(&server.url(), mock);
+        state.program_type = ProgramType::Withdraw;
+        state.instance_pda = Some(Pubkey::new_unique());
+        state.remint_cache.insert(4, make_remint_info(70));
+        state.pending_signatures.insert(
+            4,
+            vec![PendingSig {
+                signature: failed,
+                last_valid_block_height: 0,
+                blockhash_slot: None,
+            }],
+        );
+        let (tx, mut rx) = mpsc::channel(10);
+        let ctx = TransactionContext {
+            kind: TransactionKind::ReleaseFunds,
+            transaction_id: Some(70),
+            withdrawal_nonce: Some(4),
+            trace_id: Some("trace-70".to_string()),
+            deposit_claim_lease: None,
+        };
+
+        let paid = handle_nonce_already_used(&mut state, &ctx, Signature::new_unique(), &tx).await;
+
+        assert_eq!(paid, Some(landed));
         assert!(
             rx.try_recv().is_err(),
             "no status may be written for a landed release"

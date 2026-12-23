@@ -81,10 +81,13 @@ struct MainnetAnswer {
 }
 
 /// An account as last read from Mainnet. None is an account that does not exist.
+#[derive(Clone)]
 struct CachedAccount {
     read_at: Instant,
     slot: u64,
     account: Option<FetchedAccount>,
+    /// `stale` of the answer it came in.
+    stale: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -157,8 +160,8 @@ impl WithdrawWhitelist {
 
         // While the cached instance does not whitelist withdrawals, no entry is read.
         if let Some(instance) = self.cached(&self.instance) {
-            if whitelists_withdrawals(&instance) != Some(true) {
-                return decide(&wallets, &[instance]);
+            if whitelists_withdrawals(&instance.account) != Some(true) {
+                return unless_stale(decide(&wallets, &[instance.account]), instance.stale);
             }
         }
 
@@ -174,11 +177,7 @@ impl WithdrawWhitelist {
         let check_deadline = deadline.min(Instant::now() + CHECK_TIMEOUT);
         let fetch = self.fetch_cached(client, &keys, caller);
         match tokio::time::timeout_at(check_deadline, fetch).await {
-            Ok(Ok((accounts, stale))) => match (decide(&wallets, &accounts), stale) {
-                // A refusal stands: it can be sent again, a forwarded withdrawal is burned.
-                (Verdict::Allowed, Some(reason)) => Verdict::Unchecked(reason),
-                (verdict, _) => verdict,
-            },
+            Ok(Ok((accounts, stale))) => unless_stale(decide(&wallets, &accounts), stale),
             Ok(Err(reason)) => Verdict::Unchecked(reason),
             Err(_) => Verdict::Unchecked("Mainnet RPC did not answer in time".to_string()),
         }
@@ -189,23 +188,29 @@ impl WithdrawWhitelist {
         self.reads_per_client.retain_recent();
     }
 
-    /// `key`'s account while its cached read is younger than CACHE_TTL.
-    fn cached(&self, key: &Pubkey) -> Option<Option<FetchedAccount>> {
+    /// `key`'s cached read while it is younger than CACHE_TTL.
+    fn cached(&self, key: &Pubkey) -> Option<CachedAccount> {
         let cache = self.cache.lock().unwrap();
-        let cached = cache.get(key)?;
-        (cached.read_at.elapsed() < CACHE_TTL).then(|| cached.account.clone())
+        cache
+            .get(key)
+            .filter(|cached| cached.read_at.elapsed() < CACHE_TTL)
+            .cloned()
     }
 
-    /// Caches `accounts`, read at `read_at` from `keys` and answered at `slot`. Returns the
-    /// newest account known for each key: nodes can be at different slots, so a key already
-    /// read at a later one keeps that account.
+    /// Caches `answer`, read at `read_at` from `keys`. Returns the newest account known for
+    /// each key: nodes can be at different slots, so a key already read at a later one keeps
+    /// that account.
     fn remember(
         &self,
         read_at: Instant,
-        slot: u64,
         keys: &[Pubkey],
-        accounts: Vec<Option<FetchedAccount>>,
+        answer: MainnetAnswer,
     ) -> Vec<Option<FetchedAccount>> {
+        let MainnetAnswer {
+            slot,
+            accounts,
+            stale,
+        } = answer;
         let mut cache = self.cache.lock().unwrap();
         cache.retain(|_, cached| cached.read_at.elapsed() < MAX_ANSWER_AGE);
         if cache.len() + keys.len() > MAX_CACHED_ACCOUNTS {
@@ -223,12 +228,14 @@ impl WithdrawWhitelist {
             }
             if has_room {
                 let account = account.clone();
+                let stale = stale.clone();
                 cache.insert(
                     *key,
                     CachedAccount {
                         read_at,
                         slot,
                         account,
+                        stale,
                     },
                 );
             }
@@ -238,8 +245,8 @@ impl WithdrawWhitelist {
     }
 
     /// The accounts at `keys`, from the cache where fresh and the rest in one Mainnet
-    /// call within `caller`'s share and the read budget, then why that call's answer is too
-    /// old to allow a withdrawal, when it is. A failed or refused read caches nothing.
+    /// call within `caller`'s share and the read budget, then why one of them is too old to
+    /// allow a withdrawal, when it is. A failed or refused read caches nothing.
     async fn fetch_cached(
         &self,
         client: &Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>,
@@ -247,8 +254,11 @@ impl WithdrawWhitelist {
         caller: IpAddr,
     ) -> Result<(Vec<Option<FetchedAccount>>, Option<String>), String> {
         let read_at = Instant::now();
-        let cached: Vec<Option<Option<FetchedAccount>>> =
-            keys.iter().map(|key| self.cached(key)).collect();
+        let cached: Vec<Option<CachedAccount>> = keys.iter().map(|key| self.cached(key)).collect();
+        let cached_stale = cached
+            .iter()
+            .flatten()
+            .find_map(|cached| cached.stale.clone());
         let missing: Vec<Pubkey> = keys
             .iter()
             .zip(&cached)
@@ -265,16 +275,19 @@ impl WithdrawWhitelist {
                 .check()
                 .map_err(|_| "Mainnet reads over GATEWAY_WHITELIST_READS_PER_SECOND".to_string())?;
             let answer = self.fetch(client, &missing).await?;
-            let newest = self.remember(read_at, answer.slot, &missing, answer.accounts);
-            (newest, answer.stale)
+            let stale = answer.stale.clone();
+            (self.remember(read_at, &missing, answer), stale)
         };
 
         let mut fetched = fetched.into_iter();
         let accounts = cached
             .into_iter()
-            .map(|account| account.unwrap_or_else(|| fetched.next().flatten()))
+            .map(|cached| match cached {
+                Some(cached) => cached.account,
+                None => fetched.next().flatten(),
+            })
             .collect();
-        Ok((accounts, stale))
+        Ok((accounts, stale.or(cached_stale)))
     }
 
     /// The accounts at `keys` and the chain clock, in one `getMultipleAccounts` at confirmed.
@@ -380,6 +393,15 @@ fn stale_reason(clock: Option<FetchedAccount>) -> Option<String> {
         .unwrap_or_default();
     let age = now.saturating_sub(Duration::from_secs(chain_time));
     (age > MAX_ANSWER_AGE).then(|| format!("Mainnet RPC answer is {}s old", age.as_secs()))
+}
+
+/// `verdict`, but an account too old to vouch for a wallet does not allow its withdrawal. A
+/// refusal stands: it can be sent again, a forwarded withdrawal is burned.
+fn unless_stale(verdict: Verdict, stale: Option<String>) -> Verdict {
+    match (verdict, stale) {
+        (Verdict::Allowed, Some(reason)) => Verdict::Unchecked(reason),
+        (verdict, _) => verdict,
+    }
 }
 
 /// 403 body for a withdrawal the escrow would refuse.
@@ -911,6 +933,16 @@ mod tests {
             read_at,
             slot: 1,
             account: None,
+            stale: None,
+        }
+    }
+
+    /// A recent answer for one key.
+    fn recent_answer(slot: u64, account: Option<FetchedAccount>) -> MainnetAnswer {
+        MainnetAnswer {
+            slot,
+            accounts: vec![account],
+            stale: None,
         }
     }
 
@@ -928,7 +960,7 @@ mod tests {
         }
         let read = Pubkey::new_unique();
 
-        whitelist.remember(Instant::now(), 1, &[read], vec![None]);
+        whitelist.remember(Instant::now(), &[read], recent_answer(1, None));
 
         let cache = whitelist.cache.lock().unwrap();
         assert_eq!(cache.len(), 2);
@@ -946,17 +978,15 @@ mod tests {
         let newest_slot = 101;
         whitelist.remember(
             Instant::now() - CACHE_TTL,
-            newest_slot,
             &[instance],
-            vec![escrow_account(instance_data(true))],
+            recent_answer(newest_slot, escrow_account(instance_data(true))),
         );
 
         for (slot, whitelisted) in [(newest_slot - 1, true), (newest_slot + 1, false)] {
             let judged = whitelist.remember(
                 Instant::now(),
-                slot,
                 &[instance],
-                vec![escrow_account(instance_data(false))],
+                recent_answer(slot, escrow_account(instance_data(false))),
             );
             assert_eq!(
                 whitelists_withdrawals(&judged[0]),
@@ -977,7 +1007,7 @@ mod tests {
         }
         let read = Pubkey::new_unique();
 
-        whitelist.remember(Instant::now(), 1, &[read], vec![None]);
+        whitelist.remember(Instant::now(), &[read], recent_answer(1, None));
 
         let cache = whitelist.cache.lock().unwrap();
         assert_eq!(cache.len(), MAX_CACHED_ACCOUNTS);
