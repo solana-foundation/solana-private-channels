@@ -2790,6 +2790,11 @@ pub async fn run_rebalances(
         .get_rebalance_requests(rebalance_status::SENT)
         .await
     {
+        // The mark matters only while its request is `sent`; a later send sets it again.
+        if let Some(conf) = state.confidential.as_mut() {
+            conf.rebalances_to_rerun
+                .retain(|id| sent.iter().any(|request| request.id == *id));
+        }
         for request in sent {
             settle_sent_rebalance(state, &request).await;
         }
@@ -5974,7 +5979,8 @@ mod tests {
         assert_eq!(status_of(&mock, id), rebalance_status::PENDING);
     }
 
-    /// Another node behind the same RPC had taken the send, and it landed.
+    /// Another node behind the same RPC had taken the send, and it landed. The check after
+    /// that forgets the request.
     #[tokio::test]
     async fn a_move_refused_by_a_node_behind_the_floor_that_landed_is_not_sent_again() {
         let (mut state, _server, mock, id, sends) =
@@ -5986,6 +5992,10 @@ mod tests {
 
         assert_eq!(status_of(&mock, id), rebalance_status::COMPLETED);
         assert_eq!(sends.load(Ordering::SeqCst), 1);
+
+        run_rebalances(&mut state, &tx, false).await;
+        let conf = state.confidential.as_ref().unwrap();
+        assert!(conf.rebalances_to_rerun.is_empty());
     }
 
     /// Only the last send counts: a rerun refused for another reason fails as any other does.

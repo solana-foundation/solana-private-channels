@@ -3358,6 +3358,17 @@ mod tests {
         listed: bool,
         clocks: Vec<Value>,
     ) -> [Verdict; 2] {
+        verdicts_apart(Duration::ZERO, withdrawals, whitelisted, listed, clocks).await
+    }
+
+    /// `verdicts_on`, with the second withdrawal sent `pause` after the first.
+    async fn verdicts_apart(
+        pause: Duration,
+        withdrawals: [Value; 2],
+        whitelisted: bool,
+        listed: bool,
+        clocks: Vec<Value>,
+    ) -> [Verdict; 2] {
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
@@ -3378,10 +3389,16 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let caller: IpAddr = "10.0.0.1".parse().unwrap();
         let [first, second] = withdrawals;
-        [
-            whitelist.check(&client, &first, deadline, caller).await,
-            whitelist.check(&client, &second, deadline, caller).await,
-        ]
+        let first = whitelist.check(&client, &first, deadline, caller).await;
+        tokio::time::sleep(pause).await;
+        let second = whitelist.check(&client, &second, deadline, caller).await;
+        [first, second]
+    }
+
+    /// Whether the withdrawal is forwarded because the answer is old, or has no clock to tell.
+    fn is_too_old(verdict: &Verdict) -> bool {
+        matches!(verdict, Verdict::Unchecked(reason)
+            if reason.ends_with("s old") || reason.ends_with("no readable clock"))
     }
 
     #[tokio::test]
@@ -3408,9 +3425,27 @@ mod tests {
                 assert_eq!(verdict, Verdict::Refused(withdrawer.pubkey()));
             }
 
-            let [read, cached] = verdicts_on(withdrawals, true, true, clocks).await;
-            assert!(matches!(read, Verdict::Unchecked(_)), "got: {read:?}");
-            assert_eq!(cached, read);
+            for verdict in verdicts_on(withdrawals, true, true, clocks).await {
+                assert!(is_too_old(&verdict), "got: {verdict:?}");
+            }
+        }
+    }
+
+    // An answer keeps ageing in the cache: recent enough when read, it is too old 3 seconds
+    // later, whether or not it says withdrawals are whitelisted.
+    #[tokio::test]
+    async fn an_answer_that_turns_old_in_the_cache_does_not_allow() {
+        let withdrawal = withdraw_params(&Keypair::new());
+        let withdrawals = [withdrawal.clone(), withdrawal];
+        let clocks = vec![clock_account(Duration::from_secs(28))];
+        let pause = Duration::from_secs(3);
+        let (whitelisted, open) = tokio::join!(
+            verdicts_apart(pause, withdrawals.clone(), true, true, clocks.clone()),
+            verdicts_apart(pause, withdrawals, false, false, clocks),
+        );
+        for [read, cached] in [whitelisted, open] {
+            assert_eq!(read, Verdict::Allowed);
+            assert!(is_too_old(&cached), "got: {cached:?}");
         }
     }
 
@@ -3425,9 +3460,9 @@ mod tests {
             clock_account(Duration::from_secs(60)),
             clock_account(Duration::ZERO),
         ];
-        let [old, mixed] = verdicts_on(withdrawals, true, true, clocks).await;
-        assert!(matches!(old, Verdict::Unchecked(_)), "got: {old:?}");
-        assert_eq!(mixed, old);
+        for verdict in verdicts_on(withdrawals, true, true, clocks).await {
+            assert!(is_too_old(&verdict), "got: {verdict:?}");
+        }
     }
 
     // An old answer that says withdrawals are not whitelisted vouches for no wallet either,
@@ -3436,9 +3471,9 @@ mod tests {
     async fn an_old_answer_with_the_whitelist_off_does_not_allow() {
         let withdrawals = [Keypair::new(), Keypair::new()].map(|wallet| withdraw_params(&wallet));
         let clocks = vec![clock_account(Duration::from_secs(60))];
-        let [read, cached] = verdicts_on(withdrawals, false, false, clocks).await;
-        assert!(matches!(read, Verdict::Unchecked(_)), "got: {read:?}");
-        assert_eq!(cached, read);
+        for verdict in verdicts_on(withdrawals, false, false, clocks).await {
+            assert!(is_too_old(&verdict), "got: {verdict:?}");
+        }
     }
 
     /// A method missing from KNOWN_RPC_METHODS still routes, but its RPC metrics
