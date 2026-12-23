@@ -119,6 +119,7 @@ have prefixes.
 | `Max retries exceeded` together with `no signatures to verify` | I - retry budget spent with nothing broadcast (use this, not C) | no | `sender/transaction.rs` |
 | `requeue cap reached before this attempt broadcast` together with `no signatures to verify` or `never handed to the sender` | I - retry budget spent with nothing broadcast (use this, not C) | no | `sender/transaction.rs`, `processor.rs` |
 | `was recorded before the refund could be claimed` | K - release observed at the refund claim | no | `sender/remint.rs` |
+| `no release is on record for nonce` | C - ambiguous (escrow checkpoint unreadable, missing or behind). If the message starts with a confidential park label, follow that label instead | no | `sender/remint.rs` |
 | `no signatures to verify` | C - ambiguous (RPC may have broadcast) | no | `sender/transaction.rs` |
 | `withdrawal row missing nonce` | F - corrupt withdrawal row | no | recovery worker quarantine |
 | `with no recorded broadcast signature` | C - proven landed, journal empty (Step 2 resolves it) | no | recovery worker quarantine |

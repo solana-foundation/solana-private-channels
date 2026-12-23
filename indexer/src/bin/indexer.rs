@@ -177,9 +177,9 @@ enum Mode {
         escrow_rpc_url: Option<String>,
     },
     /// Reconcile escrow custody against the indexed ledger once, read-only, with the
-    /// escrow indexer's config. Exits 0 on a pass, 1 on a shortfall or supply breach,
-    /// 2 on an error and 3 when the ledger cannot be compared yet: the escrow indexer has
-    /// not reached the custody slot, or a resync is rebuilding it.
+    /// escrow indexer's config. Exits 0 on a pass, 1 on a shortfall, a supply breach or more
+    /// withdrawn than deposited, 2 on an error and 3 when the ledger cannot be compared yet:
+    /// the escrow indexer has not reached the custody slot, or a resync is rebuilding it.
     Reconcile,
     /// Re-decrypt a poisoned mint's undecrypted confidential deposits with the current
     /// ESCROW_CONFIDENTIAL_KEYS and clear their flags. Takes the live-state lock
@@ -536,7 +536,9 @@ fn reconcile_exit_code(result: &Result<(), IndexerError>) -> i32 {
         Ok(()) => RECONCILE_PASS,
         Err(IndexerError::Reconciliation(
             ReconciliationError::MismatchExceedsThreshold { .. }
-            | ReconciliationError::SupplyExceedsCustody { .. },
+            | ReconciliationError::SupplyExceedsCustody { .. }
+            | ReconciliationError::WithdrawalsExceedDeposits { .. }
+            | ReconciliationError::DbBalanceOverflow { .. },
         )) => RECONCILE_MISMATCH,
         Err(IndexerError::Reconciliation(ReconciliationError::LedgerCoverageIncomplete {
             ..
@@ -1269,6 +1271,24 @@ mod tests {
                 Err(ReconciliationError::SupplyExceedsCustody {
                     count: 1,
                     threshold: 0,
+                }
+                .into()),
+                1,
+            ),
+            (
+                Err(ReconciliationError::WithdrawalsExceedDeposits {
+                    overdrawn: "mint (net -50)".to_string(),
+                    unchecked: "none".to_string(),
+                    short: "none".to_string(),
+                }
+                .into()),
+                1,
+            ),
+            // No custody can cover a total above u64::MAX, so it is a proven shortfall.
+            (
+                Err(ReconciliationError::DbBalanceOverflow {
+                    mint: "mint".to_string(),
+                    net: "18446744073709551616".to_string(),
                 }
                 .into()),
                 1,

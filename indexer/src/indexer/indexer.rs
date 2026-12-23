@@ -1527,6 +1527,16 @@ mod tests {
                 },
                 false,
             ),
+            // A refill pulls in new deposits, which could hide the gap without restoring the
+            // missing rows.
+            (
+                ReconciliationError::WithdrawalsExceedDeposits {
+                    overdrawn: "mint (net -50)".to_string(),
+                    unchecked: "none".to_string(),
+                    short: "none".to_string(),
+                },
+                false,
+            ),
             // A lagging node usually catches up, so this one is worth re-reading.
             (
                 ReconciliationError::CustodyBehindLedger {

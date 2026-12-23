@@ -77,6 +77,7 @@ pub mod update_transaction_status;
 pub mod upsert_mints_batch;
 
 use crate::{error::StorageError, storage::postgres::db::PostgresDb};
+use std::collections::HashMap;
 
 // `mock` is exposed when either this crate's own tests are compiling
 // (`#[cfg(test)]`) OR the explicit `test-mock-storage` feature is set by
@@ -411,16 +412,16 @@ impl Storage {
 
     /// Per-mint sum of unsettled deposits (pending / processing / parked / pending_remint),
     /// the in-flight envelope of the runtime reconciliation halt decision, plus settled
-    /// deposits above the custody slot and withdrawals above the supply anchor whose release
-    /// was seen landing by the custody slot.
+    /// deposits above the mint's own custody slot and withdrawals above the supply anchor whose
+    /// release was seen landing by that slot.
     pub async fn get_in_flight_amounts_by_mint(
         &self,
-        custody_slot: Option<u64>,
+        custody_slots: &HashMap<String, u64>,
         supply_anchor: Option<u64>,
     ) -> Result<Vec<MintInFlightAmount>, StorageError> {
         get_in_flight_amounts_by_mint::get_in_flight_amounts_by_mint(
             self,
-            custody_slot,
+            custody_slots,
             supply_anchor,
         )
         .await
@@ -3056,7 +3057,7 @@ mod tests {
             ));
         }
         let rows = storage
-            .get_in_flight_amounts_by_mint(None, None)
+            .get_in_flight_amounts_by_mint(&HashMap::new(), None)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -3078,7 +3079,7 @@ mod tests {
             ));
         }
         let mut rows = storage
-            .get_in_flight_amounts_by_mint(None, None)
+            .get_in_flight_amounts_by_mint(&HashMap::new(), None)
             .await
             .unwrap();
         rows.sort_by(|a, b| a.mint_address.cmp(&b.mint_address));
@@ -3093,7 +3094,7 @@ mod tests {
     async fn in_flight_empty_is_absent() {
         let (storage, _mock) = make_mock_storage();
         assert!(storage
-            .get_in_flight_amounts_by_mint(None, None)
+            .get_in_flight_amounts_by_mint(&HashMap::new(), None)
             .await
             .unwrap()
             .is_empty());
@@ -3138,8 +3139,12 @@ mod tests {
         custody_slot: Option<u64>,
         supply_anchor: Option<u64>,
     ) -> (BigDecimal, BigDecimal) {
+        let custody_slots = custody_slot
+            .map(|slot| ("mint_a".to_string(), slot))
+            .into_iter()
+            .collect();
         let rows = storage
-            .get_in_flight_amounts_by_mint(custody_slot, supply_anchor)
+            .get_in_flight_amounts_by_mint(&custody_slots, supply_anchor)
             .await
             .unwrap();
         rows.into_iter()
@@ -3185,6 +3190,47 @@ mod tests {
         let (_, adjustment) =
             envelope_parts(&storage, Some(custody_slot as u64), Some(5_000)).await;
         assert_eq!(adjustment, BigDecimal::from(2u64 + 4));
+    }
+
+    /// Mock twin of the Postgres test of the same name, with the same rows.
+    #[tokio::test]
+    async fn envelope_judges_each_mint_at_its_own_custody_slot() {
+        use TransactionStatus::*;
+        use TransactionType::*;
+        let (first_slot, second_slot) = (100, 101);
+        let supply_anchor = 10;
+        let (deposited, withdrawn) = (1, 2);
+        let (storage, mock) = make_mock_storage();
+        for (nonce, mint) in [(1, "read_first"), (2, "read_second"), (3, "unread")] {
+            let mut deposit = sloted_txn(nonce + 10, Deposit, Completed, second_slot, deposited);
+            let mut withdrawal = withdrawal_txn(nonce, Completed, supply_anchor + 1, withdrawn);
+            deposit.mint = mint.to_string();
+            withdrawal.mint = mint.to_string();
+            mock.pending_transactions
+                .lock()
+                .unwrap()
+                .extend([deposit, withdrawal]);
+            observe_release(&mock, nonce, second_slot);
+        }
+
+        let custody_slots = HashMap::from([
+            ("read_first".to_string(), first_slot),
+            ("read_second".to_string(), second_slot as u64),
+        ]);
+        let adjustments: HashMap<String, BigDecimal> = storage
+            .get_in_flight_amounts_by_mint(&custody_slots, Some(supply_anchor as u64))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.mint_address, row.adjustment_amount))
+            .collect();
+        assert_eq!(
+            adjustments,
+            HashMap::from([
+                ("read_first".to_string(), BigDecimal::from(deposited)),
+                ("read_second".to_string(), BigDecimal::from(withdrawn)),
+            ])
+        );
     }
 
     /// A missing bound skips its arm instead of counting that type's whole history. The

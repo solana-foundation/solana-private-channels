@@ -32,6 +32,7 @@ use crate::operator::{
     find_withdrawal_bitmap_pda, MintToBuilderWithTxnId, ReleaseFundsBuilderWithNonce, SignerUtil,
     DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
 };
+use crate::storage::common::amount::NetBalance;
 use crate::storage::common::models::{DbTransaction, TransactionStatus};
 use crate::storage::common::storage::RequeueOutcome;
 use crate::storage::Storage;
@@ -1265,16 +1266,28 @@ async fn short_public_balance(
             )));
         }
     };
-    let owed = storage
+    let covered = match storage
         .get_mint_balances_for_unpinned_reconciliation(slot)
         .await
         .map_err(OperatorError::Storage)?
         .iter()
         .find(|row| row.mint_address == mint_address)
-        .map_or(0, ledger_liability);
+        .map(ledger_liability)
+    {
+        None => true,
+        Some(NetBalance::Exact(owed)) => counted >= owed,
+        // More than any custody can hold.
+        Some(NetBalance::Overflow(_)) => false,
+        // Deposits are missing from the ledger, so no custody can be shown to cover it.
+        Some(NetBalance::Negative(_)) => {
+            return Ok(low(
+                "the ledger shows more withdrawn than deposited; rule out a drain".into(),
+            ));
+        }
+    };
     // Logged and sent to the webhook: the custody and liability figures reveal the
     // confidential balance, so only the verdict is given.
-    Ok(if counted >= owed {
+    Ok(if covered {
         low("custody covers liabilities; rebalance to public".into())
     } else {
         BailReason::new(
@@ -7063,7 +7076,9 @@ mod tests {
             poisoned: bool,
             confidential: bool,
             /// Ledger liabilities of the mint (deposits minus released withdrawals).
-            owed: u64,
+            owed: u128,
+            /// Released withdrawals of the mint that no indexed deposit funded.
+            overdrawn: u64,
             /// An earlier journaled 500 release of the mint: its status and whether the
             /// escrow indexer observed it.
             earlier: Option<(TransactionStatus, bool)>,
@@ -7087,6 +7102,7 @@ mod tests {
                     poisoned: false,
                     confidential: true,
                     owed: 0,
+                    overdrawn: 0,
                     earlier: None,
                     own_journal: None,
                     wait_started_at: None,
@@ -7155,7 +7171,7 @@ mod tests {
                     &spl_token_2022::id(),
                     confidential_mint(Some(cts::other_keys().pubkey()), None),
                 ));
-                let (mut deposits, mut released) = (self.owed, 0u64);
+                let (mut deposits, mut released) = (self.owed, self.overdrawn);
                 if let (Some((status, observed)), Storage::Mock(ref mock)) =
                     (self.earlier, &*storage)
                 {
@@ -7480,7 +7496,7 @@ mod tests {
         /// A public release of `owed` liabilities against an escrow with 999 public and
         /// 10,000 confidential, under `keys`.
         async fn short_public_release(
-            owed: u64,
+            owed: u128,
             foreign_key: bool,
         ) -> (
             Result<(), OperatorError>,
@@ -7515,6 +7531,25 @@ mod tests {
             );
         }
 
+        /// Custody is a u64, so a ledger total above that range is short of it even when
+        /// custody fills the range.
+        #[tokio::test]
+        async fn a_ledger_total_above_the_u64_range_parks_as_a_drain() {
+            let mut case = Case::healthy();
+            case.confidential = false;
+            case.owed = u128::from(u64::MAX) + 1;
+            let (mut escrow, _) = healthy();
+            escrow.public = 999;
+            let keys = cts::keys();
+            let available = u64::MAX - escrow.public;
+            escrow.available = cts::encrypt(&keys, available);
+            escrow.aes = cts::encrypt_aes(&keys, available);
+            case.escrow = Some(account_with_confidential(&escrow));
+            case.destination = Some(create_mock_token_2022_account_data());
+
+            assert_parked(case.run().await, metrics::BAIL_REASON_ESCROW_DRAINED);
+        }
+
         /// The park message goes to the log and the webhook, so it gives the verdict without
         /// the custody or the liabilities, which reveal the confidential balance.
         #[tokio::test]
@@ -7540,6 +7575,24 @@ mod tests {
             }
         }
 
+        /// Withdrawals above deposits leave the debt unknown, so the row parks asking for a
+        /// drain check instead of reading it as nothing owed. The amount stays out of the message.
+        #[tokio::test]
+        async fn a_short_public_balance_on_an_overdrawn_ledger_asks_to_rule_out_a_drain() {
+            let overdrawn = 7_654_321;
+            let mut case = Case::healthy();
+            case.confidential = false;
+            case.overdrawn = overdrawn;
+            let (mut escrow, _) = healthy();
+            escrow.public = 999;
+            case.escrow = Some(account_with_confidential(&escrow));
+            case.destination = Some(create_mock_token_2022_account_data());
+
+            let message = assert_parked(case.run().await, metrics::BAIL_REASON_PUBLIC_BALANCE_LOW);
+            assert!(message.contains("rule out a drain"), "{message}");
+            assert!(!message.contains(&overdrawn.to_string()), "{message}");
+        }
+
         /// A foreign-key mint is judged on its public balance alone: a drain only when that
         /// balance is proven short of the liabilities.
         #[tokio::test]
@@ -7557,7 +7610,7 @@ mod tests {
         /// A public release of 1,000 against 999 public and 10,000 confidential, after an
         /// earlier 500 release of the mint; `owed` is what the ledger owes once that one is paid.
         async fn short_public_release_after(
-            owed: u64,
+            owed: u128,
             earlier: (TransactionStatus, bool),
             mock: &MockStorage,
         ) -> (

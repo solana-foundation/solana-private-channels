@@ -5614,6 +5614,66 @@ async fn fence_written_with_checkpoint_and_monotonic() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// No service writes a negative slot. Read as unsigned it becomes a huge one, which would
+/// count every slot as already indexed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_negative_checkpoint_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, storage, _pg) = start_postgres().await?;
+    storage.update_committed_checkpoint("escrow", 100).await?;
+    sqlx::query("UPDATE indexer_state SET last_committed_slot = -5")
+        .execute(&pool)
+        .await?;
+
+    let error = storage
+        .get_committed_checkpoint("escrow")
+        .await
+        .expect_err("a negative checkpoint must not be read as a slot");
+    let expected = "indexer_state.last_committed_slot for escrow is negative (-5)";
+    assert!(error.to_string().contains(expected), "{error}");
+    Ok(())
+}
+
+/// The fence record takes the higher of the checkpoint and the fence slot, which would hide a
+/// negative checkpoint behind a valid fence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_negative_checkpoint_beside_a_valid_fence_is_refused(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, storage, _pg) = start_postgres().await?;
+    storage
+        .update_committed_checkpoint_with_fence("withdraw", 100, Some(&fence(98, "H98")))
+        .await?;
+    sqlx::query("UPDATE indexer_state SET last_committed_slot = -5")
+        .execute(&pool)
+        .await?;
+
+    let error = storage
+        .get_channel_fence()
+        .await
+        .expect_err("a valid fence must not hide a negative checkpoint");
+    let expected = "indexer_state.last_committed_slot for withdraw is negative (-5)";
+    assert!(error.to_string().contains(expected), "{error}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_negative_fence_slot_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let (pool, storage, _pg) = start_postgres().await?;
+    storage
+        .update_committed_checkpoint_with_fence("withdraw", 100, Some(&fence(98, "H98")))
+        .await?;
+    sqlx::query("UPDATE indexer_state SET fence_slot = -5")
+        .execute(&pool)
+        .await?;
+
+    let error = storage
+        .get_channel_fence()
+        .await
+        .expect_err("a negative fence slot must not be read as a slot");
+    let expected = "indexer_state.fence_slot for withdraw is negative (-5)";
+    assert!(error.to_string().contains(expected), "{error}");
+    Ok(())
+}
+
 /// The nonce gate relies on this: the trigger numbers a withdrawal before the conflict
 /// check, so an insert that loses a race or rolls back still burns a nonce and the next
 /// row is numbered past the gap. A restored sequence then renumbers re-indexed burns.

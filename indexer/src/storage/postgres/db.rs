@@ -297,6 +297,16 @@ const UNLISTED_MINT_SOURCES: &str = "SELECT mint_address FROM mint_status_histor
        JOIN observed_releases r ON r.withdrawal_nonce = t.withdrawal_nonce \
        WHERE t.transaction_type = 'withdrawal'";
 
+/// A slot read from `indexer_state`. No service writes a negative one, and a plain cast would
+/// turn it into a huge slot that counts every block as already indexed.
+fn indexer_state_slot(column: &str, program_type: &str, slot: i64) -> Result<u64, sqlx::Error> {
+    u64::try_from(slot).map_err(|_| {
+        sqlx::Error::Decode(
+            format!("indexer_state.{column} for {program_type} is negative ({slot})").into(),
+        )
+    })
+}
+
 /// The per-mint reconciliation aggregate. Only the test for a released withdrawal varies, so
 /// both reads share one shape and one mint universe: `mints` plus the unlisted mints.
 ///
@@ -2093,7 +2103,10 @@ impl PostgresDb {
                 .fetch_optional(&self.pool)
                 .await?;
 
-        Ok(result.and_then(|(slot,)| slot).map(|slot| slot as u64))
+        result
+            .and_then(|(slot,)| slot)
+            .map(|slot| indexer_state_slot("last_committed_slot", program_type, slot))
+            .transpose()
     }
 
     pub async fn update_committed_checkpoint_internal(
@@ -2132,23 +2145,26 @@ impl PostgresDb {
     }
 
     pub async fn get_channel_fence_internal(&self) -> Result<Option<FenceRecord>, sqlx::Error> {
+        let program_type = program_key(ProgramType::Withdraw);
         let row: Option<(Option<i64>, Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT fence_slot, fence_blockhash, last_committed_slot FROM indexer_state \
              WHERE program_type = $1",
         )
-        .bind(program_key(ProgramType::Withdraw))
+        .bind(&program_type)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(match row {
-            Some((Some(slot), Some(blockhash), checkpoint)) => Some(FenceRecord {
-                fence: ChannelFence {
-                    slot: slot as u64,
-                    blockhash,
-                },
-                checkpoint: checkpoint.map_or(slot, |c| c.max(slot)) as u64,
-            }),
-            _ => None,
-        })
+        let Some((Some(slot), Some(blockhash), checkpoint)) = row else {
+            return Ok(None);
+        };
+        let slot = indexer_state_slot("fence_slot", &program_type, slot)?;
+        // Checked before the two are compared, or a valid fence would hide a negative one.
+        let checkpoint = checkpoint
+            .map(|checkpoint| indexer_state_slot("last_committed_slot", &program_type, checkpoint))
+            .transpose()?;
+        Ok(Some(FenceRecord {
+            fence: ChannelFence { slot, blockhash },
+            checkpoint: checkpoint.map_or(slot, |checkpoint| checkpoint.max(slot)),
+        }))
     }
 
     pub async fn get_newest_known_mint_signatures_internal(
@@ -3923,50 +3939,57 @@ impl PostgresDb {
     /// Per-mint sum of unsettled deposits (the in-flight envelope). Withdrawals stay out: their
     /// burn is already in the supply read, and a wider envelope would hide a real shortfall.
     ///
-    /// Settled deposits above `custody_slot`, and withdrawals above `supply_anchor` whose
-    /// release the escrow indexer saw land at or before `custody_slot`, are summed apart as
-    /// the adjustment; one statement, so each row is counted once.
+    /// Settled deposits above their mint's custody slot, and withdrawals above `supply_anchor`
+    /// whose release the escrow indexer saw land at or before that slot, are summed apart as
+    /// the adjustment; one statement, so each row is counted once. `custody_slots[n]` is the
+    /// slot `custody_mints[n]` was read at; a mint not listed gets no adjustment.
     pub async fn get_in_flight_amounts_by_mint_internal(
         &self,
-        custody_slot: Option<i64>,
+        custody_mints: &[String],
+        custody_slots: &[i64],
         supply_anchor: Option<i64>,
     ) -> Result<Vec<MintInFlightAmount>, sqlx::Error> {
         // `slot` holds Solana slots for deposits and channel slots for withdrawals, so each arm
         // has its own bound. A withdrawal explains supply above custody only when its burn is
         // newer than the supply anchor and its release left custody by the custody read; one
         // still in flight is in custody, and counting it would hide a real shortfall.
-        let mut rows = ENVELOPE_ROWS.to_string();
-        let mut binds = Vec::new();
-        if let Some(custody_slot) = custody_slot {
-            binds.push(custody_slot);
-            rows.push_str(" OR (transaction_type = 'deposit' AND slot > $1)");
-            if let Some(supply_anchor) = supply_anchor {
-                binds.push(supply_anchor);
-                rows.push_str(
-                    " OR (transaction_type = 'withdrawal' AND slot > $2 AND EXISTS (
-                        SELECT 1 FROM observed_releases r
-                         WHERE r.withdrawal_nonce = transactions.withdrawal_nonce
-                           AND r.slot <= $1))",
-                );
-            }
-        }
+        //
+        // The inner query narrows by the lowest custody slot and the anchor, which the slot
+        // indexes serve; the outer one judges each row at its own mint's slot. A NULL bound
+        // matches nothing, so a missing one skips its arm.
         let sql = format!(
             r#"
-            SELECT mint AS mint_address,
-                   COALESCE(SUM(amount) FILTER (WHERE {ENVELOPE_ROWS}), 0)::NUMERIC
+            SELECT t.mint AS mint_address,
+                   COALESCE(SUM(t.amount) FILTER (WHERE t.in_envelope), 0)::NUMERIC
                        AS in_flight_amount,
-                   COALESCE(SUM(amount) FILTER (WHERE NOT {ENVELOPE_ROWS}), 0)::NUMERIC
+                   COALESCE(SUM(t.amount) FILTER (WHERE NOT t.in_envelope), 0)::NUMERIC
                        AS adjustment_amount
-            FROM transactions
-            WHERE {rows}
-            GROUP BY mint
+            FROM (
+                SELECT mint, amount, slot, transaction_type, withdrawal_nonce,
+                       {ENVELOPE_ROWS} AS in_envelope
+                FROM transactions
+                WHERE {ENVELOPE_ROWS}
+                   OR (transaction_type = 'deposit' AND slot > $3)
+                   OR (transaction_type = 'withdrawal' AND slot > $4)
+            ) t
+            LEFT JOIN UNNEST($1::TEXT[], $2::BIGINT[]) AS custody(mint, slot)
+                   ON custody.mint = t.mint
+            WHERE t.in_envelope
+               OR (t.transaction_type = 'deposit' AND t.slot > custody.slot)
+               OR (t.transaction_type = 'withdrawal' AND EXISTS (
+                      SELECT 1 FROM observed_releases r
+                       WHERE r.withdrawal_nonce = t.withdrawal_nonce
+                         AND r.slot <= custody.slot))
+            GROUP BY t.mint
             "#
         );
-        let mut query = sqlx::query_as::<_, MintInFlightAmount>(&sql);
-        for bound in binds {
-            query = query.bind(bound);
-        }
-        query.fetch_all(&self.pool).await
+        sqlx::query_as::<_, MintInFlightAmount>(&sql)
+            .bind(custody_mints)
+            .bind(custody_slots)
+            .bind(custody_slots.iter().min())
+            .bind(supply_anchor)
+            .fetch_all(&self.pool)
+            .await
     }
 
     /// Set (or refresh) the durable reconciliation halt flag. Idempotent on the

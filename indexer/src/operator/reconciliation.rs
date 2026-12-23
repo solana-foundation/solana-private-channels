@@ -12,7 +12,9 @@ use crate::metrics::{
     OPERATOR_RECONCILIATION_LIABILITY_DARK_TICKS, OPERATOR_RECONCILIATION_LIABILITY_SHORTFALL,
     OPERATOR_RECONCILIATION_LIABILITY_UNKNOWN,
 };
-use crate::operator::confidential_custody::{publish_hold_age, resolve_custody, ResolvedCustody};
+use crate::operator::confidential_custody::{
+    publish_hold_age, resolve_custody, ConfidentialHold, ResolvedCustody,
+};
 use crate::operator::escrow_sweep::{
     allowed_mint_token_programs, channel_anchor, fetch_escrow_custody, fetch_fresh_channel_supply,
     EscrowCustody, SUPPLY_REREAD_BUDGET,
@@ -101,13 +103,16 @@ struct BreachCounters {
     insolvency_halted: bool,
     /// Reason of a confirmed insolvency whose flag has not landed; retried between ticks.
     unwritten_halt: Option<String>,
+    /// The mints the last check with a caught-up ledger found with more withdrawn than
+    /// deposited, worded as a halt reason.
+    overdrawn_ledger: Option<String>,
     /// When each configured mint's current alert-only hold began, and its reason, for the age alert.
     held_since: HashMap<Pubkey, (&'static str, tokio::time::Instant)>,
 }
 
 /// Why the pipelines are frozen. An insolvency outranks an outage and is never replaced by one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HaltKind {
+pub(crate) enum HaltKind {
     /// Reconciliation inputs were unreadable; nothing is proven wrong.
     Outage,
     /// A breach was confirmed; active withdrawals need a human.
@@ -315,41 +320,43 @@ fn evaluate_insolvency(
 /// A per-mint custody shortfall: ledger liabilities exceed custody by more than tolerance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiabilityBreach {
-    pub gap: u64,
-    pub liabilities: u64,
+    pub gap: u128,
+    pub liabilities: u128,
     pub tolerance: u64,
 }
 
-/// Decide whether custody falls short of ledger liabilities beyond tolerance.
+/// Decide whether custody falls short of ledger liabilities beyond tolerance. Liabilities above
+/// u64::MAX are more than any custody can hold, so no tolerance absorbs them.
 /// No envelope: a pending deposit is already in custody, so nothing in flight explains a shortfall.
 fn evaluate_liability_shortfall(
     custody: u64,
-    liabilities: u64,
+    liabilities: u128,
     tolerance: u64,
 ) -> Option<LiabilityBreach> {
-    let gap = liabilities.saturating_sub(custody);
-    (gap > tolerance).then_some(LiabilityBreach {
+    let gap = liabilities.saturating_sub(custody.into());
+    let above_any_custody = liabilities > u64::MAX.into();
+    (above_any_custody || gap > tolerance.into()).then_some(LiabilityBreach {
         gap,
         liabilities,
         tolerance,
     })
 }
 
-/// A ledger row's liabilities (deposits minus released withdrawals) as u64.
-/// Negative means missing deposit history and reads as 0 (surplus); above u64::MAX fails closed.
-pub(crate) fn ledger_liability(row: &MintDbBalance) -> u64 {
+/// A ledger row's liabilities: deposits minus released withdrawals.
+/// Negative means missing deposit history, so the debt is unknown; above u64::MAX is always short.
+pub(crate) fn ledger_liability(row: &MintDbBalance) -> NetBalance {
     let net = &row.total_deposits - &row.total_withdrawals;
-    match net_to_u64(&net) {
-        NetBalance::Exact(v) => v,
-        NetBalance::Negative => {
-            warn!(mint = %row.mint_address, net = %net, "Ledger withdrawals exceed deposits; liabilities read as 0");
-            0
+    let owed = net_to_u64(&net);
+    match owed {
+        NetBalance::Exact(_) => {}
+        NetBalance::Negative(_) => {
+            error!(mint = %row.mint_address, net = %net, "Ledger withdrawals exceed deposits; liabilities unknown");
         }
-        NetBalance::Overflow => {
-            error!(mint = %row.mint_address, net = %net, "Ledger net exceeds u64::MAX; liabilities read as u64::MAX");
-            u64::MAX
+        NetBalance::Overflow(net) => {
+            error!(mint = %row.mint_address, net, "Ledger net exceeds u64::MAX; no custody can cover it");
         }
     }
+    owed
 }
 
 /// Convert an in-flight envelope BigDecimal into u64. The sum is non-negative by
@@ -358,8 +365,8 @@ pub(crate) fn ledger_liability(row: &MintDbBalance) -> u64 {
 fn envelope_to_u64(amount: &bigdecimal::BigDecimal) -> u64 {
     match net_to_u64(amount) {
         NetBalance::Exact(v) => v,
-        NetBalance::Overflow => u64::MAX,
-        NetBalance::Negative => 0,
+        NetBalance::Overflow(_) => u64::MAX,
+        NetBalance::Negative(_) => 0,
     }
 }
 
@@ -390,6 +397,9 @@ enum TickInputs {
     Complete { ledger_covered: bool },
     /// Something required could not be read; carries the reason.
     Missing(String),
+    /// The ledger lags, and the last check that could judge it found a negative total. That
+    /// finding stands until a caught-up check clears it; carries the reason.
+    Unjudged(String),
 }
 
 /// Performs a single reconciliation check, then counts a tick that could not read
@@ -446,21 +456,26 @@ async fn perform_reconciliation_check(
     }
     let missing = match &result {
         Ok(TickInputs::Complete { .. }) => None,
-        Ok(TickInputs::Missing(reason)) => Some(reason.clone()),
+        Ok(TickInputs::Missing(reason) | TickInputs::Unjudged(reason)) => Some(reason.clone()),
         Err(e) => Some(e.to_string()),
     };
-    track_input_state(
-        storage,
-        config,
-        health,
-        webhook_client,
-        missing,
-        input_dark_ticks,
-        halted,
-        breach_counters,
-        fence,
-    )
-    .await;
+    // An unjudged tick is neither a strike nor a reset, but it still lands a halt that is due.
+    let streak_held =
+        matches!(result, Ok(TickInputs::Unjudged(_))) && *input_dark_ticks < INPUT_DARK_HALT_TICKS;
+    if !streak_held {
+        track_input_state(
+            storage,
+            config,
+            health,
+            webhook_client,
+            missing,
+            input_dark_ticks,
+            halted,
+            breach_counters,
+            fence,
+        )
+        .await;
+    }
     // An incident whose flag never landed ends once nothing would trip it, so the next one pages.
     if !*halted && *input_dark_ticks < INPUT_DARK_HALT_TICKS && !breach_counters.any_confirmed() {
         breach_counters.clear_announced();
@@ -606,9 +621,8 @@ async fn check_invariants(
     let (supply, anchor, supply_missing) = load_halt_inputs(channel_rpc, &mints).await;
     // Read last, so every transfer custody or supply already shows has its row. An envelope
     // failure holds the breach counters and skips the tick, so a glitch cannot reset a breach.
-    let (custody_slot, supply_anchor) = envelope_bounds(&custody.slots, anchor);
     let (envelope, adjustment) =
-        match fetch_in_flight_envelope(storage, custody_slot, supply_anchor).await {
+        match fetch_in_flight_envelope(storage, &custody.slots, anchor).await {
             Ok(envelope) => envelope,
             Err(e) => {
                 warn!("Skipping halt evaluation this tick (counters held): {}", e);
@@ -649,12 +663,15 @@ async fn check_invariants(
     };
     report_liability_arm_state(*liability_dark_ticks, config, webhook_client).await;
 
-    // Rows are read whatever the wait outcome. A mint that appeared since the enumeration
-    // has no supply reading, so the supply arm holds it as it holds any unread mint, while
-    // the liability arm still sees it.
+    // Rows are read whatever the wait outcome. A mint that appeared since the enumeration has
+    // neither a custody nor a supply reading, so both arms skip it and the tick is incomplete.
     let (ledger_mints, liabilities) =
         fetch_ledger_at(storage, &custody.slots, custody.slot).await?;
-    mints.extend(ledger_mints);
+    let mut added: Vec<Pubkey> = ledger_mints
+        .into_iter()
+        .filter(|mint| !mints.contains(mint) && !universe.unresolved.contains(mint))
+        .collect();
+    added.sort();
     // Configured mints count public + pending + verified available from the same account read.
     let resolved = resolve_custody(
         storage,
@@ -665,12 +682,41 @@ async fn check_invariants(
     .await
     .map_err(OperatorError::Storage)?;
     report_confidential_holds(&resolved, breach_counters);
-    // An unresolved mint's custody was never read, and a held or mismatched confidential mint's
-    // is not known (a foreign-key mint's is its public balance), so both arms skip them rather than count 0. The counters are rebuilt from
-    // the set each tick, so their streaks are carried over by hand: no verdict, no reset.
+    // Withdrawals above deposits mean deposits are missing, so the drain check cannot run for
+    // that mint. A ledger still catching up is not judged, whichever way its rows look, so the
+    // last caught-up finding stands. A poisoned mint is left to its own reason below: its
+    // undecrypted deposits are stored as 0, so its total proves nothing.
+    let poisoned: HashSet<Pubkey> = resolved
+        .held
+        .iter()
+        .filter(|(_, hold)| *hold == ConfidentialHold::Poisoned)
+        .map(|(mint, _)| *mint)
+        .collect();
+    let mut overdrawn: Vec<String> = liabilities
+        .iter()
+        .filter(|(mint, _)| !poisoned.contains(mint))
+        .filter_map(|(mint, owed)| match owed {
+            NetBalance::Negative(net) => Some(format!("{mint} (net {net})")),
+            _ => None,
+        })
+        .collect();
+    overdrawn.sort();
+    if covered {
+        breach_counters.overdrawn_ledger = (!overdrawn.is_empty()).then(|| {
+            format!(
+                "ledger withdrawals exceed deposits for {}, so deposits are missing from it",
+                overdrawn.join(", ")
+            )
+        });
+    }
+    // An unresolved or just added mint's custody was never read, and a held or mismatched
+    // confidential mint's is not known (a foreign-key mint's is its public balance), so both
+    // arms skip them rather than count 0. The counters are rebuilt from the set each tick, so
+    // their streaks are carried over by hand: no verdict, no reset.
     let skipped: Vec<Pubkey> = universe
         .unresolved
         .iter()
+        .chain(&added)
         .copied()
         .chain(
             resolved
@@ -700,6 +746,8 @@ async fn check_invariants(
             universe.unresolved
         )
     });
+    let added_missing = (!added.is_empty())
+        .then(|| format!("mint(s) {added:?} appeared during the check and were not read"));
     // A non-public hold is custody we cannot read, so it is a missing input like a mismatch.
     let unproven: Vec<String> = resolved
         .mismatched
@@ -746,18 +794,25 @@ async fn check_invariants(
         masked_alerts.send(masked_breach);
     }
 
-    Ok(
-        match supply_missing
-            .or(ledger_missing)
-            .or(unresolved_missing)
-            .or(confidential_missing)
-        {
-            Some(reason) => TickInputs::Missing(reason),
-            None => TickInputs::Complete {
-                ledger_covered: covered,
-            },
+    // Missing rows need a repair, unlike a failed read, so they are the reason named first.
+    let overdrawn_ledger = breach_counters.overdrawn_ledger.clone();
+    let missing = overdrawn_ledger
+        .clone()
+        .filter(|_| covered)
+        .or(supply_missing)
+        .or(ledger_missing)
+        .or(unresolved_missing)
+        .or(added_missing)
+        .or(confidential_missing);
+    Ok(match (missing, overdrawn_ledger) {
+        (Some(reason), _) => TickInputs::Missing(reason),
+        (None, Some(finding)) => {
+            TickInputs::Unjudged(format!("{finding}; the ledger has fallen behind since"))
+        }
+        (None, None) => TickInputs::Complete {
+            ledger_covered: covered,
         },
-    )
+    })
 }
 
 /// Log each configured mint left out this tick and export how long it has been held.
@@ -972,7 +1027,7 @@ async fn report_liability_arm_state(
 async fn fetch_ledger(
     storage: &Arc<Storage>,
     slot: u64,
-) -> Result<(HashSet<Pubkey>, HashMap<Pubkey, u64>), OperatorError> {
+) -> Result<(HashSet<Pubkey>, HashMap<Pubkey, NetBalance>), OperatorError> {
     let rows = storage
         .get_mint_balances_for_reconciliation(slot)
         .await
@@ -993,7 +1048,7 @@ async fn fetch_ledger_at(
     storage: &Arc<Storage>,
     slots: &HashMap<Pubkey, u64>,
     highest: u64,
-) -> Result<(HashSet<Pubkey>, HashMap<Pubkey, u64>), OperatorError> {
+) -> Result<(HashSet<Pubkey>, HashMap<Pubkey, NetBalance>), OperatorError> {
     let mut by_slot = HashMap::new();
     for slot in slots.values().copied().chain([highest]) {
         if let std::collections::hash_map::Entry::Vacant(entry) = by_slot.entry(slot) {
@@ -1006,22 +1061,31 @@ async fn fetch_ledger_at(
     for (mint, slot) in slots {
         let (slot_mints, at_slot) = &by_slot[slot];
         all_mints.extend(slot_mints);
-        if let Some(&owed) = at_slot.get(mint) {
-            liabilities.insert(*mint, owed);
+        if let Some(owed) = at_slot.get(mint) {
+            liabilities.insert(*mint, owed.clone());
         }
     }
     Ok((all_mints, liabilities))
 }
 
-/// Query the per-mint in-flight envelope (unsettled deposits) and the adjustment for rows past
-/// the given bounds, both as u64.
+/// Query the per-mint in-flight envelope (unsettled deposits) and the adjustment for rows newer
+/// than the readings, both as u64.
+///
+/// A deposit above its mint's custody slot may be missing from custody. A withdrawal above the
+/// anchor may be missing from supply, which the replica serves at or past it, and counts only
+/// if its release landed by its mint's custody slot. Large mint sets are read in batches that
+/// can answer at different slots, so a shared slot would misjudge every other batch.
 async fn fetch_in_flight_envelope(
     storage: &Arc<Storage>,
-    custody_slot: Option<u64>,
+    custody_slots: &HashMap<Pubkey, u64>,
     supply_anchor: Option<u64>,
 ) -> Result<(HashMap<Pubkey, u64>, HashMap<Pubkey, u64>), OperatorError> {
+    let custody_slots = custody_slots
+        .iter()
+        .map(|(mint, slot)| (mint.to_string(), *slot))
+        .collect();
     let rows = storage
-        .get_in_flight_amounts_by_mint(custody_slot, supply_anchor)
+        .get_in_flight_amounts_by_mint(&custody_slots, supply_anchor)
         .await
         .map_err(OperatorError::Storage)?;
     let mut envelope = HashMap::new();
@@ -1032,17 +1096,6 @@ async fn fetch_in_flight_envelope(
         adjustment.insert(mint, envelope_to_u64(&row.adjustment_amount));
     }
     Ok((envelope, adjustment))
-}
-
-/// The tick's lowest custody slot and the supply anchor. A deposit above the custody slot may
-/// be missing from custody; a withdrawal above the anchor may be missing from supply, which
-/// the replica serves at or past it, and counts only if its release landed by the custody
-/// slot. A missing bound skips its arm instead of counting all history.
-fn envelope_bounds(
-    custody_slots: &HashMap<Pubkey, u64>,
-    anchor: Option<u64>,
-) -> (Option<u64>, Option<u64>) {
-    (custody_slots.values().copied().min(), anchor)
 }
 
 /// Per-mint channel supply, the channel anchor it was read against, and why any supply is missing.
@@ -1104,7 +1157,8 @@ fn parse_mint(mint_address: &str) -> Result<Pubkey, OperatorError> {
 
 /// Halt path: per mint, advance each invariant's own counter and freeze the pipelines once
 /// (durable flag + quarantine + forced-unhealthy + webhook) on the `HALT_CONFIRM_TICKS`-th breach of either.
-/// `liabilities` is `None` when the ledger could not be pinned to `slot`; that arm then holds.
+/// `liabilities` is `None` when the ledger could not be pinned to `slot`; that arm then holds,
+/// as it does for a mint whose withdrawals exceed its deposits.
 /// `slots` holds each mint's custody slot; a mint without one was read at `slot`.
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_and_maybe_halt(
@@ -1119,7 +1173,7 @@ async fn evaluate_and_maybe_halt(
     supply: &HashMap<Pubkey, u64>,
     envelope: &HashMap<Pubkey, u64>,
     adjustment: &HashMap<Pubkey, u64>,
-    liabilities: Option<&HashMap<Pubkey, u64>>,
+    liabilities: Option<&HashMap<Pubkey, NetBalance>>,
     breach_counters: &mut BreachCounters,
     halted: &mut bool,
     fence: &SolvencyFence,
@@ -1133,6 +1187,7 @@ async fn evaluate_and_maybe_halt(
         announced_mints: std::mem::take(&mut breach_counters.announced_mints),
         insolvency_halted: breach_counters.insolvency_halted,
         unwritten_halt: breach_counters.unwritten_halt.take(),
+        overdrawn_ledger: breach_counters.overdrawn_ledger.take(),
         held_since: std::mem::take(&mut breach_counters.held_since),
         ..Default::default()
     };
@@ -1226,26 +1281,32 @@ async fn evaluate_and_maybe_halt(
 
     for &mint in mints {
         // Unknown liabilities hold the counter: this tick is no evidence either way.
-        let Some(liabilities) = liabilities else {
+        let known = liabilities.and_then(|liabilities| match liabilities.get(&mint) {
+            None => Some(0),
+            Some(NetBalance::Exact(owed)) => Some(u128::from(*owed)),
+            Some(NetBalance::Overflow(owed)) => Some(*owed),
+            Some(NetBalance::Negative(_)) => None,
+        });
+        let Some(owed) = known else {
             if let Some(&held) = breach_counters.liability.get(&mint) {
                 next_counters.liability.insert(mint, held);
             }
             continue;
         };
         let c = *custody.get(&mint).unwrap_or(&0);
-        let owed = *liabilities.get(&mint).unwrap_or(&0);
         let tolerance = insolvency_tolerance_raw(c, config.reconciliation_tolerance_bps);
+        let shortfall = owed.saturating_sub(c.into());
         OPERATOR_RECONCILIATION_LIABILITY_SHORTFALL
             .with_label_values(&[&mint.to_string()])
-            .set(owed.saturating_sub(c) as f64);
+            .set(shortfall as f64);
 
         let Some(breach) = evaluate_liability_shortfall(c, owed, tolerance) else {
             // A shortfall the tolerance absorbs never halts, yet it is exactly what refuses
             // the next boot. Report it now rather than leaving it to surface at a restart.
-            if owed > c {
+            if shortfall > 0 {
                 warn!(
                     mint = %mint,
-                    shortfall = owed - c,
+                    shortfall,
                     tolerance,
                     "Custody short of ledger liabilities but within tolerance"
                 );
@@ -1277,6 +1338,7 @@ async fn evaluate_and_maybe_halt(
             mint, c, breach.liabilities, breach.gap, breach.tolerance, mint_slot, count
         );
         error!(reason = %reason, "RECONCILIATION HALT tripped; freezing both pipelines");
+        // The webhook's amounts are u64; the reason above has the real ones.
         if trip_halt(
             storage,
             health,
@@ -1284,8 +1346,8 @@ async fn evaluate_and_maybe_halt(
             config,
             &mint,
             c,
-            breach.gap,
-            breach.liabilities,
+            u64::try_from(breach.gap).unwrap_or(u64::MAX),
+            u64::try_from(breach.liabilities).unwrap_or(u64::MAX),
             &reason,
             &mut next_counters.announced_mints,
             fence,
@@ -1350,8 +1412,8 @@ async fn trip_halt(
 /// The levers every halt pulls: the durable flag, quarantine for an insolvency, forced-unhealthy.
 /// Returns the kind of halt now in force, or `None` when the flag never landed. An outage skips
 /// quarantine because nothing is proven wrong and the flag already blocks every send.
-async fn freeze_pipelines(
-    storage: &Arc<Storage>,
+pub(crate) async fn freeze_pipelines(
+    storage: &Storage,
     health: &Option<Arc<HealthState>>,
     reason: &str,
     kind: HaltKind,
@@ -1965,37 +2027,271 @@ mod tests {
         assert_eq!(gap(100, 110, 10), None, "gap equal to tolerance is within");
         assert_eq!(gap(100, 111, 10), Some(11));
         assert_eq!(gap(0, 1, 0), Some(1), "zero custody with liabilities flags");
-        assert_eq!(gap(0, u64::MAX, u64::MAX), None);
+        assert_eq!(gap(0, u64::MAX.into(), u64::MAX), None);
         let b = evaluate_liability_shortfall(100, 111, 10).unwrap();
         assert_eq!((b.liabilities, b.tolerance), (111, 10));
     }
 
     #[test]
-    fn ledger_net_maps_negative_and_overflow() {
+    fn ledger_net_keeps_the_real_amount_outside_the_u64_range() {
         use bigdecimal::BigDecimal;
-        assert_eq!(ledger_liability(&ledger_row("m", 500, 200)), 300);
-        assert_eq!(ledger_liability(&ledger_row("m", 100, 200)), 0);
+        assert_eq!(
+            ledger_liability(&ledger_row("m", 500, 200)),
+            NetBalance::Exact(300)
+        );
+        assert_eq!(
+            ledger_liability(&ledger_row("m", 100, 200)),
+            NetBalance::Negative(BigDecimal::from(-100))
+        );
         let over = MintDbBalance {
             total_deposits: BigDecimal::from(u64::MAX) + BigDecimal::from(1u64),
             ..ledger_row("m", 0, 0)
         };
-        assert_eq!(ledger_liability(&over), u64::MAX);
+        assert_eq!(
+            ledger_liability(&over),
+            NetBalance::Overflow(u128::from(u64::MAX) + 1)
+        );
     }
 
-    #[test]
-    fn negative_net_never_breaches_overflow_net_always_breaches() {
-        use bigdecimal::BigDecimal;
-        let negative = ledger_liability(&ledger_row("m", 100, 200));
-        assert!(evaluate_liability_shortfall(0, negative, 0).is_none());
-
-        let over = MintDbBalance {
-            total_deposits: BigDecimal::from(u64::MAX) * BigDecimal::from(2u64),
-            ..ledger_row("m", 0, 0)
+    /// Withdrawals above deposits leave the debt unknown: no strike and no reset, while the
+    /// supply arm still judges the mint.
+    #[tokio::test]
+    async fn an_overdrawn_ledger_holds_the_liability_streak_and_keeps_the_supply_check() {
+        let mint = Pubkey::new_unique();
+        let env = tick_env(mint, 100, 150).await;
+        env.mock
+            .set_mint_balances(vec![ledger_row(&mint.to_string(), 100, 200)]);
+        let config = recon_config_zero_tolerance();
+        let mut counters = BreachCounters {
+            liability: HashMap::from([(mint, 2)]),
+            ..Default::default()
         };
-        let custody = 1_000_000;
-        let tolerance = insolvency_tolerance_raw(custody, 10);
+        let (mut halted, mut input_dark) = (false, 0);
+
+        // Behind the custody slot nothing is counted against the ledger yet.
+        seed_checkpoint(&env.mock, 0);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 0, "a ledger still catching up is not judged");
+
+        seed_checkpoint(&env.mock, 1);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 1, "a covered negative total is a missing input");
+        assert_eq!(counters.liability, HashMap::from([(mint, 2)]), "held");
+        assert_eq!(counters.supply, HashMap::from([(mint, 2)]), "still judged");
+        assert_eq!(env.fence.state(), FenceState::Closed);
+    }
+
+    /// A lagging check cannot judge the ledger, so it neither adds to a negative total's streak
+    /// nor clears it, even when the rows indexed so far look positive.
+    #[tokio::test]
+    async fn a_lagging_check_keeps_an_overdrawn_ledgers_streak() {
+        let mint = Pubkey::new_unique();
+        let overdrawn = ledger_row(&mint.to_string(), 100, 200);
+        let looks_positive = ledger_row(&mint.to_string(), 300, 200);
+        let config = recon_config_zero_tolerance();
+        let (caught_up, lagging) = (1, 0);
+        for lagging_row in [overdrawn.clone(), looks_positive] {
+            let env = tick_env(mint, 100, 100).await;
+            let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+            for (checkpoint, row, streak) in [
+                (caught_up, &overdrawn, 1),
+                (lagging, &lagging_row, 1),
+                (caught_up, &overdrawn, 2),
+                (lagging, &lagging_row, 2),
+                (caught_up, &overdrawn, 3),
+            ] {
+                assert!(!halted);
+                seed_checkpoint(&env.mock, checkpoint);
+                env.mock.set_mint_balances(vec![row.clone()]);
+                one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+                assert_eq!(input_dark, streak);
+            }
+            assert!(halted);
+        }
+    }
+
+    /// A caught-up check with no negative total ends the streak, and lagging checks after it
+    /// clear other failures again.
+    #[tokio::test]
+    async fn a_caught_up_check_ends_an_overdrawn_ledgers_streak() {
+        let mint = Pubkey::new_unique();
+        let env = tick_env(mint, 100, 100).await;
+        let config = recon_config_zero_tolerance();
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        seed_checkpoint(&env.mock, 1);
+        for (deposited, streak) in [(100, 1), (300, 0)] {
+            env.mock
+                .set_mint_balances(vec![ledger_row(&mint.to_string(), deposited, 200)]);
+            one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+            assert_eq!(input_dark, streak);
+        }
+
+        let envelope_read = "get_in_flight_amounts_by_mint";
+        env.mock.set_should_fail(envelope_read, true);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 1);
+        env.mock.set_should_fail(envelope_read, false);
+        seed_checkpoint(&env.mock, 0);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 0, "no negative total is outstanding");
+    }
+
+    /// Lag alone holds the streak, but a read that fails on a lagging check is still a strike.
+    #[tokio::test]
+    async fn a_failed_read_on_a_lagging_check_still_counts() {
+        let mint = Pubkey::new_unique();
+        let mut env = tick_env(mint, 100, 100).await;
+        env.mock
+            .set_mint_balances(vec![ledger_row(&mint.to_string(), 100, 200)]);
+        let config = recon_config_zero_tolerance();
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        seed_checkpoint(&env.mock, 1);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 1);
+
+        // Unlike a failed envelope read, a failed supply read does not end the check early.
+        set_input_failing(&mut env, Input::ChannelSupply, true).await;
+        seed_checkpoint(&env.mock, 0);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(input_dark, 2);
+    }
+
+    /// A lagging check adds no strike, but a halt whose write failed must not wait for the
+    /// ledger to catch up, and it still names the mint to repair.
+    #[tokio::test]
+    async fn a_lagging_check_still_lands_a_due_halt() {
+        let mint = Pubkey::new_unique();
+        let env = tick_env(mint, 100, 100).await;
+        env.mock
+            .set_mint_balances(vec![ledger_row(&mint.to_string(), 100, 200)]);
+        let config = recon_config_zero_tolerance();
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        seed_checkpoint(&env.mock, 1);
+        env.mock.set_should_fail("set_outage_halt", true);
+        for _ in 0..INPUT_DARK_HALT_TICKS {
+            one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        }
+        assert!(!halted, "the write failed");
+
+        env.mock.set_should_fail("set_outage_halt", false);
+        seed_checkpoint(&env.mock, 0);
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert!(halted);
+        let halt = env.storage.is_reconciliation_halted().await.unwrap();
+        let reason = halt.expect("halt set").reason;
+        let finding = format!("ledger withdrawals exceed deposits for {mint} (net -100)");
+        assert!(reason.contains(&finding), "{reason}");
+    }
+
+    /// A mint whose row lands between the custody read and the ledger read was never read on
+    /// chain, so the check says nothing about it: no strike and no reset, and the fence stays
+    /// closed until a check that covers it.
+    #[tokio::test]
+    async fn a_mint_added_during_the_check_waits_for_the_next_one() {
+        use crate::operator::escrow_sweep::tests::{mock_channel_clock, mock_multiple_accounts};
+        let (known, late) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut env = tick_env(known, 100, 100).await;
+        env.custody.reset();
+        mock_channel_clock(&mut env.custody, 1, vec![1], Some(1)).await;
+        mock_multiple_accounts(
+            &mut env.custody,
+            HashMap::from([known, late].map(|m| (escrow_ata(m), escrow_ata_account(m, 100)))),
+            vec![1],
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+        )
+        .await;
+        seed_checkpoint(&env.mock, 1);
+        // The ledger lists the mint, the enumeration before it did not.
+        env.mock.set_mint_balances(vec![
+            ledger_row(&known.to_string(), 100, 0),
+            ledger_row(&late.to_string(), 100, 0),
+        ]);
+        let config = recon_config_zero_tolerance();
+        let streak = HashMap::from([(late, 1)]);
+        let mut counters = BreachCounters {
+            supply: streak.clone(),
+            liability: streak.clone(),
+            ..Default::default()
+        };
+        let (mut halted, mut input_dark) = (false, 0);
+
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert_eq!(counters.supply, streak);
+        assert_eq!(counters.liability, streak);
+        assert_eq!(input_dark, 1, "a check that skipped a mint is incomplete");
+        assert_eq!(env.fence.state(), FenceState::Closed);
+
+        seed_mints(&env.mock, &[late]).await;
+        one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        assert!(counters.supply.is_empty() && counters.liability.is_empty());
+        assert_eq!(input_dark, 0);
+        assert_eq!(env.fence.state(), FenceState::Open);
+    }
+
+    /// Three checks in a row halt as an outage that names the mint and the amount.
+    #[tokio::test]
+    async fn an_overdrawn_ledger_halts_as_an_outage_on_the_third_check() {
+        let mint = Pubkey::new_unique();
+        let env = tick_env(mint, 100, 100).await;
+        seed_checkpoint(&env.mock, 1);
+        env.mock
+            .set_mint_balances(vec![ledger_row(&mint.to_string(), 100, 200)]);
+        let config = recon_config_zero_tolerance();
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        for _ in 0..INPUT_DARK_HALT_TICKS {
+            assert!(!halted);
+            one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+            assert_eq!(env.fence.state(), FenceState::Closed);
+        }
+
+        let halt = env.storage.is_reconciliation_halted().await.unwrap();
+        let halt = halt.expect("halt set");
+        assert!(!halt.insolvency, "nothing is proven stolen");
         assert!(
-            evaluate_liability_shortfall(custody, ledger_liability(&over), tolerance).is_some()
+            halt.reason.contains(&format!("{mint} (net -100)")),
+            "{}",
+            halt.reason
+        );
+    }
+
+    /// One overdrawn mint must not blind the drain check on the others: the short mint still
+    /// halts as an insolvency on the tick the outage would have halted.
+    #[tokio::test]
+    async fn an_overdrawn_mint_does_not_hide_a_drain_of_another() {
+        let (overdrawn, drained) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let env = tick_env(drained, 100, 0).await;
+        seed_checkpoint(&env.mock, 1);
+        seed_mints(&env.mock, &[overdrawn]).await;
+        env.mock.set_mint_balances(vec![
+            ledger_row(&overdrawn.to_string(), 100, 200),
+            ledger_row(&drained.to_string(), 200, 0),
+        ]);
+        let config = recon_config_zero_tolerance();
+        let mut counters = BreachCounters {
+            liability: HashMap::from([(overdrawn, 1)]),
+            ..Default::default()
+        };
+        let (mut halted, mut input_dark) = (false, 0);
+
+        for _ in 0..HALT_CONFIRM_TICKS {
+            one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+        }
+
+        let halt = env.storage.is_reconciliation_halted().await.unwrap();
+        let halt = halt.expect("halt set");
+        assert!(halt.insolvency);
+        assert!(
+            halt.reason.contains(&drained.to_string()),
+            "{}",
+            halt.reason
+        );
+        assert_eq!(
+            counters.liability,
+            HashMap::from([(overdrawn, 1), (drained, HALT_CONFIRM_TICKS)])
         );
     }
 
@@ -2466,6 +2762,14 @@ mod tests {
         )
     }
 
+    /// Ledger totals that all fit in a u64.
+    fn exact(liabilities: &HashMap<Pubkey, u64>) -> HashMap<Pubkey, NetBalance> {
+        liabilities
+            .iter()
+            .map(|(mint, owed)| (*mint, NetBalance::Exact(*owed)))
+            .collect()
+    }
+
     /// One halt-layer tick at custody slot 1 with no health state.
     #[allow(clippy::too_many_arguments)]
     async fn halt_tick(
@@ -2479,6 +2783,7 @@ mod tests {
         counters: &mut BreachCounters,
         halted: &mut bool,
     ) {
+        let liabilities = liabilities.map(exact);
         evaluate_and_maybe_halt(
             storage,
             config,
@@ -2491,7 +2796,7 @@ mod tests {
             supply,
             envelope,
             &HashMap::new(),
-            liabilities,
+            liabilities.as_ref(),
             counters,
             halted,
             &SolvencyFence::closed(),
@@ -2564,7 +2869,7 @@ mod tests {
             &supply,
             &envelope,
             &HashMap::new(),
-            Some(&liabilities),
+            Some(&exact(&liabilities)),
             &mut counters,
             &mut halted,
             &SolvencyFence::closed(),
@@ -3470,6 +3775,58 @@ mod tests {
         );
     }
 
+    /// No escrow balance can hold a total above u64::MAX, so it is a shortfall whatever the
+    /// tolerance. The halt names the real figures; the webhook's u64 fields are capped.
+    #[tokio::test]
+    async fn a_ledger_total_above_the_u64_range_halts_whatever_the_tolerance() {
+        use bigdecimal::BigDecimal;
+        let custody = u64::MAX;
+        let shortfall = 700u64;
+        let mint = Pubkey::new_unique();
+        let env = tick_env(mint, custody, custody).await;
+        seed_checkpoint(&env.mock, 1);
+        env.mock.set_mint_balances(vec![MintDbBalance {
+            total_deposits: BigDecimal::from(custody) + BigDecimal::from(shortfall),
+            ..ledger_row(&mint.to_string(), 0, 0)
+        }]);
+        let mut server = mockito::Server::new_async().await;
+        let hook = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "on_chain_balance": custody,
+                "db_balance": u64::MAX,
+            })))
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let config = OperatorConfig {
+            reconciliation_tolerance_bps: 10_000,
+            reconciliation_webhook_url: Some(server.url()),
+            ..make_operator_config()
+        };
+        let (mut counters, mut halted, mut input_dark) = (BreachCounters::default(), false, 0);
+
+        for tick in 1..=HALT_CONFIRM_TICKS {
+            one_tick(&env, &config, &mut counters, &mut halted, &mut input_dark).await;
+            assert_eq!(counters.liability, HashMap::from([(mint, tick)]));
+        }
+
+        let halt = env.storage.is_reconciliation_halted().await.unwrap();
+        let halt = halt.expect("halt set");
+        assert!(halt.insolvency);
+        let owed = u128::from(custody) + u128::from(shortfall);
+        let figures = format!("short of ledger liabilities {owed} by {shortfall}");
+        assert!(halt.reason.contains(&figures), "{}", halt.reason);
+        assert_eq!(
+            OPERATOR_RECONCILIATION_LIABILITY_SHORTFALL
+                .with_label_values(&[&mint.to_string()])
+                .get(),
+            700.0
+        );
+        hook.assert_async().await;
+    }
+
     #[tokio::test]
     async fn dark_ticks_advance_on_unknown_and_reset_on_covered() {
         let mint = Pubkey::new_unique();
@@ -4229,7 +4586,7 @@ mod tests {
         assert!(!halts_within(&env, 3).await);
         assert_eq!(
             *env.mock.last_envelope_bounds.lock().unwrap(),
-            Some((Some(1), Some(CHANNEL_TIP)))
+            Some((HashMap::from([(mint.to_string(), 1)]), Some(CHANNEL_TIP)))
         );
     }
 
@@ -4250,6 +4607,70 @@ mod tests {
             100,
         );
         assert!(!halts_within(&env, 3).await);
+    }
+
+    /// Past 100 mints, custody is read in batches that can answer at different slots. A deposit
+    /// or release at slot 101 is in custody read at 101 but not in custody read at 100, so each
+    /// mint's rows are judged at its own batch's slot.
+    #[tokio::test]
+    async fn settled_rows_are_judged_at_each_mints_own_custody_slot() {
+        use crate::operator::escrow_sweep::tests::{mock_channel_clock, mock_multiple_accounts};
+        use crate::storage::common::models::{TransactionStatus, TransactionType};
+        let (first_slot, second_slot) = (100, 101);
+        // Every mint has supply 50 above custody and one settled row of 50. A deposit explains
+        // it only where custody misses the row, a release only where custody has it.
+        for (kind, row_slot, explains_the_second_batch) in [
+            (TransactionType::Withdrawal, CHANNEL_TIP + 1, true),
+            (TransactionType::Deposit, second_slot, false),
+        ] {
+            let mints: Vec<Pubkey> = (0..101).map(|_| Pubkey::new_unique()).collect();
+            let mut env = tick_env(mints[0], 100, 150).await;
+            seed_mints(&env.mock, &mints).await;
+            seed_checkpoint(&env.mock, second_slot);
+            for &mint in &mints {
+                let status = TransactionStatus::Completed;
+                seed_row(&env.mock, mint, kind, status, row_slot as i64, 50);
+                if kind == TransactionType::Withdrawal {
+                    release_withdrawal(&env.mock, mint, second_slot as i64);
+                }
+            }
+            env.custody.reset();
+            mock_channel_clock(&mut env.custody, first_slot, vec![first_slot], Some(1)).await;
+            let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+            mock_multiple_accounts(
+                &mut env.custody,
+                mints
+                    .iter()
+                    .map(|mint| (escrow_ata(*mint), escrow_ata_account(*mint, 100)))
+                    .collect(),
+                vec![first_slot, second_slot],
+                requested.clone(),
+            )
+            .await;
+
+            let mut counters = BreachCounters::default();
+            one_tick(
+                &env,
+                &recon_config_zero_tolerance(),
+                &mut counters,
+                &mut false,
+                &mut 0,
+            )
+            .await;
+
+            let second_batch = requested.lock().unwrap()[1].clone();
+            assert_eq!(second_batch.len(), 1, "the second batch reads one mint");
+            let breached: HashSet<Pubkey> = mints
+                .into_iter()
+                .filter(|mint| {
+                    let in_second = second_batch.contains(&escrow_ata(*mint).to_string());
+                    in_second != explains_the_second_batch
+                })
+                .collect();
+            let struck: HashSet<Pubkey> = counters.supply.into_keys().collect();
+            assert_eq!(struck.len(), breached.len(), "{kind:?}");
+            assert_eq!(struck, breached, "{kind:?}");
+        }
     }
 
     /// A failed deposit whose mint may have landed is counted like a completed one.
@@ -4396,21 +4817,6 @@ mod tests {
         }
     }
 
-    /// The deposit arm takes the lowest custody slot and the withdrawal arm the channel anchor;
-    /// either missing skips its arm rather than binding 0.
-    #[test]
-    fn envelope_bounds_take_the_lowest_custody_slot_and_the_anchor() {
-        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
-        let slots = HashMap::from([(a, 40u64), (b, 7u64)]);
-        assert_eq!(envelope_bounds(&slots, Some(100)), (Some(7), Some(100)));
-        assert_eq!(envelope_bounds(&slots, None), (Some(7), None));
-        assert_eq!(
-            envelope_bounds(&HashMap::new(), Some(100)),
-            (None, Some(100))
-        );
-        assert_eq!(envelope_bounds(&HashMap::new(), None), (None, None));
-    }
-
     /// A tick whose channel has no fresh anchor still reads the envelope without the withdrawal
     /// arm and holds the supply counter.
     #[tokio::test]
@@ -4431,7 +4837,7 @@ mod tests {
         assert_eq!(supply_tick(&env, mint).await, (Some(2), 1));
         assert_eq!(
             *env.mock.last_envelope_bounds.lock().unwrap(),
-            Some((Some(1), None)),
+            Some((HashMap::from([(mint.to_string(), 1)]), None)),
             "deposit arm at the custody slot, no withdrawal arm"
         );
     }
@@ -4610,7 +5016,7 @@ mod tests {
                     &HashMap::from([(mint, 1_200u64)]),
                     &HashMap::from([(mint, 100u64)]),
                     &HashMap::from([(mint, 150u64)]),
-                    Some(&HashMap::from([(mint, 2_000u64)])),
+                    Some(&HashMap::from([(mint, NetBalance::Exact(2_000))])),
                     &mut counters,
                     &mut false,
                     &SolvencyFence::closed(),
@@ -4975,6 +5381,35 @@ mod tests {
             );
             assert_eq!(counters.held_since[&mint].0, label);
         }
+    }
+
+    /// An undecrypted deposit is stored as 0, so a poisoned mint can look overdrawn with no row
+    /// missing. The halt must name the hold, whose repair is not a resync.
+    #[tokio::test]
+    async fn a_poisoned_mints_halt_does_not_blame_missing_deposits() {
+        use crate::operator::confidential_custody::tests::healthy;
+        use crate::storage::common::models::{DbTransactionBuilder, TransactionType};
+        let keys = private_channel_confidential::test_support::keys();
+        let (env, mint) = confidential_env(900, &healthy(&keys), 0).await;
+        env.mock.pending_transactions.lock().unwrap().push(
+            DbTransactionBuilder::new("s".into(), 1, mint.to_string(), 0)
+                .initiator("user".into())
+                .recipient("user".into())
+                .transaction_type(TransactionType::Deposit)
+                .confidential(true)
+                .undecrypted(vec![1])
+                .build(),
+        );
+        env.mock
+            .set_mint_balances(vec![ledger_row(&mint.to_string(), 100, 200)]);
+
+        let mut counters = BreachCounters::default();
+        let ticks = run_confidential_ticks(&env, &mut counters, INPUT_DARK_HALT_TICKS).await;
+        assert_eq!(ticks, (INPUT_DARK_HALT_TICKS, true));
+        let halt = env.storage.is_reconciliation_halted().await.unwrap();
+        let reason = halt.expect("halt set").reason;
+        assert!(reason.contains(&format!("{mint}: poisoned")), "{reason}");
+        assert!(!reason.contains("exceed deposits"), "{reason}");
     }
 
     /// A mint under a foreign key is still compared on its public balance: exact supply
@@ -5617,10 +6052,19 @@ mod tests {
 
         let (mints, liabilities) = fetch_ledger_at(&storage, &slots, 9).await.unwrap();
 
-        assert_eq!(liabilities[&a], 100, "a is compared at its slot 7");
-        assert_eq!(liabilities[&b], 900, "b is compared at its slot 9");
         assert_eq!(
-            liabilities[&late], 900,
+            liabilities[&a],
+            NetBalance::Exact(100),
+            "a is compared at its slot 7"
+        );
+        assert_eq!(
+            liabilities[&b],
+            NetBalance::Exact(900),
+            "b is compared at its slot 9"
+        );
+        assert_eq!(
+            liabilities[&late],
+            NetBalance::Exact(900),
             "a mint with no custody slot uses the highest"
         );
         assert_eq!(mints, HashSet::from([a, b, late]));
@@ -6296,7 +6740,10 @@ mod tests {
             );
             assert_eq!(
                 *env.mock.last_envelope_bounds.lock().unwrap(),
-                Some((Some(custody_slot as u64), Some(CHANNEL_TIP))),
+                Some((
+                    HashMap::from([(mint.to_string(), custody_slot as u64)]),
+                    Some(CHANNEL_TIP)
+                )),
                 "{case}: the custody sweep answers at slot 1"
             );
         }

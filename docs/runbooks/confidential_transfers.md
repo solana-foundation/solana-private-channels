@@ -322,7 +322,11 @@ public balance to pay, and nothing proves the custody short of what the ledger o
 the whole custody (public plus the verified confidential balance) covers the ledger, so the
 funds sit in the confidential balance, or the confidential part could not be counted: the
 mint is poisoned, its custody does not open (`confidential custody is not proven`), or a wait
-below ran out. Only a custody proven short of the ledger parks `escrow_drained` instead
+below ran out. It also parks here when the ledger itself is missing deposits
+(`the ledger shows more withdrawn than deposited; rule out a drain`), since what it owes is
+then unknown: use the
+[repair steps](reconciliation_halt_runbook.md#repair-a-ledger-with-more-withdrawn-than-deposited)
+before anything below. Only a custody proven short of the ledger parks `escrow_drained` instead
 (`insufficient escrow balance:`), see
 [withdrawal_manual_review.md](withdrawal_manual_review.md#triage---dispatch-by-error_message).
 A foreign-key mint is judged on its public balance alone.
