@@ -883,6 +883,7 @@ fn build_confidential_release(
             instance_ata,
             amount: transaction.amount.value(),
             destination: ready.destination,
+            preflight_slot: ready.preflight_slot,
             hook_extras: Vec::new(),
             wait_started_at: transaction.wait_started_at,
         },
@@ -1143,7 +1144,7 @@ async fn check_withdrawal_preflights_inner(
 
         if processor_state
             .mint_cache
-            .refuses_non_confidential_credits(&recipient_ata)
+            .refuses_non_confidential_credits(&recipient_ata, gate_slot)
             .await?
         {
             return Ok(Some(BailReason::new(
@@ -1173,7 +1174,7 @@ async fn check_withdrawal_preflights_inner(
 
         let on_chain = processor_state
             .mint_cache
-            .get_ata_balance(&instance_ata)
+            .get_ata_balance(&instance_ata, gate_slot)
             .await?;
         if on_chain < amount {
             return Ok(Some(BailReason::new(
@@ -1291,6 +1292,8 @@ async fn short_public_balance(
 /// mint's auditor and fee are not kept: the sender reads them for every proof build.
 struct ConfidentialReady {
     destination: Pubkey,
+    /// Newest slot the escrow or destination account was read at.
+    preflight_slot: u64,
 }
 
 /// Pre-flights only a confidential release has. Every bail is a release that could
@@ -1339,7 +1342,7 @@ async fn confidential_preflights(
         .instance_pda;
     let instance_ata =
         get_associated_token_address_with_program_id(&instance_pda, &mint, &spl_token_2022::ID);
-    let (escrow, _) = processor_state
+    let (escrow, escrow_slot) = processor_state
         .mint_cache
         .read_confidential_account(&instance_ata, gate_slot)
         .await?;
@@ -1362,7 +1365,7 @@ async fn confidential_preflights(
         })?;
     let recipient_ata =
         get_associated_token_address_with_program_id(&recipient, &mint, &spl_token_2022::ID);
-    let (destination, _) = processor_state
+    let (destination, destination_slot) = processor_state
         .mint_cache
         .read_confidential_account(&recipient_ata, gate_slot)
         .await?;
@@ -1373,16 +1376,16 @@ async fn confidential_preflights(
         )));
     }
 
-    if processor_state
+    if !processor_state
         .mint_cache
-        .confidential_mint_params(&mint, gate_slot)
+        .is_confidential_mint(&mint, gate_slot)
         .await?
-        .is_none()
     {
         return not_configured("the mint does not decode as confidential");
     }
     Ok(Ok(ConfidentialReady {
         destination: recipient_ata,
+        preflight_slot: escrow_slot.max(destination_slot),
     }))
 }
 
@@ -2401,32 +2404,20 @@ mod tests {
         (processor_state, server)
     }
 
-    /// Answer `getTokenAccountBalance` with `amount`, for the escrow-drain check.
-    fn mock_token_balance(server: &mut mockito::ServerGuard, amount: u64) -> mockito::Mock {
-        server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::Regex(
-                r#""method"\s*:\s*"getTokenAccountBalance""#.into(),
-            ))
-            .with_status(200)
-            .with_body(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "context": {"slot": 1},
-                        "value": {
-                            "amount": amount.to_string(),
-                            "decimals": 6,
-                            "uiAmount": 0.0,
-                            "uiAmountString": "0"
-                        }
-                    }
-                })
-                .to_string(),
-            )
-            .expect_at_least(1)
-            .create()
+    /// Answer the read of `mint`'s escrow account with `amount`, for the escrow-drain check.
+    fn mock_escrow_balance(
+        server: &mut mockito::ServerGuard,
+        ps: &ProcessorState,
+        mint: &Pubkey,
+        amount: u64,
+    ) -> mockito::Mock {
+        let instance = ps.release_funds_state.as_ref().unwrap().instance_pda;
+        mock_account_read(
+            server,
+            &get_associated_token_address_with_program_id(&instance, mint, &spl_token_2022::id()),
+            &spl_token_2022::id(),
+            token_2022_account_bytes(amount),
+        )
     }
 
     /// Answer `getAccountInfo` for one specific address. The canned mock keys on
@@ -2437,6 +2428,17 @@ mod tests {
         address: &Pubkey,
         owner: &Pubkey,
         data: Vec<u8>,
+    ) -> mockito::Mock {
+        mock_account_read_from(server, address, owner, data, 500)
+    }
+
+    /// `mock_account_read`, answered by a backend at `slot`.
+    fn mock_account_read_from(
+        server: &mut mockito::ServerGuard,
+        address: &Pubkey,
+        owner: &Pubkey,
+        data: Vec<u8>,
+        slot: u64,
     ) -> mockito::Mock {
         server
             .mock("POST", "/")
@@ -2451,7 +2453,7 @@ mod tests {
                     "jsonrpc": "2.0",
                     "id": 1,
                     "result": {
-                        "context": {"slot": 500},
+                        "context": {"slot": slot},
                         "value": {
                             "owner": owner.to_string(),
                             "lamports": 1_000_000u64,
@@ -2465,6 +2467,20 @@ mod tests {
             )
             .expect_at_least(1)
             .create()
+    }
+
+    /// A Token-2022 account with no extensions holding `amount`.
+    fn token_2022_account_bytes(amount: u64) -> Vec<u8> {
+        let mut data = vec![0u8; Token2022AccountState::LEN];
+        Token2022AccountState {
+            mint: Pubkey::new_unique(),
+            owner: Pubkey::new_unique(),
+            amount,
+            state: AccountState::Initialized,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut data);
+        data
     }
 
     /// Answer `getLatestBlockhash` at `slot`, the tip the allowlist read binds to.
@@ -3585,6 +3601,48 @@ mod tests {
         );
     }
 
+    /// The escrow of a delegated mint was funded after a lagging backend's last slot. Its
+    /// old balance must not park the row as drained, so the read carries the gate slot.
+    #[tokio::test]
+    async fn a_delegated_escrow_balance_is_read_at_the_gate_slot() {
+        let mint = Pubkey::new_unique();
+        let storage = Arc::new(Storage::Mock(MockStorage::new()));
+        insert_token_2022_mint_row(&storage, &mint);
+        // `processor_state_for` answers the gate read at this slot.
+        let gate_slot = 500;
+        let (mut ps, mut server) = processor_state_for(
+            &storage,
+            &mint,
+            allowed_mint_bytes_token_2022(1 << EXTENSION_BIT_PERMANENT_DELEGATE),
+        )
+        .await;
+        assume_mint_allowlisted(&mut ps, &mint);
+        let instance = ps.release_funds_state.as_ref().unwrap().instance_pda;
+        let escrow_ata =
+            get_associated_token_address_with_program_id(&instance, &mint, &spl_token_2022::id());
+        mock_account_read_at_slot(
+            &mut server,
+            &escrow_ata,
+            &spl_token_2022::id(),
+            token_2022_account_bytes(5_000),
+            gate_slot,
+        );
+
+        let (outcome, update, builder) =
+            run_one_withdrawal(&mut ps, storage, withdrawal_for(&mint, 5)).await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            update.is_none(),
+            "a funded escrow must not park the row: {:?}",
+            update.and_then(|parked| parked.error_message)
+        );
+        assert!(
+            matches!(builder, Some(TransactionBuilder::ReleaseFunds(_))),
+            "the withdrawal must be dispatched"
+        );
+    }
+
     /// A backend that cannot answer at the tip refuses the gate read. That has to stay
     /// a transient error the row is requeued on, never a park, or a lagging backend
     /// strands the row again.
@@ -4022,6 +4080,59 @@ mod tests {
         assert!(
             matches!(builder, Some(TransactionBuilder::ReleaseFunds(_))),
             "the release must be dispatched"
+        );
+    }
+
+    /// The recipient turned ordinary credits back on after a lagging backend's last slot.
+    /// Its old flag must not park the row, so the read carries the gate slot.
+    #[tokio::test]
+    async fn a_destination_credit_flag_is_read_at_the_gate_slot() {
+        let mint = Pubkey::new_unique();
+        let storage = Arc::new(Storage::Mock(MockStorage::new()));
+        insert_token_2022_mint_row(&storage, &mint);
+        // `processor_state_for` answers the gate read at this slot.
+        let gate_slot = 500;
+        let (mut ps, mut server) = processor_state_for(
+            &storage,
+            &mint,
+            allowed_mint_bytes_token_2022(1 << EXTENSION_BIT_CONFIDENTIAL_TRANSFER),
+        )
+        .await;
+        let txn = withdrawal_for(&mint, 5);
+        let recipient_ata = get_associated_token_address_with_program_id(
+            &Pubkey::from_str(&txn.recipient).unwrap(),
+            &mint,
+            &spl_token_2022::id(),
+        );
+        // The first mock that matches answers: a read bound to the gate slot gets the
+        // current state, any other read gets the lagging backend.
+        mock_account_read_at_slot(
+            &mut server,
+            &recipient_ata,
+            &spl_token_2022::id(),
+            confidential_account_bytes(true),
+            gate_slot,
+        );
+        mock_account_read(
+            &mut server,
+            &recipient_ata,
+            &spl_token_2022::id(),
+            confidential_account_bytes(false),
+        );
+        mock_escrow_balance(&mut server, &ps, &mint, 5_000);
+        assume_mint_allowlisted(&mut ps, &mint);
+
+        let (outcome, update, builder) = run_one_withdrawal(&mut ps, storage, txn).await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            update.is_none(),
+            "an accepting destination must not park the row: {:?}",
+            update.and_then(|parked| parked.error_message)
+        );
+        assert!(
+            matches!(builder, Some(TransactionBuilder::ReleaseFunds(_))),
+            "the withdrawal must be dispatched"
         );
     }
 
@@ -4506,7 +4617,7 @@ mod tests {
         )
         .await;
         // Escrow balance 500 is short of the 1000 the withdrawal needs.
-        mock_token_balance(&mut server, 500);
+        mock_escrow_balance(&mut server, &ps, &mint_pubkey, 500);
 
         // The allowlist gate is not this test's subject; treat the mint as proved.
         assume_mint_allowlisted(&mut ps, &mint_pubkey);
@@ -6666,7 +6777,7 @@ mod tests {
         )
         .await;
         // On-chain balance < amount → should bail to ManualReview.
-        mock_token_balance(&mut server, 500);
+        mock_escrow_balance(&mut server, &ps, &mint_pubkey, 500);
 
         // The allowlist gate is not this test's subject; treat the mint as proved.
         assume_mint_allowlisted(&mut ps, &mint_pubkey);
@@ -6775,7 +6886,7 @@ mod tests {
             allowed_mint_bytes_token_2022(1 << EXTENSION_BIT_PERMANENT_DELEGATE),
         )
         .await;
-        mock_token_balance(&mut server, 5000);
+        mock_escrow_balance(&mut server, &ps, &mint_pubkey, 5000);
 
         // The allowlist gate is not this test's subject; treat the mint as proved.
         assume_mint_allowlisted(&mut ps, &mint_pubkey);
@@ -7019,6 +7130,8 @@ mod tests {
         use private_channel_confidential::test_support::{self as cts, SimAccount};
 
         const CT_BIT: u64 = 1 << EXTENSION_BIT_CONFIDENTIAL_TRANSFER;
+        /// The destination answers one slot after every other read of a `Case`.
+        const DESTINATION_SLOT: u64 = 501;
 
         fn mock_absent(server: &mut mockito::ServerGuard, address: &Pubkey) -> mockito::Mock {
             server
@@ -7029,16 +7142,6 @@ mod tests {
                 ]))
                 .with_body(
                     r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":500},"value":null}}"#,
-                )
-                .create()
-        }
-
-        fn mock_epoch(server: &mut mockito::ServerGuard) -> mockito::Mock {
-            server
-                .mock("POST", "/")
-                .match_body(mockito::Matcher::Regex(r#""method"\s*:\s*"getEpochInfo""#.into()))
-                .with_body(
-                    r#"{"jsonrpc":"2.0","id":1,"result":{"absoluteSlot":500,"blockHeight":400,"epoch":3,"slotIndex":1,"slotsInEpoch":432000,"transactionCount":null}}"#,
                 )
                 .create()
         }
@@ -7138,14 +7241,19 @@ mod tests {
                     &mint,
                     &spl_token_2022::id(),
                 );
-                let mut mocks = vec![mock_epoch(&mut server)];
-                for (address, data) in
-                    [(escrow_ata, self.escrow), (recipient_ata, self.destination)]
-                {
+                let mut mocks = Vec::new();
+                for (address, data, slot) in [
+                    (escrow_ata, self.escrow, 500),
+                    (recipient_ata, self.destination, DESTINATION_SLOT),
+                ] {
                     mocks.push(match data {
-                        Some(data) => {
-                            mock_account_read(&mut server, &address, &spl_token_2022::id(), data)
-                        }
+                        Some(data) => mock_account_read_from(
+                            &mut server,
+                            &address,
+                            &spl_token_2022::id(),
+                            data,
+                            slot,
+                        ),
                         None => mock_absent(&mut server, &address),
                     });
                 }
@@ -7297,6 +7405,7 @@ mod tests {
                 panic!("a confidential row must become a confidential release");
             };
             assert_ne!(request.destination, Pubkey::default());
+            assert_eq!(request.preflight_slot, DESTINATION_SLOT);
             assert_eq!(request.amount, 1000);
             assert!(request.remint_info.is_some());
 

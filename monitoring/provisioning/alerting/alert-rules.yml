@@ -1717,13 +1717,13 @@ groups:
               refId: C
 
       - uid: confidential-release-waiting
-        title: "Confidential releases keep waiting for a verified balance"
+        title: "Confidential releases keep waiting"
         condition: C
         for: 0s
         noDataState: OK
         execErrState: Error
         annotations:
-          summary: "Withdraw operator {{ $labels.job }}: confidential releases for mint {{ $labels.mint }} were sent back to Pending {{ $values.A }} times in 30 minutes because no balance candidate opened the escrow's available balance. Check the AES repair alert and the operator log. Runbook: docs/runbooks/confidential_transfers.md, section Confidential release waiting."
+          summary: "Withdraw operator {{ $labels.job }}: confidential releases for mint {{ $labels.mint }} were sent back to Pending {{ $values.A }} times in 30 minutes. Either no balance candidate opened the escrow's available balance, or a read or simulation failed, for example on an RPC node that is behind. Check the operator log, the AES repair alert and the RPC. Runbook: docs/runbooks/confidential_transfers.md, section Confidential release waiting."
         labels:
           severity: warning
         data:

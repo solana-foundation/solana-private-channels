@@ -533,13 +533,15 @@ impl RpcClientWithRetry {
         .await
     }
 
-    /// Simulate a signed v1 transaction at confirmed, no older than `min_context_slot`.
+    /// Simulate a signed v1 transaction at confirmed, no older than `min_context_slot`: an
+    /// answer below it is an error, as in `get_account_with_context_min_slot`. The result
+    /// comes with the slot it was simulated at.
     pub async fn simulate_versioned_transaction(
         &self,
         transaction: &solana_sdk::transaction::VersionedTransaction,
         min_context_slot: Option<u64>,
     ) -> Result<
-        solana_rpc_client_api::response::RpcSimulateTransactionResult,
+        Response<solana_rpc_client_api::response::RpcSimulateTransactionResult>,
         Box<client_error::Error>,
     > {
         let config = solana_rpc_client_api::config::RpcSimulateTransactionConfig {
@@ -552,10 +554,14 @@ impl RpcClientWithRetry {
             "simulate_versioned_transaction",
             RetryPolicy::Idempotent,
             || async {
-                self.rpc_client
+                let response = self
+                    .rpc_client
                     .simulate_transaction_with_config(transaction, config.clone())
-                    .await
-                    .map(|response| response.value)
+                    .await?;
+                if let Some(min) = min_context_slot.filter(|&min| response.context.slot < min) {
+                    return Err(below_min_context_slot(response.context.slot, min));
+                }
+                Ok::<_, client_error::Error>(response)
             },
         )
         .await
@@ -636,20 +642,6 @@ impl RpcClientWithRetry {
                     value,
                 })
             },
-        )
-        .await
-    }
-
-    /// Get token account balance with retry (read-only, safe to retry)
-    pub async fn get_token_account_balance(
-        &self,
-        pubkey: &Pubkey,
-    ) -> Result<solana_account_decoder_client_types::token::UiTokenAmount, Box<client_error::Error>>
-    {
-        self.with_retry(
-            "get_token_account_balance",
-            RetryPolicy::Idempotent,
-            || async { self.rpc_client.get_token_account_balance(pubkey).await },
         )
         .await
     }

@@ -2672,7 +2672,7 @@ mod tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::OnceLock;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -3007,7 +3007,16 @@ mod tests {
 
     /// `sendTransaction` params carrying one WithdrawFunds signed by `withdrawer`.
     fn withdraw_params(withdrawer: &Keypair) -> Value {
-        let instruction = WithdrawFundsBuilder::new()
+        withdraw_params_to(withdrawer, None)
+    }
+
+    /// `withdraw_params`, paying `destination` when given.
+    fn withdraw_params_to(withdrawer: &Keypair, destination: Option<Pubkey>) -> Value {
+        let mut builder = WithdrawFundsBuilder::new();
+        if let Some(destination) = destination {
+            builder.destination(destination);
+        }
+        let instruction = builder
             .user(withdrawer.pubkey())
             .mint(Pubkey::new_unique())
             .token_account(Pubkey::new_unique())
@@ -3030,8 +3039,23 @@ mod tests {
         json!([encoded, { "encoding": "base64" }])
     }
 
+    /// The Clock account of a node whose chain time is `age` behind ours.
+    fn clock_account(age: Duration) -> Value {
+        let chain_time = (SystemTime::now() - age)
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // The timestamp is the last of Clock's five 8-byte fields.
+        let mut clock = [0; 40];
+        clock[32..].copy_from_slice(&chain_time.to_le_bytes());
+        json!({
+            "owner": "Sysvar1111111111111111111111111111111111111",
+            "data": [BASE64.encode(clock), "base64"],
+        })
+    }
+
     /// A Mainnet `getMultipleAccounts` answer: the instance, then the withdrawer's entry,
-    /// allowed both ways, or null for none.
+    /// allowed both ways, or null for none, then a current Clock.
     fn mainnet_accounts(withdrawals_whitelisted: bool, withdrawer_listed: bool) -> &'static str {
         // Discriminator, bump, version, seed, admin, deposits flag, withdrawals flag, reserved.
         let mut instance = vec![0, 255, 2];
@@ -3053,7 +3077,11 @@ mod tests {
             "id": 1,
             "result": {
                 "context": { "slot": 1 },
-                "value": [{ "owner": owner, "data": [BASE64.encode(&instance), "base64"] }, entry],
+                "value": [
+                    { "owner": owner, "data": [BASE64.encode(&instance), "base64"] },
+                    entry,
+                    clock_account(Duration::ZERO),
+                ],
             },
         })
         .to_string()
@@ -3211,19 +3239,32 @@ mod tests {
         assert_eq!(mainnet_requests.load(Ordering::SeqCst), 1);
     }
 
-    /// A Mainnet stub answering `instance` with an instance that whitelists
-    /// withdrawals, and every other key with no account.
-    async fn start_mainnet_stub(instance: Pubkey) -> SocketAddr {
-        let accounts: Value = serde_json::from_str(mainnet_accounts(true, false)).unwrap();
+    /// A Mainnet stub answering `instance` with an instance that whitelists withdrawals
+    /// when `withdrawals_whitelisted`, the Clock with one of `clocks` per read, the last one
+    /// from then on, and every other key with a whitelist entry when `withdrawer_listed`, or
+    /// no account.
+    async fn start_mainnet_stub(
+        instance: Pubkey,
+        withdrawals_whitelisted: bool,
+        withdrawer_listed: bool,
+        clocks: Vec<Value>,
+    ) -> SocketAddr {
+        let accounts = mainnet_accounts(withdrawals_whitelisted, withdrawer_listed);
+        let accounts: Value = serde_json::from_str(accounts).unwrap();
         let instance_account = accounts["result"]["value"][0].clone();
+        let entry = accounts["result"]["value"][1].clone();
+        let clock_address = solana_sdk::sysvar::clock::ID.to_string();
         let instance = instance.to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
+            let mut answered = 0;
             while let Ok(Ok((mut stream, _))) =
                 tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
             {
+                let clock = &clocks[answered.min(clocks.len() - 1)];
+                answered += 1;
                 let mut buf = vec![0u8; 8192];
                 let read = stream.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..read]).to_string();
@@ -3238,8 +3279,10 @@ mod tests {
                     .map(|key| {
                         if key.as_str() == Some(instance.as_str()) {
                             instance_account.clone()
+                        } else if key.as_str() == Some(clock_address.as_str()) {
+                            clock.clone()
                         } else {
-                            Value::Null
+                            entry.clone()
                         }
                     })
                     .collect();
@@ -3268,7 +3311,8 @@ mod tests {
             .install_default()
             .ok();
         let instance = Pubkey::new_unique();
-        let mainnet = start_mainnet_stub(instance).await;
+        let clocks = vec![clock_account(Duration::ZERO)];
+        let mainnet = start_mainnet_stub(instance, true, false, clocks).await;
         let whitelist = WithdrawWhitelist::from_config(
             Some(&format!("http://{mainnet}")),
             Some(&instance.to_string()),
@@ -3303,6 +3347,133 @@ mod tests {
             .check(&client, &withdraw_params(&second), deadline, second_ip)
             .await;
         assert_eq!(verdict, Verdict::Refused(second.pubkey()));
+    }
+
+    /// What the check says of two withdrawals in a row, when Mainnet answers as
+    /// `start_mainnet_stub` says. It allows one read per clock, so with a single clock the
+    /// second verdict comes from the cache.
+    async fn verdicts_on(
+        withdrawals: [Value; 2],
+        whitelisted: bool,
+        listed: bool,
+        clocks: Vec<Value>,
+    ) -> [Verdict; 2] {
+        verdicts_apart(Duration::ZERO, withdrawals, whitelisted, listed, clocks).await
+    }
+
+    /// `verdicts_on`, with the second withdrawal sent `pause` after the first.
+    async fn verdicts_apart(
+        pause: Duration,
+        withdrawals: [Value; 2],
+        whitelisted: bool,
+        listed: bool,
+        clocks: Vec<Value>,
+    ) -> [Verdict; 2] {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+        let instance = Pubkey::new_unique();
+        let reads = u32::try_from(clocks.len()).unwrap();
+        let reads = Quota::per_hour(NonZeroU32::new(reads).unwrap());
+        let mainnet = start_mainnet_stub(instance, whitelisted, listed, clocks).await;
+        let whitelist = WithdrawWhitelist::from_config(
+            Some(&format!("http://{mainnet}")),
+            Some(&instance.to_string()),
+            reads,
+            reads,
+        )
+        .unwrap()
+        .unwrap();
+        let client =
+            Gateway::new("http://w".into(), "http://r".into(), "*".into(), None, None).client;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let caller: IpAddr = "10.0.0.1".parse().unwrap();
+        let [first, second] = withdrawals;
+        let first = whitelist.check(&client, &first, deadline, caller).await;
+        tokio::time::sleep(pause).await;
+        let second = whitelist.check(&client, &second, deadline, caller).await;
+        [first, second]
+    }
+
+    /// Whether the withdrawal is forwarded because the answer is old, or has no clock to tell.
+    fn is_too_old(verdict: &Verdict) -> bool {
+        matches!(verdict, Verdict::Unchecked(reason)
+            if reason.ends_with("s old") || reason.ends_with("no readable clock"))
+    }
+
+    #[tokio::test]
+    async fn a_recent_mainnet_answer_allows_a_listed_wallet() {
+        let withdrawal = withdraw_params(&Keypair::new());
+        let clocks = vec![clock_account(Duration::ZERO)];
+        let verdicts = verdicts_on([withdrawal.clone(), withdrawal], true, true, clocks).await;
+        assert_eq!(verdicts, [Verdict::Allowed, Verdict::Allowed]);
+    }
+
+    // An old answer cannot vouch for a wallet, so its withdrawal is forwarded with a
+    // warning, from the cache too. Its refusal stands: a refused withdrawal can be sent
+    // again, a forwarded one is burned.
+    #[tokio::test]
+    async fn an_old_mainnet_answer_refuses_but_does_not_allow() {
+        for clock in [clock_account(Duration::from_secs(60)), Value::Null] {
+            let withdrawer = Keypair::new();
+            let withdrawal = withdraw_params(&withdrawer);
+            let withdrawals = [withdrawal.clone(), withdrawal];
+            let clocks = vec![clock];
+
+            let refused = verdicts_on(withdrawals.clone(), true, false, clocks.clone()).await;
+            for verdict in refused {
+                assert_eq!(verdict, Verdict::Refused(withdrawer.pubkey()));
+            }
+
+            for verdict in verdicts_on(withdrawals, true, true, clocks).await {
+                assert!(is_too_old(&verdict), "got: {verdict:?}");
+            }
+        }
+    }
+
+    // An answer keeps ageing in the cache: recent enough when read, it is too old 3 seconds
+    // later, whether or not it says withdrawals are whitelisted.
+    #[tokio::test]
+    async fn an_answer_that_turns_old_in_the_cache_does_not_allow() {
+        let withdrawal = withdraw_params(&Keypair::new());
+        let withdrawals = [withdrawal.clone(), withdrawal];
+        let clocks = vec![clock_account(Duration::from_secs(28))];
+        let pause = Duration::from_secs(3);
+        let (whitelisted, open) = tokio::join!(
+            verdicts_apart(pause, withdrawals.clone(), true, true, clocks.clone()),
+            verdicts_apart(pause, withdrawals, false, false, clocks),
+        );
+        for [read, cached] in [whitelisted, open] {
+            assert_eq!(read, Verdict::Allowed);
+            assert!(is_too_old(&cached), "got: {cached:?}");
+        }
+    }
+
+    // Bob's entry was cached from an old answer. The node catches up, and he withdraws to
+    // Carol: her entry is read fresh, but his still comes from the old answer.
+    #[tokio::test]
+    async fn a_fresh_read_does_not_vouch_for_an_old_cached_entry() {
+        let bob = Keypair::new();
+        let carol = Pubkey::new_unique();
+        let withdrawals = [withdraw_params(&bob), withdraw_params_to(&bob, Some(carol))];
+        let clocks = vec![
+            clock_account(Duration::from_secs(60)),
+            clock_account(Duration::ZERO),
+        ];
+        for verdict in verdicts_on(withdrawals, true, true, clocks).await {
+            assert!(is_too_old(&verdict), "got: {verdict:?}");
+        }
+    }
+
+    // An old answer that says withdrawals are not whitelisted vouches for no wallet either,
+    // and the cache answers with it for every wallet.
+    #[tokio::test]
+    async fn an_old_answer_with_the_whitelist_off_does_not_allow() {
+        let withdrawals = [Keypair::new(), Keypair::new()].map(|wallet| withdraw_params(&wallet));
+        let clocks = vec![clock_account(Duration::from_secs(60))];
+        for verdict in verdicts_on(withdrawals, false, false, clocks).await {
+            assert!(is_too_old(&verdict), "got: {verdict:?}");
+        }
     }
 
     /// A method missing from KNOWN_RPC_METHODS still routes, but its RPC metrics

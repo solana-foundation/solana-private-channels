@@ -1,14 +1,12 @@
 use crate::error::{AccountError, OperatorError};
 use crate::operator::utils::instruction_util::RetryPolicy;
-use crate::operator::utils::rpc_util::is_min_context_slot_error;
+use crate::operator::utils::rpc_util::{below_min_context_slot, is_min_context_slot_error};
 use crate::operator::utils::storage_util::with_storage_backoff;
 use crate::operator::RpcClientWithRetry;
 use crate::storage::common::models::MintStatusAtSlot;
 use crate::storage::Storage;
 use private_channel_confidential::{AeBytes, Ciphertext, ReleaseFee};
-use solana_rpc_client_api::client_error;
-use solana_rpc_client_api::client_error::ErrorKind;
-use solana_rpc_client_api::request::RpcError;
+use solana_commitment_config::CommitmentConfig;
 use solana_sdk::account::Account;
 use solana_sdk::instruction::{AccountMeta, Instruction};
 use solana_sdk::pubkey::Pubkey;
@@ -36,21 +34,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const DECIMALS_OFFSET: usize = 44;
-
-/// `getTokenAccountBalance` returns `RpcResponseError { code: -32602, ... }`
-/// when the ATA does not exist. The lowercased substring match is a fallback
-/// for non-standard RPC providers that may surface the same condition with a
-/// different code.
-fn is_account_not_found(e: &client_error::Error) -> bool {
-    let ErrorKind::RpcError(RpcError::RpcResponseError { code, message, .. }) = &*e.kind else {
-        return false;
-    };
-    if *code == -32602 {
-        return true;
-    }
-    let msg = message.to_lowercase();
-    msg.contains("could not find account") || msg.contains("account not found")
-}
 
 /// Reads a mint, telling "absent" apart from "could not read"; `get_account` merges both.
 ///
@@ -435,42 +418,31 @@ impl MintCache {
         Ok(HookExtras::Resolved(extras))
     }
 
-    /// Live fetch of a token account's raw balance (base units).
+    /// Live fetch of a Token-2022 account's public balance (base units).
     ///
     /// Intended for the permanent-delegate pre-flight: we can't trust our
     /// indexed balance because a permanent delegate may have moved tokens
     /// out of the escrow ATA without emitting a PrivateChannel program event. Only
     /// call this once the reviewed profile says the mint has a permanent delegate.
-    pub async fn get_ata_balance(&self, ata: &Pubkey) -> Result<u64, OperatorError> {
-        let rpc = self.rpc_client.as_ref().ok_or_else(|| {
-            OperatorError::RpcError("get_ata_balance requires an RPC client".to_string())
-        })?;
-
-        // A non-existent ATA is semantically a zero balance — return Ok(0)
-        // so the caller can compare it against the expected amount. Mapping
-        // the not-found error to RpcError would classify it as Transient
-        // and restart the operator forever on a condition that won't heal.
-        match rpc.get_token_account_balance(ata).await {
-            Ok(ui_amount) => ui_amount.amount.parse::<u64>().map_err(|e| {
-                OperatorError::RpcError(format!(
-                    "failed to parse token balance '{}' for {ata}: {e}",
-                    ui_amount.amount
-                ))
-            }),
-            Err(e) if is_account_not_found(&e) => Ok(0),
-            Err(e) => Err(OperatorError::RpcError(format!(
-                "get_token_account_balance({ata}): {e}"
-            ))),
-        }
+    ///
+    /// `min_slot` is the slot the withdrawal's `AllowedMint` read answered at, so a
+    /// backend that has not seen a deposit cannot answer.
+    pub async fn get_ata_balance(&self, ata: &Pubkey, min_slot: u64) -> Result<u64, OperatorError> {
+        let (account, _) = self.read_confidential_account(ata, min_slot).await?;
+        Ok(match account {
+            // No such account is a zero balance. An error would be retried as transient, on
+            // a condition that does not heal.
+            ConfidentialAccountRead::Absent | ConfidentialAccountRead::NotToken2022 => 0,
+            ConfidentialAccountRead::NotConfigured { public_amount, .. } => public_amount,
+            ConfidentialAccountRead::Configured(view) => view.public_amount,
+        })
     }
 
     /// Whether the token account is frozen.
     ///
-    /// Reads the account rather than its balance because `state` is not part of
-    /// the `getTokenAccountBalance` response. Kept separate from
-    /// `get_ata_balance` so a delegated mint's balance check keeps its own
-    /// round-trip; only a mint that is both freezable and delegated pays twice.
-    /// Only call this after `has_freeze_authority` came back true.
+    /// Kept separate from `get_ata_balance` so a delegated mint's balance check
+    /// keeps its own round-trip; only a mint that is both freezable and delegated
+    /// pays twice. Only call this after `has_freeze_authority` came back true.
     ///
     /// `min_slot` is the slot the withdrawal's `AllowedMint` read answered at, so a
     /// backend that has not seen a thaw cannot answer.
@@ -484,9 +456,7 @@ impl MintCache {
             .await
             .map_err(|e| OperatorError::RpcError(format!("get_account({ata}): {e}")))?;
 
-        // An account that does not exist cannot be frozen. `getAccountInfo` reports
-        // absence in its success shape, so unlike the balance read this needs no
-        // error-shape sniffing.
+        // An account that does not exist cannot be frozen.
         let Some(account) = response.value else {
             return Ok(false);
         };
@@ -512,9 +482,13 @@ impl MintCache {
     /// owner can flip the flag after this read, and then the withdraw fee is
     /// the bound. Only call this once the reviewed profile says the mint has
     /// `ConfidentialTransferMint`, the only mint whose accounts can carry it.
+    ///
+    /// `min_slot` is the slot the withdrawal's `AllowedMint` read answered at, so a
+    /// backend that has not seen the credits turned back on cannot answer.
     pub async fn refuses_non_confidential_credits(
         &self,
         ata: &Pubkey,
+        min_slot: u64,
     ) -> Result<bool, OperatorError> {
         let rpc = self.rpc_client.as_ref().ok_or_else(|| {
             OperatorError::RpcError(
@@ -523,7 +497,7 @@ impl MintCache {
         })?;
 
         let response = rpc
-            .get_account_with_context(ata, rpc.rpc_client.commitment())
+            .get_account_with_context_min_slot(ata, rpc.rpc_client.commitment(), Some(min_slot))
             .await
             .map_err(|e| OperatorError::RpcError(format!("get_account({ata}): {e}")))?;
 
@@ -793,35 +767,63 @@ impl MintCache {
         ))
     }
 
-    /// The mint's auditor and fee for a release proof. `None` when the mint has no
-    /// confidential extension, which no configured escrow account can have.
-    pub async fn confidential_mint_params(
+    /// Whether the mint decodes as confidential, read no older than `min_slot`. The epoch
+    /// only picks the fee, which the sender reads for itself.
+    pub async fn is_confidential_mint(
         &self,
         mint: &Pubkey,
         min_slot: u64,
-    ) -> Result<Option<ConfidentialMintParams>, OperatorError> {
+    ) -> Result<bool, OperatorError> {
         let rpc = self.rpc_client.as_ref().ok_or_else(|| {
-            OperatorError::RpcError("confidential_mint_params requires an RPC client".to_string())
+            OperatorError::RpcError("is_confidential_mint requires an RPC client".to_string())
         })?;
-        read_confidential_mint_params(rpc, mint, min_slot).await
+        let account = read_target_mint_account(rpc, mint, Some(min_slot)).await?;
+        Ok(decode_confidential_mint(&account.data, 0).is_some())
     }
 }
 
-/// The mint's auditor and the fee in force at the current epoch, read no older than `min_slot`.
+/// The mint's auditor and the fee in force at the current epoch, with the slot of the last
+/// read. `None` when the mint has no confidential extension, which no configured escrow
+/// account can have.
+///
+/// Both are read at confirmed, where the proofs built from them are simulated: the mint no
+/// older than `min_slot`, the epoch no older than the mint. The epoch only picks the fee, so
+/// it is read only for a mint that has one.
 pub async fn read_confidential_mint_params(
     rpc: &RpcClientWithRetry,
     mint: &Pubkey,
     min_slot: u64,
-) -> Result<Option<ConfidentialMintParams>, OperatorError> {
-    let account = read_target_mint_account(rpc, mint, Some(min_slot)).await?;
-    let epoch = rpc
+) -> Result<Option<(ConfidentialMintParams, u64)>, OperatorError> {
+    let commitment = CommitmentConfig::confirmed();
+    let response = rpc
+        .get_account_with_context_min_slot(mint, commitment, Some(min_slot))
+        .await
+        .map_err(|e| OperatorError::RpcError(format!("get_account({mint}): {e}")))?;
+    let mint_slot = response.context.slot;
+    let account = response
+        .value
+        .ok_or(AccountError::TargetMintMissing { pubkey: *mint })?;
+    let Some(params) = decode_confidential_mint(&account.data, 0) else {
+        return Ok(None);
+    };
+    if params.fee.is_none() {
+        return Ok(Some((params, mint_slot)));
+    }
+    let epoch_info = rpc
         .with_retry("get_epoch_info", RetryPolicy::Idempotent, || async {
-            rpc.rpc_client.get_epoch_info().await
+            let epoch_info = rpc
+                .rpc_client
+                .get_epoch_info_with_commitment(commitment)
+                .await?;
+            if epoch_info.absolute_slot < mint_slot {
+                return Err(below_min_context_slot(epoch_info.absolute_slot, mint_slot));
+            }
+            Ok(epoch_info)
         })
         .await
-        .map_err(|e| OperatorError::RpcError(format!("get_epoch_info: {e}")))?
-        .epoch;
-    Ok(decode_confidential_mint(&account.data, epoch))
+        .map_err(|e| OperatorError::RpcError(format!("get_epoch_info: {e}")))?;
+    Ok(decode_confidential_mint(&account.data, epoch_info.epoch)
+        .map(|params| (params, epoch_info.absolute_slot)))
 }
 
 /// Raw Token-2022 accounts with the confidential extensions, shared by the operator tests.
@@ -1153,7 +1155,7 @@ mod tests {
         let cache = MintCache::new(storage);
 
         let err = cache
-            .get_ata_balance(&create_test_mint())
+            .get_ata_balance(&create_test_mint(), 1)
             .await
             .expect_err("get_ata_balance should require RPC");
         assert!(
@@ -1163,59 +1165,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_ata_balance_parses_amount_from_rpc() {
-        let ata = Pubkey::new_unique();
-        let balance_response = serde_json::json!({
-            "context": {"slot": 1},
-            "value": {
-                "amount": "123456789",
-                "decimals": 6,
-                "uiAmount": 123.456789,
-                "uiAmountString": "123.456789"
-            }
-        });
+    async fn get_ata_balance_reads_the_account_amount() {
+        let amount = 123_456_789;
+        let cache = cache_answering(confidential_fixtures::rpc_account(
+            &TOKEN_2022_PROGRAM_ID,
+            &create_mock_token_account_data(amount, false),
+            1,
+        ));
 
-        let mut mocks = std::collections::HashMap::new();
-        mocks.insert(RpcRequest::GetTokenAccountBalance, balance_response);
-        let rpc_client = RpcClientWithRetry::new_mocked(mocks);
-
-        let storage = Arc::new(Storage::Mock(MockStorage::new()));
-        let cache = MintCache::with_rpc(storage, Arc::new(rpc_client));
-
-        let balance = cache.get_ata_balance(&ata).await.unwrap();
-        assert_eq!(balance, 123_456_789);
+        let balance = cache
+            .get_ata_balance(&Pubkey::new_unique(), 1)
+            .await
+            .unwrap();
+        assert_eq!(balance, amount);
     }
 
     #[tokio::test]
     async fn get_ata_balance_treats_a_missing_account_as_zero() {
-        let mut server = mockito::Server::new_async().await;
-        // The JSON-RPC code Solana returns for a token account that does not exist.
-        server
-            .mock("POST", "/")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"could not find account"},"id":1}"#,
-            )
-            .expect_at_least(1)
-            .create_async()
-            .await;
-
-        let rpc = RpcClientWithRetry::with_retry_config(
-            server.url(),
-            RetryConfig {
-                max_attempts: 1,
-                base_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(2),
-            },
-            CommitmentConfig::confirmed(),
-        );
-
         let storage = Arc::new(Storage::Mock(MockStorage::new()));
-        let cache = MintCache::with_rpc(storage, Arc::new(rpc));
+        let cache = MintCache::with_rpc(storage, Arc::new(rpc_reporting_absent_account()));
 
         let balance = cache
-            .get_ata_balance(&Pubkey::new_unique())
+            .get_ata_balance(&Pubkey::new_unique(), 1)
             .await
             .expect("a missing ATA is a zero balance, not a transient failure");
         assert_eq!(balance, 0);
@@ -1236,8 +1207,6 @@ mod tests {
         );
     }
 
-    /// The whole point of reading the account instead of the balance: `state` is
-    /// absent from the `getTokenAccountBalance` response.
     #[tokio::test]
     async fn is_ata_frozen_reads_the_account_state_byte() {
         for frozen in [false, true] {
@@ -1328,7 +1297,7 @@ mod tests {
 
             assert_eq!(
                 cache
-                    .refuses_non_confidential_credits(&Pubkey::new_unique())
+                    .refuses_non_confidential_credits(&Pubkey::new_unique(), 1)
                     .await
                     .unwrap(),
                 !allow_non_confidential_credits
@@ -1350,7 +1319,7 @@ mod tests {
         }));
 
         assert!(!cache
-            .refuses_non_confidential_credits(&Pubkey::new_unique())
+            .refuses_non_confidential_credits(&Pubkey::new_unique(), 1)
             .await
             .unwrap());
     }
@@ -1363,7 +1332,7 @@ mod tests {
         let cache = MintCache::with_rpc(storage, Arc::new(rpc_reporting_absent_account()));
 
         assert!(!cache
-            .refuses_non_confidential_credits(&Pubkey::new_unique())
+            .refuses_non_confidential_credits(&Pubkey::new_unique(), 1)
             .await
             .expect("a missing ATA is not a transient failure"));
     }
@@ -1375,7 +1344,7 @@ mod tests {
         let cache = cache_answering(token_account_response(0, false));
 
         assert!(cache
-            .refuses_non_confidential_credits(&Pubkey::new_unique())
+            .refuses_non_confidential_credits(&Pubkey::new_unique(), 1)
             .await
             .unwrap());
     }
@@ -1570,12 +1539,73 @@ mod tests {
             .await;
     }
 
+    /// A confidential mint with a fee, the only kind that needs the epoch.
+    fn fee_mint() -> Vec<u8> {
+        let fee = ReleaseFee {
+            basis_points: 50,
+            maximum_fee: 1_000,
+            withdraw_withheld_pubkey: [1; 32],
+        };
+        confidential_fixtures::confidential_mint(None, Some(fee))
+    }
+
+    /// The epoch only picks the fee, so a node that cannot give a recent one does not hold a
+    /// mint that has none.
+    #[tokio::test]
+    async fn a_mint_with_no_fee_does_not_need_the_epoch() {
+        use confidential_fixtures::{confidential_mint, rpc_account};
+        let mint_slot = 20;
+        let account = rpc_account(
+            &spl_token_2022::ID,
+            &confidential_mint(None, None),
+            mint_slot,
+        );
+        let mut server = mockito::Server::new_async().await;
+        for (method, result) in [
+            ("getAccountInfo", account),
+            (
+                "getEpochInfo",
+                serde_json::json!({
+                    "absoluteSlot": mint_slot - 1, "blockHeight": 20, "epoch": 3,
+                    "slotIndex": 20, "slotsInEpoch": 432000, "transactionCount": 0}),
+            ),
+        ] {
+            server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::PartialJson(
+                    serde_json::json!({"method": method}),
+                ))
+                .with_body(
+                    serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string(),
+                )
+                .create_async()
+                .await;
+        }
+        let rpc = RpcClientWithRetry::with_retry_config(
+            server.url(),
+            RetryConfig {
+                max_attempts: 1,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(2),
+            },
+            CommitmentConfig::confirmed(),
+        );
+
+        let params = read_confidential_mint_params(&rpc, &Pubkey::new_unique(), 10).await;
+
+        let no_fee = ConfidentialMintParams {
+            auditor: None,
+            fee: None,
+        };
+        assert_eq!(params.unwrap(), Some((no_fee, mint_slot)));
+    }
+
     /// One failed `getEpochInfo` is retried like every other read of the release path.
     #[tokio::test]
     async fn confidential_mint_params_retry_a_failed_epoch_read() {
-        use confidential_fixtures::{confidential_mint, rpc_account};
+        use confidential_fixtures::rpc_account;
         let mut server = mockito::Server::new_async().await;
-        let account = rpc_account(&spl_token_2022::ID, &confidential_mint(None, None), 20);
+        let account = rpc_account(&spl_token_2022::ID, &fee_mint(), 20);
         server
             .mock("POST", "/")
             .match_body(mockito::Matcher::PartialJson(
@@ -1618,6 +1648,99 @@ mod tests {
         let params = read_confidential_mint_params(&rpc, &Pubkey::new_unique(), 10).await;
         assert!(params.is_ok(), "{params:?}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The epoch picks the fee in force, so an epoch from a node behind the mint read is
+    /// refused and read again.
+    #[tokio::test]
+    async fn an_epoch_older_than_the_mint_is_read_again() {
+        use confidential_fixtures::rpc_account;
+        let mint_slot = 20;
+        let account = rpc_account(&spl_token_2022::ID, &fee_mint(), mint_slot);
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(
+                serde_json::json!({"method": "getAccountInfo"}),
+            ))
+            .with_body(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": account}).to_string(),
+            )
+            .create_async()
+            .await;
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = calls.clone();
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(
+                serde_json::json!({"method": "getEpochInfo"}),
+            ))
+            .with_body_from_request(move |_| {
+                // One slot behind the mint on the first read, level with it on the second.
+                let earlier_calls = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "absoluteSlot": mint_slot - 1 + earlier_calls, "blockHeight": 20, "epoch": 3,
+                    "slotIndex": 20, "slotsInEpoch": 432000, "transactionCount": 0}})
+                .to_string()
+                .into_bytes()
+            })
+            .create_async()
+            .await;
+        let rpc = RpcClientWithRetry::with_retry_config(
+            server.url(),
+            RetryConfig {
+                max_attempts: 3,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(2),
+            },
+            CommitmentConfig::confirmed(),
+        );
+
+        let params = read_confidential_mint_params(&rpc, &Pubkey::new_unique(), 10).await;
+
+        assert!(params.is_ok(), "{params:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The proofs are simulated at confirmed, so the mint and the epoch they are built from
+    /// are read there too, whatever commitment the client uses.
+    #[tokio::test]
+    async fn the_mint_and_the_epoch_are_read_at_confirmed() {
+        use confidential_fixtures::rpc_account;
+        let account = rpc_account(&spl_token_2022::ID, &fee_mint(), 20);
+        let commitments = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = commitments.clone();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/")
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let (config, result) = if body["method"] == "getEpochInfo" {
+                    let epoch_info = serde_json::json!({
+                        "absoluteSlot": 20, "blockHeight": 20, "epoch": 3,
+                        "slotIndex": 20, "slotsInEpoch": 432000, "transactionCount": 0});
+                    (&body["params"][0], epoch_info)
+                } else {
+                    (&body["params"][1], account.clone())
+                };
+                seen.lock().unwrap().push(config["commitment"].clone());
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result})
+                    .to_string()
+                    .into_bytes()
+            })
+            .create_async()
+            .await;
+        let rpc = RpcClientWithRetry::with_retry_config(
+            server.url(),
+            RetryConfig::default(),
+            CommitmentConfig::finalized(),
+        );
+
+        let params = read_confidential_mint_params(&rpc, &Pubkey::new_unique(), 10).await;
+
+        assert!(params.is_ok(), "{params:?}");
+        assert_eq!(*commitments.lock().unwrap(), ["confirmed", "confirmed"]);
     }
 
     fn fast_cache(url: String) -> MintCache {
