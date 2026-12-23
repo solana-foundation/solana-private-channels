@@ -291,7 +291,8 @@ pub async fn capture_custody_snapshot(
 /// A poisoned mint refuses the boot; a lagging one may need the live indexer to clear, so
 /// it only warns here, unless its ledger total is negative, and keeps the operator's fence
 /// closed at runtime.
-/// Both startup paths end here, so an overdrawn ledger sets the halt whichever one ran.
+/// Both startup paths end here, so an overdrawn ledger sets the halt whichever one ran, even
+/// when another check is what stops the boot.
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_against_snapshot(
     config: &ReconciliationConfig,
@@ -303,7 +304,8 @@ pub async fn reconcile_against_snapshot(
     snapshot: &CustodySnapshot,
     confidential_keys: Option<&Keys>,
 ) -> Result<(), IndexerError> {
-    let result = reconcile_snapshot(
+    let halt_if_overdrawn = true;
+    let held = reconcile_snapshot(
         config,
         program_type,
         storage,
@@ -312,18 +314,9 @@ pub async fn reconcile_against_snapshot(
         instance_pda,
         snapshot,
         confidential_keys,
+        halt_if_overdrawn,
     )
-    .await;
-    // The next start fills in new deposits and could pass without the missing rows, so the
-    // refusal must outlive this process. If the flag never lands, startup still refuses.
-    if let Err(IndexerError::Reconciliation(
-        refusal @ ReconciliationError::WithdrawalsExceedDeposits { .. },
-    )) = &result
-    {
-        let reason = format!("reconciliation halt: {refusal}");
-        freeze_pipelines(storage, &None, &reason, HaltKind::Outage).await;
-    }
-    let held = result?;
+    .await?;
     let refused: Vec<String> = held
         .iter()
         .filter(|(_, hold)| !hold.is_transient())
@@ -338,7 +331,8 @@ pub async fn reconcile_against_snapshot(
     .into())
 }
 
-/// The comparison itself; returns the configured mints it held out.
+/// The comparison itself; returns the configured mints it held out. With `halt_if_overdrawn`
+/// a negative ledger total sets the halt; a manual run is read-only and only reports it.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_snapshot(
     config: &ReconciliationConfig,
@@ -349,20 +343,12 @@ async fn reconcile_snapshot(
     instance_pda: &Pubkey,
     snapshot: &CustodySnapshot,
     confidential_keys: Option<&Keys>,
+    halt_if_overdrawn: bool,
 ) -> Result<Vec<(Pubkey, ConfidentialHold)>, IndexerError> {
     if program_type != ProgramType::Escrow {
         info!("Reconciliation skipped (program_type is not Escrow)");
         return Ok(Vec::new());
     }
-
-    // The supply invariant must always run for an escrow indexer, so the channel
-    // RPC is a hard config gate: a missing or blank one fails the boot even in empty state.
-    let channel_rpc_url = channel_rpc_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or(IndexerError::Reconciliation(
-            ReconciliationError::MissingChannelRpc,
-        ))?;
 
     info!(
         instance_pda = %instance_pda,
@@ -396,34 +382,6 @@ async fn reconcile_snapshot(
         .chain(check.balances.keys().map(Pubkey::to_string))
         .collect();
 
-    if mints.is_empty() && held.is_empty() {
-        // Reached only when both the escrow sweep and the DB are genuinely empty, i.e. a truly-first deploy.
-        info!("Both on-chain escrow and DB are empty; reconciliation passed (empty state)");
-        return Ok(held);
-    }
-
-    info!(
-        mint_count = mints.len(),
-        "Comparing DB totals against on-chain escrow balances"
-    );
-
-    // The supply invariant runs first because it reads the chain on both sides and so
-    // means the same thing however far behind the ledger is. Reporting the ledger
-    // mismatch ahead of it would hide the graver finding whenever both are true, and
-    // would send startup back for another catch-up that cannot change this answer.
-    if !mints.is_empty() {
-        check_channel_supply_invariant(
-            channel_rpc_url,
-            rpc_url,
-            instance_pda,
-            config,
-            &mints,
-            snapshot.slot,
-            &check,
-        )
-        .await?;
-    }
-
     // A ledger checkpointed below the snapshot is missing releases that already left custody,
     // and reading those as a shortfall would fail an otherwise healthy boot. Re-read it with
     // the operator's own completions standing in for the releases the indexer has yet to
@@ -452,8 +410,63 @@ async fn reconcile_snapshot(
         None => ledger,
     };
 
-    let set = build_reconciliation_set(&judgeable_rows(ledger, &held), &check.balances);
-    refuse_overdrawn_ledger(config, &set, &held)?;
+    let rows = judgeable_rows(ledger, &held, &check.mismatched);
+    let set = build_reconciliation_set(&rows, &check.balances);
+    // The next start fills in new deposits and could pass without the missing rows, so the
+    // finding must outlive this process. The halt is set before any other check can stop the
+    // run or spend time retrying the channel. If the flag never lands, startup still refuses.
+    let overdrawn = refuse_overdrawn_ledger(config, &set, &check);
+    if let (true, Err(refusal)) = (halt_if_overdrawn, &overdrawn) {
+        let reason = format!("reconciliation halt: {refusal}");
+        freeze_pipelines(storage, &None, &reason, HaltKind::Outage).await;
+    }
+
+    // The supply invariant must always run for an escrow indexer, so the channel
+    // RPC is a hard config gate: a missing or blank one fails the boot even in empty state.
+    let channel_rpc_url = channel_rpc_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(IndexerError::Reconciliation(
+            ReconciliationError::MissingChannelRpc,
+        ))?;
+
+    if let Some((mint, reason)) = check.mismatched.first() {
+        return Err(ReconciliationError::ConfidentialCustodyUnreadable {
+            mint: mint.to_string(),
+            reason: reason.clone(),
+        }
+        .into());
+    }
+
+    if mints.is_empty() && held.is_empty() {
+        // Reached only when both the escrow sweep and the DB are genuinely empty, i.e. a truly-first deploy.
+        info!("Both on-chain escrow and DB are empty; reconciliation passed (empty state)");
+        return Ok(held);
+    }
+
+    info!(
+        mint_count = mints.len(),
+        "Comparing DB totals against on-chain escrow balances"
+    );
+
+    // The supply invariant is reported ahead of the ledger because it reads the chain on both
+    // sides and so means the same thing however far behind the ledger is. Reporting the ledger
+    // mismatch ahead of it would hide the graver finding whenever both are true, and
+    // would send startup back for another catch-up that cannot change this answer.
+    if !mints.is_empty() {
+        check_channel_supply_invariant(
+            channel_rpc_url,
+            rpc_url,
+            instance_pda,
+            config,
+            &mints,
+            snapshot.slot,
+            &check,
+        )
+        .await?;
+    }
+
+    overdrawn?;
     if let Some((mint, net)) = set.over_limit.first() {
         return Err(ReconciliationError::DbBalanceOverflow {
             mint: mint.clone(),
@@ -467,17 +480,20 @@ async fn reconcile_snapshot(
 }
 
 /// Configured mints judged from the snapshot's account reads: custody with each counted mint at
-/// public + pending + verified available, and the mints held out.
+/// public + pending + verified available, the mints held out, and the mints whose custody did
+/// not open, with the reason.
 struct ConfidentialCheck<'a> {
     storage: &'a Storage,
     keys: Option<&'a Keys>,
     balances: HashMap<Pubkey, u64>,
     held: Vec<(Pubkey, ConfidentialHold)>,
+    mismatched: Vec<(Pubkey, String)>,
 }
 
-/// Judge every configured mint in `snapshot` by the runtime's rules. A mismatch stops the run,
-/// since that mint's custody is unknown; held mints are left out with a warning, except a
-/// foreign-key mint, which is compared on its public balance.
+/// Judge every configured mint in `snapshot` by the runtime's rules. A mismatch leaves that
+/// mint's custody unknown, so the caller must stop the run once the ledger is judged; held
+/// mints are left out with a warning, except a foreign-key mint, which is compared on its
+/// public balance.
 async fn judge_confidential_custody<'a>(
     storage: &'a Storage,
     keys: Option<&'a Keys>,
@@ -493,11 +509,6 @@ async fn judge_confidential_custody<'a>(
             reason = %reason,
             "RECONCILIATION ALERT: confidential custody does not match its escrow account"
         );
-        return Err(ReconciliationError::ConfidentialCustodyUnreadable {
-            mint: mint.to_string(),
-            reason: reason.clone(),
-        }
-        .into());
     }
     for (mint, hold) in &resolved.held {
         if hold.reconciled_on_public() {
@@ -515,25 +526,31 @@ async fn judge_confidential_custody<'a>(
             .into_iter()
             .filter(|(_, hold)| !hold.reconciled_on_public())
             .collect(),
+        mismatched: resolved.mismatched,
     })
 }
 
-/// Ledger rows without the held mints, whose custody cannot be compared. A lagging mint with a
-/// negative total stays in, since the ledger alone proves it. A poisoned one does not: its
-/// undecrypted deposits are stored as 0, so its total proves nothing.
+/// Ledger rows without the held and mismatched mints, whose custody cannot be compared. A
+/// lagging or mismatched mint with a negative total stays in, since the ledger alone proves it.
+/// A poisoned one does not: its undecrypted deposits are stored as 0, so its total proves nothing.
 fn judgeable_rows(
     rows: Vec<MintDbBalance>,
     held: &[(Pubkey, ConfidentialHold)],
+    mismatched: &[(Pubkey, String)],
 ) -> Vec<MintDbBalance> {
-    let held: HashMap<String, ConfidentialHold> = held
+    // For each mint with unknown custody, whether its ledger total can still be trusted.
+    let uncounted: HashMap<String, bool> = held
         .iter()
-        .map(|(mint, hold)| (mint.to_string(), *hold))
+        .map(|(mint, hold)| (mint.to_string(), hold.is_transient()))
+        .chain(mismatched.iter().map(|(mint, _)| (mint.to_string(), true)))
         .collect();
     rows.into_iter()
         .filter(|row| {
-            held.get(&row.mint_address).is_none_or(|hold| {
-                hold.is_transient() && row.total_withdrawals > row.total_deposits
-            })
+            uncounted
+                .get(&row.mint_address)
+                .is_none_or(|&total_trusted| {
+                    total_trusted && row.total_withdrawals > row.total_deposits
+                })
         })
         .collect()
 }
@@ -610,6 +627,7 @@ pub async fn run_manual_reconciliation(
                 .into())
             }
         }
+        let halt_if_overdrawn = false;
         let held = reconcile_snapshot(
             config,
             ProgramType::Escrow,
@@ -619,6 +637,7 @@ pub async fn run_manual_reconciliation(
             instance_pda,
             &snapshot,
             confidential_keys,
+            halt_if_overdrawn,
         )
         .await?;
         // A manual run is asked for a verdict, so a mint it could not judge is reported.
@@ -984,7 +1003,7 @@ fn build_reconciliation_set(
 fn refuse_overdrawn_ledger(
     config: &ReconciliationConfig,
     set: &ReconciliationSet,
-    held: &[(Pubkey, ConfidentialHold)],
+    check: &ConfidentialCheck<'_>,
 ) -> Result<(), ReconciliationError> {
     if set.overdrawn.is_empty() {
         return Ok(());
@@ -1004,8 +1023,16 @@ fn refuse_overdrawn_ledger(
                 .collect(),
         ),
         unchecked: list(
-            held.iter()
+            check
+                .held
+                .iter()
                 .map(|(mint, hold)| format!("{mint} ({})", hold.label()))
+                .chain(
+                    check
+                        .mismatched
+                        .iter()
+                        .map(|(mint, _)| format!("{mint} (custody mismatch)")),
+                )
                 .collect(),
         ),
         short: list(
@@ -2164,6 +2191,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A failed supply check is the error returned, but it must not hide a negative total: new
+    /// deposits could cover the gap by the next start. Startup sets the halt; a manual run is
+    /// read-only.
+    #[tokio::test]
+    async fn a_negative_total_sets_the_halt_when_the_supply_check_fails() {
+        let custody = 500;
+        for supply in [None, Some(custody * 10)] {
+            for manual in [false, true] {
+                let mut server = mockito::Server::new_async().await;
+                let seed = Pubkey::new_unique();
+                let mint = Pubkey::new_unique();
+                mock_escrow_sweep(&mut server, &seed, &[(mint.to_string(), custody)]).await;
+                match supply {
+                    Some(supply) => mock_channel_supply(&mut server, supply).await,
+                    None => mock_channel_supply_failure(&mut server).await,
+                }
+                let mock = MockStorage::new();
+                mock.set_mint_balances(vec![make_mint_balance(&mint.to_string(), 100, 150)]);
+                // mock_escrow_sweep answers at slot 100.
+                mock.set_checkpoint(&program_key(ProgramType::Escrow), 100);
+                let storage = Arc::new(Storage::Mock(mock.clone()));
+
+                let result = confidential_run(manual, &storage, &server.url(), &seed).await;
+                let reported = match &result {
+                    Err(IndexerError::Reconciliation(
+                        ReconciliationError::SupplyInvariantUnverified { .. },
+                    )) => supply.is_none(),
+                    Err(IndexerError::Reconciliation(
+                        ReconciliationError::SupplyExceedsCustody { .. },
+                    )) => supply.is_some(),
+                    _ => false,
+                };
+                assert!(reported, "supply {supply:?} manual {manual}: {result:?}");
+                if manual {
+                    assert!(storage.is_reconciliation_halted().await.unwrap().is_none());
+                    continue;
+                }
+
+                server.reset();
+                mock_escrow_sweep(&mut server, &seed, &[(mint.to_string(), custody)]).await;
+                mock_channel_supply(&mut server, 0).await;
+                mock.set_mint_balances(vec![make_mint_balance(&mint.to_string(), 180, 150)]);
+                let restarted = confidential_run(manual, &storage, &server.url(), &seed).await;
+                assert!(
+                    restarted.is_ok(),
+                    "new deposits hide the gap: {restarted:?}"
+                );
+                let halt = storage.is_reconciliation_halted().await.unwrap();
+                let halt = halt.expect("the halt outlives the restart");
+                assert!(!halt.insolvency);
+                assert!(
+                    halt.reason.contains(&format!("{mint} (net -50)")),
+                    "{}",
+                    halt.reason
+                );
+            }
+        }
+    }
+
+    /// A missing channel RPC URL stops the boot before the supply check, and still must not
+    /// hide a negative total.
+    #[tokio::test]
+    async fn a_negative_total_sets_the_halt_when_the_channel_rpc_is_missing() {
+        let mut server = mockito::Server::new_async().await;
+        let seed = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        mock_escrow_sweep(&mut server, &seed, &[(mint.to_string(), 500)]).await;
+        let mock = MockStorage::new();
+        mock.set_mint_balances(vec![make_mint_balance(&mint.to_string(), 100, 150)]);
+        let storage = Storage::Mock(mock);
+
+        let result = run_startup_reconciliation(
+            &ReconciliationConfig::default(),
+            ProgramType::Escrow,
+            &storage,
+            &server.url(),
+            None,
+            &seed,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(IndexerError::Reconciliation(
+                    ReconciliationError::MissingChannelRpc
+                ))
+            ),
+            "{result:?}"
+        );
+        let halt = storage.is_reconciliation_halted().await.unwrap();
+        let reason = halt.expect("halt set").reason;
+        assert!(reason.contains(&format!("{mint} (net -50)")), "{reason}");
     }
 
     /// Behind the snapshot, completed withdrawals stand in for releases not yet recorded. The
@@ -3777,6 +3899,71 @@ mod tests {
         assert_eq!(overdrawn, format!("{held_mint} (net -50)"));
     }
 
+    /// Unreadable confidential custody is the error returned, but it must not hide a negative
+    /// total, on that mint or another. The unreadable mint is named as unchecked, never short.
+    #[tokio::test]
+    async fn a_negative_total_sets_the_halt_when_confidential_custody_mismatches() {
+        use crate::operator::confidential_custody::tests::mismatched;
+        let keys = private_channel_confidential::test_support::keys();
+        let (seed, mismatched_mint, other_mint) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let mut server = mockito::Server::new_async().await;
+        mock_confidential_sweep(
+            &mut server,
+            &seed,
+            &mismatched_mint,
+            900,
+            &mismatched(&keys),
+            &[(other_mint.to_string(), 900)],
+        )
+        .await;
+        mock_channel_supply(&mut server, 0).await;
+
+        let far_above_custody = 10_000_000;
+        for (negative_mint, solvent_mint, solvent_deposits) in [
+            (mismatched_mint, other_mint, 900),
+            (other_mint, mismatched_mint, far_above_custody),
+        ] {
+            for manual in [false, true] {
+                let mock = MockStorage::new();
+                mock.set_mint_balances(vec![
+                    make_mint_balance(&negative_mint.to_string(), 100, 150),
+                    make_mint_balance(&solvent_mint.to_string(), solvent_deposits, 0),
+                ]);
+                // mock_confidential_sweep answers at slot 100.
+                mock.set_checkpoint(&program_key(ProgramType::Escrow), 100);
+                let storage = Arc::new(Storage::Mock(mock));
+
+                let result = confidential_run(manual, &storage, &server.url(), &seed).await;
+                assert!(
+                    matches!(
+                        &result,
+                        Err(IndexerError::Reconciliation(
+                            ReconciliationError::ConfidentialCustodyUnreadable { mint, .. }
+                        )) if *mint == mismatched_mint.to_string()
+                    ),
+                    "manual {manual}: {result:?}"
+                );
+                let halt = storage.is_reconciliation_halted().await.unwrap();
+                if manual {
+                    assert!(halt.is_none(), "{halt:?}");
+                    continue;
+                }
+                let reason = halt.expect("halt set").reason;
+                for named in [
+                    format!("deposited for {negative_mint} (net -50),"),
+                    format!("not checked: {mismatched_mint} (custody mismatch);"),
+                    "short of custody: none;".to_string(),
+                ] {
+                    assert!(reason.contains(&named), "{named} not in {reason}");
+                }
+            }
+        }
+    }
+
     /// Of the held rows, only a lagging mint's negative total can be judged.
     #[test]
     fn only_a_lagging_held_mints_negative_total_is_judgeable() {
@@ -3789,7 +3976,7 @@ mod tests {
             (ConfidentialHold::PendingTooLarge, 50, false),
         ] {
             let row = make_mint_balance(&mint.to_string(), 100, withdrawn);
-            let rows = judgeable_rows(vec![row], &[(mint, hold)]);
+            let rows = judgeable_rows(vec![row], &[(mint, hold)], &[]);
             assert_eq!(rows.len() == 1, kept, "{hold:?} withdrawn {withdrawn}");
         }
     }

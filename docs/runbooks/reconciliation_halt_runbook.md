@@ -550,6 +550,13 @@ The refusal reads `the ledger shows more withdrawn than deposited for <mints>`, 
 the mints whose custody is below what the ledger owes. The repair rebuilds the escrow rows
 from the chain. Follow every step in order.
 
+**Exception: a restored database with backfill off.** The escrow indexer can refuse with no
+rows missing: it counts withdrawals completed since the restore, but not yet the deposits
+above its checkpoint. Its log then also says `Ledger is behind the custody snapshot`. Start it
+once with `indexer.backfill.enabled = true`. If it passes, clear the halt with the SQL in
+[Recover](#recover-only-after-backing-is-confirmed) and restart both operators. If it refuses
+over a negative total again, follow the steps below.
+
 ### 1. Set a halt, then rule out a drain
 
 If no halt is set, set one now, with the mint and amount in the reason. It leaves an
@@ -564,8 +571,8 @@ ON CONFLICT (id) DO UPDATE
  WHERE NOT (reconciliation_halt.halted AND reconciliation_halt.insolvency);
 ```
 
-Do the full repair even if a later start or `reconcile` passes: new deposits can hide the
-negative total without restoring the missing rows.
+Apart from that exception, do the full repair even if a later start or `reconcile` passes:
+new deposits can hide the negative total without restoring the missing rows.
 
 This check is approximate, since services are still running. Compare custody with supply
 for each negative mint, as in
@@ -586,7 +593,18 @@ indexer is running and caught up. Read the message, not just the exit code:
 
 If the escrow indexer refused to start over a negative total, read its message the same way,
 but act on a shortfall only if it is listed on two starts in a row: one start can list a
-shortfall that clears once the indexer catches up.
+shortfall that clears once the indexer catches up. Read the error it exited with, not the
+halt reason: the halt is set before the supply check runs, so it does not show that the
+check passed.
+
+Last, check that the resync in step 7 can run. It needs the channel's whole history:
+
+```bash
+docker exec private-channel-gateway sh -c 'curl -s "http://localhost:${GATEWAY_INTERNAL_PORT:-8904}" -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getFirstAvailableBlock\"}"'
+```
+
+If the result is not `0`, the channel was truncated and the resync will refuse: keep the halt
+set and [escalate](_escalation.md).
 
 ### 2. Settle deposits
 

@@ -314,7 +314,8 @@ What happens after `postgres-indexer` is restored to an earlier point:
    startup (unless in backfill-only mode). Releases the restored DB no longer counts as
    `completed` show as a custody shortfall, so it exits with `RECONCILIATION ALERT ... shortfall`
    and restarts in a loop until those nonces are tied to rows (see below). It indexes before
-   that check, so `observed_releases` still fills.
+   that check, so `observed_releases` still fills. With backfill off it checks first, so set
+   `indexer.backfill.enabled = true` for its first start after a restore.
 
 ## What a refusal after a restore means
 

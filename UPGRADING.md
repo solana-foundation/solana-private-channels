@@ -311,6 +311,11 @@ starting the operators.
 If the escrow indexer didn't start at or before the instance's creation slot, run the escrow
 resync before upgrading, even if the query finds nothing.
 
+Both the repair and the resync refuse on a truncated channel, so first run the
+`getFirstAvailableBlock` check at the end of
+[step 1](docs/runbooks/reconciliation_halt_runbook.md#1-set-a-halt-then-rule-out-a-drain) of
+the repair. If the result is not `0`, [escalate](docs/runbooks/_escalation.md) before upgrading.
+
 ## Rehearsal
 
 Before the first upgrade on a shared environment, rehearse on devnet: deploy N, run a
