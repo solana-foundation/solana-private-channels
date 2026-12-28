@@ -241,7 +241,7 @@ pub async fn fill_slot_range(
         for (slot, block_fetch) in blocks {
             let mut blockhash = None;
             match block_fetch {
-                BlockFetch::Present(block) => {
+                BlockFetch::Present(mut block) => {
                     // A block with incomplete meta, or holding a supported instruction that
                     // will not decode, leaves the slot's contents unknown. Try one fallback
                     // re-fetch, then abort before the SlotComplete send so the checkpoint
@@ -249,7 +249,7 @@ pub async fn fill_slot_range(
                     // way, so only a fuller endpoint or a code fix clears it.
                     let instructions_with_meta = match decode_fetched_block(
                         rpc_poller,
-                        &block,
+                        &mut block,
                         slot,
                         program_type,
                         escrow_instance_id.as_ref(),

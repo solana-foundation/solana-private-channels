@@ -87,7 +87,7 @@ pub(crate) async fn refetch_slot_via_fallback(
     program_type: ProgramType,
     escrow_instance_id: Option<&solana_sdk::pubkey::Pubkey>,
 ) -> Option<Vec<InstructionWithMetadata>> {
-    let block = match fallback.get_block_present(slot).await {
+    let mut block = match fallback.get_block_present(slot).await {
         Ok(Some(block)) if block.blockhash == expected_blockhash => block,
         // A different hash for the same slot means the fallback is on another cluster or a
         // divergent fork, so it can never substitute. Said out loud because the rejection
@@ -103,7 +103,7 @@ pub(crate) async fn refetch_slot_via_fallback(
         _ => return None,
     };
 
-    decode_fetched_block(fallback, &block, slot, program_type, escrow_instance_id)
+    decode_fetched_block(fallback, &mut block, slot, program_type, escrow_instance_id)
         .await
         .ok()
 }
@@ -113,7 +113,7 @@ pub(crate) async fn refetch_slot_via_fallback(
 /// Withdraw skips this: the channel node builds both views from one list, so it proves nothing.
 pub(crate) async fn decode_fetched_block(
     poller: &RpcPoller,
-    block: &super::types::RpcBlock,
+    block: &mut super::types::RpcBlock,
     slot: u64,
     program_type: ProgramType,
     escrow_instance_id: Option<&solana_sdk::pubkey::Pubkey>,
@@ -131,6 +131,23 @@ pub(crate) async fn decode_fetched_block(
                     .to_string(),
             });
         }
+    } else if let Some(index) = block
+        .transactions
+        .iter()
+        .position(|tx| tx.needs_index_key())
+    {
+        // Get the entire slot's keys once. Doing this at decode time lets the
+        // archival endpoint recover a torn read and avoids work for gap witnesses.
+        let reject = |reason| decoder::SlotRejection::Malformed {
+            signature: format!("tx#{index}"),
+            reason,
+        };
+        let view = poller
+            .signatures_view(slot)
+            .await
+            .map_err(|err| reject(err.to_string()))?
+            .ok_or_else(|| reject("missing v2 signatures view".into()))?;
+        block.attach_index_keys(view).map_err(reject)?;
     }
     decoder::decode_slot(block, slot, program_type, escrow_instance_id)
 }
@@ -237,7 +254,7 @@ impl DataSource for RpcPollingSource {
                 for (slot, block_result) in blocks {
                     let mut blockhash = None;
                     match block_result {
-                        Ok(BlockFetch::Present(block)) => {
+                        Ok(BlockFetch::Present(mut block)) => {
                             // A block with incomplete meta, or holding a supported instruction
                             // that will not decode, leaves the slot's contents unknown. Try
                             // one fallback re-fetch; if that is unconfigured, unavailable or
@@ -248,7 +265,7 @@ impl DataSource for RpcPollingSource {
                                 _ = cancellation_token.cancelled() => break,
                                 decoded = decode_fetched_block(
                                     &poller,
-                                    &block,
+                                    &mut block,
                                     slot,
                                     program_type,
                                     escrow_instance_id.as_ref(),
@@ -412,10 +429,15 @@ impl DataSource for RpcPollingSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{BackfillError, IndexerError};
+    use crate::indexer::backfill::fill_slot_range;
+    use crate::test_utils::rpc_blocks::{create_test_block, v2_transaction};
     use crate::test_utils::rpc_mocks::{mock_get_blocks, mock_get_blocks_with_limit};
     use mockito::Server;
     use serde_json::json;
     use tokio::sync::mpsc;
+
+    const WITHDRAW_HASH: &str = "TestBlockHash11111111111111111111111111111";
 
     fn mock_get_slot(server: &mut Server, slot: u64) -> mockito::Mock {
         server
@@ -547,18 +569,18 @@ mod tests {
         data.extend_from_slice(&1000u64.to_le_bytes());
         data.push(0);
         let ix_data = bs58::encode(data).into_string();
-        let mut account_keys = vec![PRIVATE_CHANNEL_WITHDRAW_PROGRAM_ID.to_string()];
-        for seed in 1u8..=5 {
-            account_keys.push(crate::test_utils::pubkey::test_pubkey(seed).to_string());
-        }
+        let mut account_keys: Vec<_> = (1u8..=5)
+            .map(|seed| crate::test_utils::pubkey::test_pubkey(seed).to_string())
+            .collect();
+        account_keys.push(PRIVATE_CHANNEL_WITHDRAW_PROGRAM_ID.to_string());
         json!({
             "transaction": {
-                "signatures": [crate::test_utils::pubkey::test_sig("sig_missing_meta")],
+                "signatures": [crate::test_utils::pubkey::test_sig("withdraw")],
                 "message": {
                     "accountKeys": account_keys,
                     "instructions": [{
-                        "programIdIndex": 0,
-                        "accounts": [1, 2, 3, 4, 5],
+                        "programIdIndex": 5,
+                        "accounts": [0, 1, 2, 3, 4],
                         "data": ix_data
                     }]
                 }
@@ -567,27 +589,40 @@ mod tests {
         })
     }
 
-    /// getBlock returns a block carrying one in-scope transaction with `meta: null`.
-    /// The block is well-formed JSON but incomplete; the guard must reject it.
-    fn mock_get_block_missing_meta(
+    fn successful_withdraw() -> serde_json::Value {
+        withdraw_block_transaction(json!({
+            "err": null,
+            "logMessages": null,
+            "innerInstructions": null,
+            "loadedAddresses": { "writable": [], "readonly": [] }
+        }))
+    }
+
+    fn mock_withdraw_block(
         server: &mut Server,
         slot: u64,
+        blockhash: &str,
+        transactions: Vec<serde_json::Value>,
         expect_at_least: usize,
     ) -> mockito::Mock {
         server
             .mock("POST", "/")
             .match_body(mockito::Matcher::PartialJson(json!({
                 "method": "getBlock",
-                "params": [slot]
+                "params": [slot, {
+                    "encoding": "json",
+                    "transactionDetails": "full",
+                    "maxSupportedTransactionVersion": 2
+                }]
             })))
             .with_status(200)
             .with_body(
                 json!({
                     "jsonrpc": "2.0",
                     "result": {
-                        "blockhash": "TestBlockHash11111111111111111111111111111",
+                        "blockhash": blockhash,
                         "parentSlot": slot - 1,
-                        "transactions": [withdraw_block_transaction(serde_json::Value::Null)]
+                        "transactions": transactions
                     },
                     "id": 1
                 })
@@ -595,6 +630,20 @@ mod tests {
             )
             .expect_at_least(expect_at_least)
             .create()
+    }
+
+    fn mock_get_block_missing_meta(
+        server: &mut Server,
+        slot: u64,
+        expect_at_least: usize,
+    ) -> mockito::Mock {
+        mock_withdraw_block(
+            server,
+            slot,
+            WITHDRAW_HASH,
+            vec![withdraw_block_transaction(serde_json::Value::Null)],
+            expect_at_least,
+        )
     }
 
     /// getBlock returns the same in-scope transaction but with complete (successful)
@@ -604,49 +653,13 @@ mod tests {
         slot: u64,
         expect_at_least: usize,
     ) -> mockito::Mock {
-        mock_get_block_complete_withdraw_with_hash(
+        mock_withdraw_block(
             server,
             slot,
-            "TestBlockHash11111111111111111111111111111",
+            WITHDRAW_HASH,
+            vec![successful_withdraw()],
             expect_at_least,
         )
-    }
-
-    /// As `mock_get_block_complete_withdraw` but with a caller-chosen blockhash, to
-    /// exercise the primary/fallback blockhash cross-check.
-    fn mock_get_block_complete_withdraw_with_hash(
-        server: &mut Server,
-        slot: u64,
-        blockhash: &str,
-        expect_at_least: usize,
-    ) -> mockito::Mock {
-        let meta = json!({
-            "err": null,
-            "logMessages": null,
-            "innerInstructions": null,
-            "loadedAddresses": { "writable": [], "readonly": [] }
-        });
-        server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "method": "getBlock",
-                "params": [slot]
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "jsonrpc": "2.0",
-                    "result": {
-                        "blockhash": blockhash,
-                        "parentSlot": slot - 1,
-                        "transactions": [withdraw_block_transaction(meta)]
-                    },
-                    "id": 1
-                })
-                .to_string(),
-            )
-            .expect_at_least(expect_at_least)
-            .create()
     }
 
     /// An Unavailable slot must fail closed exactly like a transport error:
@@ -998,26 +1011,13 @@ mod tests {
             "innerInstructions": null,
             "loadedAddresses": { "writable": [], "readonly": [] }
         });
-        let _m_primary = primary
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "method": "getBlock",
-                "params": [slot]
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "jsonrpc": "2.0",
-                    "result": {
-                        "blockhash": "TestBlockHash11111111111111111111111111111",
-                        "parentSlot": slot - 1,
-                        "transactions": [withdraw_block_transaction(meta_without_err)]
-                    },
-                    "id": 1
-                })
-                .to_string(),
-            )
-            .create();
+        let _m_primary = mock_withdraw_block(
+            &mut primary,
+            slot,
+            WITHDRAW_HASH,
+            vec![withdraw_block_transaction(meta_without_err)],
+            1,
+        );
         let m_fallback = mock_get_block_complete_withdraw(&mut fallback, slot, 1);
 
         let mut source = RpcPollingSource::new(
@@ -1057,40 +1057,6 @@ mod tests {
         );
     }
 
-    /// getBlock returns the withdraw transaction with a signature that is not 64 bytes, a shape
-    /// no validator produces.
-    fn mock_get_block_malformed_withdraw(server: &mut Server, slot: u64) -> mockito::Mock {
-        let meta = json!({
-            "err": null,
-            "logMessages": null,
-            "innerInstructions": null,
-            "loadedAddresses": { "writable": [], "readonly": [] }
-        });
-        let mut transaction = withdraw_block_transaction(meta);
-        transaction["transaction"]["signatures"] = json!([bs58::encode([1u8; 63]).into_string()]);
-        server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::PartialJson(json!({
-                "method": "getBlock",
-                "params": [slot]
-            })))
-            .with_status(200)
-            .with_body(
-                json!({
-                    "jsonrpc": "2.0",
-                    "result": {
-                        "blockhash": "TestBlockHash11111111111111111111111111111",
-                        "parentSlot": slot - 1,
-                        "transactions": [transaction]
-                    },
-                    "id": 1
-                })
-                .to_string(),
-            )
-            .expect_at_least(1)
-            .create()
-    }
-
     /// A malformed transaction fails the slot like missing meta does: with no fallback the
     /// slot never completes, and a fallback serving the block intact recovers it.
     #[tokio::test]
@@ -1098,8 +1064,10 @@ mod tests {
         let mut primary = Server::new_async().await;
         let _slot = mock_get_slot(&mut primary, 101);
         let _enum = mock_get_blocks(&mut primary, 100, 100, &[100]);
+        let mut transaction = successful_withdraw();
+        transaction["transaction"]["signatures"] = json!([bs58::encode([1u8; 63]).into_string()]);
         // A second fetch means the first attempt ran to its end and the source retried.
-        let bad = mock_get_block_malformed_withdraw(&mut primary, 100).expect_at_least(2);
+        let bad = mock_withdraw_block(&mut primary, 100, WITHDRAW_HASH, vec![transaction], 2);
 
         let messages =
             poll_slot_100(&primary, None, ProgramType::Withdraw, |_| bad.matched()).await;
@@ -1200,6 +1168,210 @@ mod tests {
         messages
             .iter()
             .any(|m| matches!(m, ProcessorMessage::SlotComplete { slot: s, .. } if *s == slot))
+    }
+
+    async fn backfill_slot_100(
+        server: &Server,
+    ) -> (Result<u64, IndexerError>, Vec<ProcessorMessage>) {
+        let poller = RpcPoller::new(
+            server.url(),
+            UiTransactionEncoding::Json,
+            CommitmentLevel::Finalized,
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let result =
+            fill_slot_range(&poller, None, 99, 100, 1, ProgramType::Withdraw, None, &tx).await;
+        (result, std::iter::from_fn(|| rx.try_recv().ok()).collect())
+    }
+
+    #[test]
+    fn malformed_v2_envelopes_reject_the_slot() {
+        let tx = v2_transaction(successful_withdraw(), 4);
+        for (path, replacement) in [
+            ("/version", json!(3)),
+            ("/transactionId", json!("01".repeat(31))),
+            ("/transactionId", json!("zz".repeat(32))),
+            (
+                "/transaction/message/header/numRequiredSignatures",
+                json!(1),
+            ),
+            ("/transaction/signatures/0/publicKey", json!(null)),
+            ("/transaction/signatures/0/bump", json!(256)),
+            (
+                "/transaction/signatures/1/signature",
+                json!("aa".repeat(63)),
+            ),
+            ("/transaction/signatures/1/scheme", json!("unknown")),
+            ("/transaction/signatures", json!(["0".repeat(5099), "bad"])),
+        ] {
+            let mut bad = tx.clone();
+            *bad.pointer_mut(path).unwrap() = replacement;
+            let mut block = create_test_block();
+            block
+                .transactions
+                .push(serde_json::from_value(bad).unwrap());
+            assert!(
+                matches!(
+                    decoder::decode_slot(&block, 100, ProgramType::Withdraw, None),
+                    Err(decoder::SlotRejection::Malformed { .. })
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn edgenet_v2_requires_a_matching_signatures_view() {
+        use crate::test_utils::{pubkey::test_sig, rpc_mocks::mock_get_block_signatures};
+
+        // Edgenet 5.0.0-alpha.2, slot 2160231. Use the observed index key and
+        // replace the long base58 signer and unrelated instruction with fixtures.
+        let key = "3986FpPKbGpZt2rXbLzr5AkHaLVsCHWdC63FkqHPVZsadRmwtmPuUuekGDYQp9miPtqykp3BwjDudsFSkZbVDAni".to_string();
+        let legacy = test_sig("withdraw");
+        let mut tx = successful_withdraw();
+        tx["version"] = json!(2);
+        tx["transaction"]["signatures"] = json!(["3".repeat(5099)]);
+        tx["transaction"]["message"]["header"] = json!({
+            "numRequiredSignatures": 1, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 1
+        });
+        let mut server = Server::new_async().await;
+        let _blocks = mock_get_blocks(&mut server, 100, 100, &[100]);
+        let _full = mock_withdraw_block(
+            &mut server,
+            100,
+            WITHDRAW_HASH,
+            vec![successful_withdraw(), tx],
+            1,
+        );
+        let keys = vec![legacy.clone(), key.clone()];
+        for (hash, signatures, valid) in [
+            ("fork", keys.clone(), false),
+            (WITHDRAW_HASH, vec![key.clone()], false),
+            (WITHDRAW_HASH, vec![key.clone(), legacy.clone()], false),
+            (
+                WITHDRAW_HASH,
+                vec![legacy.clone(), test_sig("bad padding")],
+                false,
+            ),
+            (WITHDRAW_HASH, keys, true),
+        ] {
+            let view = mock_get_block_signatures(&mut server, 100, hash, signatures);
+            let (result, messages) = backfill_slot_100(&server).await;
+            view.assert();
+            view.remove();
+            if valid {
+                assert_eq!(result.unwrap(), 1);
+                let ProcessorMessage::Instruction(row) = &messages[1] else {
+                    panic!("missing v2 withdrawal")
+                };
+                assert_eq!(row.signature.as_ref(), Some(&key));
+                assert!(completed(&messages, 100));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(IndexerError::Backfill(BackfillError::Malformed {
+                        slot: 100,
+                        ..
+                    }))
+                ));
+                assert!(messages.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_v2_id_withholds_the_whole_slot_in_polling_and_backfill() {
+        let mut server = Server::new_async().await;
+        let _slot = mock_get_slot(&mut server, 101);
+        let _blocks = mock_get_blocks(&mut server, 100, 100, &[100]);
+        let mut v2 = v2_transaction(successful_withdraw(), 2);
+        v2.as_object_mut().unwrap().remove("transactionId");
+        let transactions = vec![successful_withdraw(), v2];
+        let bad = mock_withdraw_block(&mut server, 100, WITHDRAW_HASH, transactions, 2);
+        let live = poll_slot_100(&server, None, ProgramType::Withdraw, |_| bad.matched()).await;
+        bad.assert();
+        assert!(live.is_empty());
+
+        let (result, backfilled) = backfill_slot_100(&server).await;
+        assert!(matches!(
+            result,
+            Err(IndexerError::Backfill(BackfillError::Malformed {
+                slot: 100,
+                ..
+            }))
+        ));
+        assert!(backfilled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn polling_and_backfill_agree_on_mixed_version_block() {
+        use crate::test_utils::pubkey::test_sig;
+
+        let mut server = Server::new_async().await;
+        let _slot = mock_get_slot(&mut server, 101);
+        let _blocks = mock_get_blocks(&mut server, 100, 100, &[100]);
+        let signed = |version: serde_json::Value, label: &str| {
+            let mut tx = successful_withdraw();
+            tx["version"] = version;
+            tx["transaction"]["signatures"] = json!([test_sig(label)]);
+            tx
+        };
+        // A failed v2 still occupies its position in the block.
+        let mut failed = v2_transaction(successful_withdraw(), 1);
+        failed["meta"]["err"] = json!("AccountNotFound");
+        let transactions = vec![
+            signed(json!("legacy"), "legacy"),
+            signed(json!(0), "v0"),
+            failed,
+            signed(json!(1), "v1"),
+            v2_transaction(successful_withdraw(), 2),
+        ];
+        let block = mock_withdraw_block(&mut server, 100, WITHDRAW_HASH, transactions, 2);
+        let no_extra_read = crate::test_utils::rpc_mocks::mock_get_block_signatures(
+            &mut server,
+            100,
+            WITHDRAW_HASH,
+            vec![],
+        )
+        .expect(0);
+        let live = poll_slot_100(&server, None, ProgramType::Withdraw, |messages| {
+            completed(messages, 100)
+        })
+        .await;
+
+        let (result, backfilled) = backfill_slot_100(&server).await;
+        assert_eq!(result.unwrap(), 1);
+        block.assert();
+        no_extra_read.assert();
+        let mut key = [0xffu8; 64];
+        key[..32].fill(2);
+        let expected = [
+            (0, test_sig("legacy")),
+            (1, test_sig("v0")),
+            (3, test_sig("v1")),
+            (4, bs58::encode(key).into_string()),
+        ];
+        for messages in [live, backfilled] {
+            assert_eq!(messages.len(), expected.len() + 1);
+            for (message, (index, signature)) in messages.iter().zip(&expected) {
+                let ProcessorMessage::Instruction(ix) = message else {
+                    panic!("expected a withdrawal before slot completion, got {message:?}");
+                };
+                assert_eq!(
+                    (ix.slot, ix.transaction_index, ix.instruction_index),
+                    (100, *index, 0)
+                );
+                assert_eq!(ix.signature.as_ref(), Some(signature));
+            }
+            assert!(matches!(
+                messages.last(),
+                Some(ProcessorMessage::SlotComplete {
+                    slot: 100,
+                    program_type: ProgramType::Withdraw,
+                    blockhash: Some(hash),
+                }) if hash == WITHDRAW_HASH
+            ));
+        }
     }
 
     /// An escrow block served with no transactions, while its signatures view lists one,
@@ -1386,10 +1558,11 @@ mod tests {
         let _m_slot = mock_get_slot(&mut primary, 105);
         let _m_enum = mock_get_blocks(&mut primary, 100, 100, &[100]);
         let m_primary = mock_get_block_missing_meta(&mut primary, 100, 2);
-        let m_fallback = mock_get_block_complete_withdraw_with_hash(
+        let m_fallback = mock_withdraw_block(
             &mut fallback,
             100,
             "DifferentBlockHash2222222222222222222222222",
+            vec![successful_withdraw()],
             1,
         );
 

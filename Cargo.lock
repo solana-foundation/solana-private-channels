@@ -6378,6 +6378,7 @@ dependencies = [
  "const-crypto",
  "figment",
  "futures 0.3.34",
+ "hex",
  "mockito",
  "private-channel-confidential",
  "private-channel-core",
