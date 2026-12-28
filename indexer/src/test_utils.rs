@@ -24,11 +24,31 @@ pub mod pubkey {
 pub mod rpc_blocks {
     use crate::indexer::datasource::common::types::CompiledInstruction;
     use crate::indexer::datasource::rpc_polling::types::{
-        EncodedMessage, EncodedTransaction, Reported, RpcBlock, RpcTransactionWithMeta,
-        TransactionMeta,
+        EncodedMessage, EncodedTransaction, Reported, RpcBlock, RpcSignature,
+        RpcTransactionWithMeta, TransactionMeta,
     };
     use crate::test_utils::pubkey;
     use solana_transaction_status::UiLoadedAddresses;
+
+    /// Apply the mixed-signer JSON envelope from Agave's pq_tx_sdk_integration
+    /// RPC tests to an existing program fixture. No signature verification is involved.
+    pub fn v2_transaction(mut tx: serde_json::Value, id: u8) -> serde_json::Value {
+        use serde_json::json;
+        tx["version"] = json!(2);
+        tx["transactionId"] = json!(hex::encode([id; 32]));
+        tx["transaction"]["signatures"] = json!([
+            {"scheme": "mlDsa44", "signature": "ab".repeat(2420), "publicKey": "cd".repeat(1312), "bump": 1},
+            {"scheme": "ed25519", "signature": "ef".repeat(64)}
+        ]);
+        let message = &mut tx["transaction"]["message"];
+        message["header"] = json!({
+            "numRequiredSignatures": 2,
+            "numReadonlySignedAccounts": 0,
+            "numReadonlyUnsignedAccounts": 1,
+        });
+        message["transactionConfig"] = json!({"computeUnitLimit": 200_000});
+        tx
+    }
 
     /// Create an empty test block with default values
     pub fn create_test_block() -> RpcBlock {
@@ -72,9 +92,12 @@ pub mod rpc_blocks {
         };
 
         RpcTransactionWithMeta {
+            version: None,
+            transaction_id: None,
             transaction: EncodedTransaction {
-                signatures: vec![pubkey::test_sig(&signature)],
+                signatures: vec![RpcSignature::Base58(pubkey::test_sig(&signature))],
                 message: EncodedMessage {
+                    header: None,
                     account_keys,
                     instructions,
                     address_table_lookups: None,
@@ -108,17 +131,9 @@ pub mod rpc_blocks {
         account_keys: Vec<String>,
         instructions: Vec<CompiledInstruction>,
     ) -> RpcTransactionWithMeta {
-        RpcTransactionWithMeta {
-            transaction: EncodedTransaction {
-                signatures: vec![pubkey::test_sig(&signature)],
-                message: EncodedMessage {
-                    account_keys,
-                    instructions,
-                    address_table_lookups: None,
-                },
-            },
-            meta: None,
-        }
+        let mut tx = create_successful_transaction(signature, account_keys, instructions);
+        tx.meta = None;
+        tx
     }
 
     /// Create a transaction whose meta is present but carries a null
@@ -332,7 +347,7 @@ pub mod rpc_mocks {
             .mock("POST", "/")
             .match_body(mockito::Matcher::PartialJson(json!({
                 "method": "getBlock",
-                "params": [slot, { "transactionDetails": "signatures" }]
+                "params": [slot, { "transactionDetails": "signatures", "maxSupportedTransactionVersion": 2 }]
             })))
             .with_status(200)
             .with_body(

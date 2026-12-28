@@ -1,6 +1,7 @@
 use crate::error::DataSourceRpcError;
 use crate::indexer::datasource::rpc_polling::types::{BlockFetch, RpcBlock, SignaturesBlock};
 use futures::future::join_all;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use solana_commitment_config::CommitmentLevel;
 use solana_transaction_status::UiTransactionEncoding;
@@ -21,10 +22,14 @@ pub(crate) const MAX_LOOKAHEAD_SLOTS: u64 = MAX_IDLE_GAP_SLOTS * 10;
 const _: () =
     assert!(MAX_LOOKAHEAD_SLOTS <= private_channel_core::rpc::constants::MAX_UNCAPPED_BLOCK_SPAN);
 
-/// Highest transaction version this poller can decode. A ceiling, not a request:
-/// below it one v1 tx fails the whole block with -32015, which wedges the slot
-/// instead of skipping it. https://solana.com/upgrades/larger-transaction-sizes
-const MAX_SUPPORTED_TRANSACTION_VERSION: u8 = 1;
+/// A single transaction above this ceiling makes getBlock reject the entire slot (-32015).
+const MAX_SUPPORTED_TRANSACTION_VERSION: u8 = 2;
+
+#[derive(Deserialize)]
+struct BlockResponse<T> {
+    result: Option<T>,
+    error: Option<serde_json::Value>,
+}
 
 /// Whole-request deadline, body included, so a stalled response becomes an ordinary transport error.
 /// Sized for the largest allowed batch, `MAX_RPC_BATCH_SIZE`: a measured worst case of about 30s
@@ -61,13 +66,13 @@ impl RpcPoller {
         }
     }
 
-    /// Fetch just the getBlock result: `Some(block)` when present, `None` for a
-    /// `-32004/-32007/-32009/null` "skipped or missing" response (which the node
-    /// cannot tell apart from unavailable). Other RPC errors surface as `Err`.
-    pub async fn get_block_present(
+    /// Deserialize directly into the requested view. A full block can contain
+    /// thousands of large typed signatures, so avoid copying a JSON value tree.
+    async fn block_view<T: DeserializeOwned>(
         &self,
         slot: u64,
-    ) -> Result<Option<RpcBlock>, DataSourceRpcError> {
+        details: &str,
+    ) -> Result<Option<T>, DataSourceRpcError> {
         let response = self
             .client
             .post(&self.rpc_url)
@@ -79,7 +84,7 @@ impl RpcPoller {
                     slot,
                     {
                         "encoding": self.encoding.to_string(),
-                        "transactionDetails": "full",
+                        "transactionDetails": details,
                         "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION,
                         "rewards": false,
                         "commitment": self.commitment.to_string(),
@@ -89,28 +94,34 @@ impl RpcPoller {
             .send()
             .await?;
 
-        let json: serde_json::Value = response.json().await?;
-
-        if let Some(error) = json.get("error") {
-            // -32004: Block not available for slot (skipped or missing)
-            // -32007: Slot skipped or missing due to ledger jump to recent snapshot
-            // -32009: Slot skipped or missing in long-term storage
-            if error["code"] == -32004 || error["code"] == -32007 || error["code"] == -32009 {
+        let reply: BlockResponse<T> = serde_json::from_slice(&response.bytes().await?)?;
+        if let Some(error) = reply.error {
+            // Only the initial read can classify a slot as skipped or missing.
+            if details == "full" && matches!(error["code"].as_i64(), Some(-32004 | -32007 | -32009))
+            {
                 return Ok(None);
             }
             return Err(DataSourceRpcError::Protocol {
-                reason: format!("RPC error: {}", error),
+                reason: format!("RPC error: {error}"),
             });
         }
+        Ok(reply.result)
+    }
 
-        // A null result is the same "skipped or missing" ambiguity as the errors above.
-        if json["result"].is_null() {
-            return Ok(None);
-        }
+    /// A null or skipped full view needs the usual parent-slot proof. Once a
+    /// block exists, a failed second read must never turn it into a skipped slot.
+    pub async fn get_block_present(
+        &self,
+        slot: u64,
+    ) -> Result<Option<RpcBlock>, DataSourceRpcError> {
+        self.block_view(slot, "full").await
+    }
 
-        let block: RpcBlock =
-            serde_json::from_value(json["result"].clone()).map_err(DataSourceRpcError::from)?;
-        Ok(Some(block))
+    pub(super) async fn signatures_view(
+        &self,
+        slot: u64,
+    ) -> Result<Option<SignaturesBlock>, DataSourceRpcError> {
+        self.block_view(slot, "signatures").await
     }
 
     /// Re-reads a block that came back with no transactions through its signatures view.
@@ -120,41 +131,10 @@ impl RpcPoller {
         slot: u64,
         blockhash: &str,
     ) -> Result<bool, DataSourceRpcError> {
-        let response = self
-            .client
-            .post(&self.rpc_url)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getBlock",
-                "params": [
-                    slot,
-                    {
-                        "encoding": self.encoding.to_string(),
-                        "transactionDetails": "signatures",
-                        "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION,
-                        "rewards": false,
-                        "commitment": self.commitment.to_string(),
-                    }
-                ]
-            }))
-            .send()
-            .await?;
-
-        let json: serde_json::Value = response.json().await?;
-        if let Some(error) = json.get("error") {
-            return Err(DataSourceRpcError::Protocol {
-                reason: format!("RPC error: {}", error),
-            });
-        }
-        // The block was just served, so a null here is not a proof of anything.
-        if json["result"].is_null() {
-            return Ok(false);
-        }
-
-        let view: SignaturesBlock =
-            serde_json::from_value(json["result"].clone()).map_err(DataSourceRpcError::from)?;
-        Ok(view.blockhash == blockhash && view.signatures.is_empty())
+        Ok(self
+            .signatures_view(slot)
+            .await?
+            .is_some_and(|view| view.blockhash == blockhash && view.signatures.is_empty()))
     }
 
     /// Enumerate the slots in `[start, end]` that actually produced a block.
@@ -1204,7 +1184,7 @@ mod tests {
             .mock("POST", "/")
             .match_body(mockito::Matcher::PartialJson(serde_json::json!({
                 "method": "getBlock",
-                "params": [slot, { "transactionDetails": "signatures" }]
+                "params": [slot, { "transactionDetails": "signatures", "maxSupportedTransactionVersion": 2 }]
             })))
             .with_status(200)
             .with_body(serde_json::json!({ "jsonrpc": "2.0", "result": body, "id": 1 }).to_string())
@@ -1239,7 +1219,9 @@ mod tests {
         let _err = server
             .mock("POST", "/")
             .with_status(200)
-            .with_body(r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"boom"},"id":1}"#)
+            .with_body(
+                r#"{"jsonrpc":"2.0","error":{"code":-32007,"message":"slot skipped"},"id":1}"#,
+            )
             .create();
 
         assert!(poller(&server)

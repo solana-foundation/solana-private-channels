@@ -1,4 +1,4 @@
-use std::str::FromStr;
+use std::{borrow::Cow, str::FromStr};
 
 use crate::config::ProgramType;
 use crate::error::ParserError;
@@ -12,8 +12,7 @@ use crate::indexer::datasource::common::parser::withdraw::{
 };
 use crate::indexer::datasource::common::parser::{EscrowInstruction, WithdrawInstruction};
 use crate::indexer::datasource::common::tx_validation::{
-    check_inner_set_index, check_instruction, check_loaded_counts, check_signature,
-    targets_configured_instance,
+    check_inner_set_index, check_instruction, check_loaded_counts, targets_configured_instance,
 };
 use crate::indexer::datasource::common::types::CompiledInstruction;
 use crate::indexer::datasource::common::types::*;
@@ -110,14 +109,7 @@ impl std::fmt::Display for SlotRejection {
 fn first_missing_meta(block: &RpcBlock) -> Option<String> {
     for (index, tx_with_meta) in block.transactions.iter().enumerate() {
         if tx_with_meta.meta.is_none() {
-            return Some(
-                tx_with_meta
-                    .transaction
-                    .signatures
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| format!("tx#{index}")),
-            );
+            return Some(tx_with_meta.label(index));
         }
     }
     None
@@ -140,13 +132,7 @@ fn first_missing_meta_field(block: &RpcBlock) -> Option<(String, &'static str)> 
         } else {
             continue;
         };
-        let signature = tx_with_meta
-            .transaction
-            .signatures
-            .first()
-            .cloned()
-            .unwrap_or_else(|| format!("tx#{index}"));
-        return Some((signature, missing_field));
+        return Some((tx_with_meta.label(index), missing_field));
     }
     None
 }
@@ -240,7 +226,7 @@ fn instruction_discriminator(instruction: &CompiledInstruction) -> Option<u8> {
 /// key list (static, then loaded writable, then loaded readonly) and its signature.
 fn validate_transaction(
     tx_with_meta: &RpcTransactionWithMeta,
-) -> Result<(Vec<Pubkey>, String), String> {
+) -> Result<(Vec<Pubkey>, Cow<'_, str>), String> {
     let tx = &tx_with_meta.transaction;
     let meta = tx_with_meta.meta.as_ref();
 
@@ -267,14 +253,7 @@ fn validate_transaction(
         .map(|key| Pubkey::from_str(key).map_err(|e| format!("invalid account key {key}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let signature = tx
-        .signatures
-        .first()
-        .ok_or_else(|| "transaction has no signature".to_string())?;
-    let signature_bytes = bs58::decode(signature)
-        .into_vec()
-        .map_err(|e| format!("signature is not base58: {e}"))?;
-    check_signature(&signature_bytes)?;
+    let signature = tx_with_meta.index_key()?;
 
     let num_keys = account_pubkeys.len();
     for instruction in &tx.message.instructions {
@@ -296,7 +275,7 @@ fn validate_transaction(
         }
     }
 
-    Ok((account_pubkeys, signature.clone()))
+    Ok((account_pubkeys, signature))
 }
 
 /// Parse a block and return (signature, location, instruction, transaction index) for
@@ -324,21 +303,13 @@ where
     // Enumerate before the failed-tx skip so the index is the position in the whole block.
     for (tx_position, tx_with_meta) in block.transactions.iter().enumerate() {
         // Only an explicit `err: null` is a success; a failed or unreported one is skipped.
-        if tx_with_meta
-            .meta
-            .as_ref()
-            .is_some_and(|meta| !matches!(meta.err, Reported::Present(None)))
-        {
+        if !tx_with_meta.succeeded() {
             continue;
         }
 
         let tx = &tx_with_meta.transaction;
         let malformed = |reason: String| SlotRejection::Malformed {
-            signature: tx
-                .signatures
-                .first()
-                .cloned()
-                .unwrap_or_else(|| format!("tx#{tx_position}")),
+            signature: tx_with_meta.label(tx_position),
             reason,
         };
 
@@ -386,7 +357,12 @@ where
                     location,
                 ) {
                     Ok(Some(ix)) => {
-                        instructions.push((signature.clone(), location, ix, tx_position as u32));
+                        instructions.push((
+                            signature.to_string(),
+                            location,
+                            ix,
+                            tx_position as u32,
+                        ));
                     }
                     Ok(None) => {
                         debug!("Skipped unsupported instruction");
@@ -403,7 +379,7 @@ where
                             continue;
                         }
                         return Err(SlotRejection::Undecodable(UndecodableInstruction {
-                            signature: signature.clone(),
+                            signature: signature.into_owned(),
                             instruction_index: location.top_level_index,
                             inner_index: location.inner.map(|inner| inner.inner_index),
                             source,
@@ -441,7 +417,12 @@ where
                     location,
                 ) {
                     Ok(Some(ix)) => {
-                        instructions.push((signature.clone(), location, ix, tx_position as u32));
+                        instructions.push((
+                            signature.to_string(),
+                            location,
+                            ix,
+                            tx_position as u32,
+                        ));
                     }
                     Ok(None) => {
                         debug!("Skipped unsupported inner instruction");
@@ -456,7 +437,7 @@ where
                             continue;
                         }
                         return Err(SlotRejection::Undecodable(UndecodableInstruction {
-                            signature: signature.clone(),
+                            signature: signature.into_owned(),
                             instruction_index: location.top_level_index,
                             inner_index: location.inner.map(|inner| inner.inner_index),
                             source,
@@ -765,16 +746,18 @@ mod tests {
     fn malformed_transaction_fails_the_slot() {
         type Corrupt =
             fn(&mut crate::indexer::datasource::rpc_polling::types::RpcTransactionWithMeta);
+        use crate::indexer::datasource::rpc_polling::types::RpcSignature;
         // (case, the rule the reason must name, corruption)
         let cases: Vec<(&str, &str, Corrupt)> = vec![
             ("no signature", "has no signature", |tx| {
                 tx.transaction.signatures.clear()
             }),
             ("63-byte signature", "signature is 63 bytes", |tx| {
-                tx.transaction.signatures = vec![bs58::encode([1u8; 63]).into_string()]
+                tx.transaction.signatures =
+                    vec![RpcSignature::Base58(bs58::encode([1u8; 63]).into_string())]
             }),
             ("non-base58 signature", "not base58", |tx| {
-                tx.transaction.signatures = vec!["0OIl".to_string()]
+                tx.transaction.signatures = vec![RpcSignature::Base58("0OIl".to_string())]
             }),
             ("bad account key", "invalid account key", |tx| {
                 tx.transaction.message.account_keys[0] = "not a key".to_string()
@@ -1863,15 +1846,14 @@ mod tests {
         );
     }
 
-    /// A v1 transaction survives `RpcBlock` and reaches the parser intact.
+    /// The same escrow deposit and event CPI decode under v1 and v2.
     ///
     /// The envelope is copied from what a node actually served: devnet slot
     /// 495752744, `getBlock` with `maxSupportedTransactionVersion: 1`. Its v1
     /// markers are `version: 1` beside `transaction`, `transactionConfig` nested
     /// inside `message`, and no `addressTableLookups` at all, because v1 dropped
-    /// lookup tables (SIMD-0385). None of the three are declared on our structs,
-    /// so serde has to drop them; this pins that. Tightening `RpcBlock` with
-    /// `deny_unknown_fields` breaks v1 here rather than in production.
+    /// lookup tables (SIMD-0385). The decoder must keep accepting the extra
+    /// transactionConfig fields as the RPC gains support for later versions.
     ///
     /// The captured transaction belonged to an unrelated devnet program, so the
     /// instruction payload and its event CPI are swapped for escrow fixtures to
@@ -1880,7 +1862,7 @@ mod tests {
     ///
     /// v1 format: https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md
     #[test]
-    fn v1_transaction_captured_from_devnet_parses_into_a_deposit_row() {
+    fn v1_and_v2_deposits_keep_their_own_event_keys() {
         let amount = 4_242;
         // Escrow program at key index 0; the rest pad the deposit's 12 accounts.
         let mut account_keys: Vec<String> = (0u8..12)
@@ -1888,7 +1870,7 @@ mod tests {
             .collect();
         account_keys[0] = PRIVATE_CHANNEL_ESCROW_PROGRAM_ID.to_string();
 
-        let response = json!({
+        let mut response = json!({
             "blockhash": "xbRm5shPwQECtyLGoxKKERD7vRqPeNHYqB6vt6hzjMb",
             "parentSlot": 495_752_743u64,
             "transactions": [{
@@ -1937,16 +1919,35 @@ mod tests {
             }]
         });
 
-        let block: RpcBlock = serde_json::from_value(response)
-            .expect("a v1 getBlock response must deserialize into RpcBlock");
-
-        let result = parse_block(&block, 495_752_744, ProgramType::Escrow, None)
-            .expect("the v1 deposit decodes");
-
-        assert_eq!(result.len(), 1, "the v1 deposit is indexed");
-        assert_eq!(deposit_amount(&result[0]), amount);
-        assert_eq!(result[0].instruction_index, 0);
-        assert_eq!(result[0].inner_index, None);
+        let v1 = &mut response["transactions"][0];
+        let signature = v1["transaction"]["signatures"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        v1["transactionId"] = json!("ab".repeat(64));
+        let mut v2 = v2_transaction(v1.clone(), 7);
+        // Even an Ed25519-only v2 uses the transaction ID.
+        v2["transaction"]["signatures"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        v2["transaction"]["message"]["header"]["numRequiredSignatures"] = json!(1);
+        response["transactions"].as_array_mut().unwrap().push(v2);
+        let block: RpcBlock = serde_json::from_value(response).unwrap();
+        let result = decode_slot(&block, 495_752_744, ProgramType::Escrow, None).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].signature.as_ref(), Some(&signature));
+        let key = bs58::decode(result[1].signature.as_ref().unwrap())
+            .into_vec()
+            .unwrap();
+        assert_eq!(key[..32], [7; 32]);
+        assert_eq!(key[32..], [0xff; 32]);
+        for (index, row) in result.iter().enumerate() {
+            assert_eq!(deposit_amount(row), amount);
+            assert_eq!(row.transaction_index, index as u32);
+            assert_eq!(row.instruction_index, 0);
+            assert_eq!(row.inner_index, None);
+        }
     }
 
     /// A getBlock response whose inner instructions carry `stackHeight: null` or
